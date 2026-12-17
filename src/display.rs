@@ -1,5 +1,5 @@
 //! Output geometry and a single-level operator settings panel.
-use crate::{Console, Dialog, Kind, Source, encoder::Session, widgets::*};
+use crate::{Console, Dialog, Kind, Source, encoder::Session, media::Fps, widgets::*};
 use eframe::egui::*;
 #[derive(Clone, Copy, Default, PartialEq, Debug, serde::Serialize, serde::Deserialize)]
 pub enum Fit {
@@ -100,6 +100,10 @@ pub struct Studio {
     pub repeated: std::sync::Arc<std::sync::atomic::AtomicU64>,
     pub session: Option<Session>,
     pub ratio: usize,
+    /// None = follow the current program source; otherwise an explicit output rate.
+    pub fps: Option<Fps>,
+    /// 0 = output window size, else 720/1080/1440/2160 lines.
+    pub out_height: u16,
     pub tab: usize,
     pub cameras: Vec<String>,
     pub url: String,
@@ -130,7 +134,53 @@ impl Studio {
         Rect::from_center_size(r.center(), vec2(w, w / ratio))
     }
 }
+
+pub fn output_rate_choices() -> [Option<Fps>; 9] {
+    [
+        None,
+        Some(Fps::new(24000, 1001)),
+        Some(Fps::new(24, 1)),
+        Some(Fps::new(25, 1)),
+        Some(Fps::new(30000, 1001)),
+        Some(Fps::new(30, 1)),
+        Some(Fps::new(50, 1)),
+        Some(Fps::new(60000, 1001)),
+        Some(Fps::new(60, 1)),
+    ]
+}
+
+pub fn nearest_output_fps(fps: Fps) -> Fps {
+    let target = fps.as_f64();
+    output_rate_choices()
+        .into_iter()
+        .flatten()
+        .min_by(|a, b| {
+            (a.as_f64() - target)
+                .abs()
+                .partial_cmp(&(b.as_f64() - target).abs())
+                .unwrap_or(std::cmp::Ordering::Equal)
+        })
+        .unwrap_or_default()
+}
+
 impl Console {
+    /// Program/output frame rate: explicit project preference, or nearest
+    /// supported rate to the current program clip's native rate.
+    pub fn output_fps(&self) -> Fps {
+        if let Some(fps) = self.studio.fps {
+            return fps;
+        }
+        let id = self.bus.program;
+        let fps = self
+            .sources
+            .iter()
+            .chain(self.plates.iter())
+            .find(|s| s.id == id)
+            .map(|s| s.fps)
+            .unwrap_or(Fps::default());
+        nearest_output_fps(fps)
+    }
+
     pub fn settings(&mut self, ctx: &Context) {
         let modal = Modal::new(Id::new("studio"))
             .frame(Frame::window(&ctx.style()).fill(PANEL).inner_margin(14))
@@ -210,6 +260,60 @@ impl Console {
                                         });
                                         ui.small(crate::hardware::summary());
                                         use crate::text::tr;
+                                        ui.add_space(8.);
+                                        ui.horizontal(|ui| {
+                                            ui.label(tr(
+                                                "输出 / 录制帧率",
+                                                "Output / recording FPS",
+                                            ));
+                                            let selected = self.studio.fps.map(|f| f.label()).unwrap_or_else(|| {
+                                                tr("自动", "Auto").to_owned()
+                                            });
+                                            ComboBox::from_id_salt("output_fps")
+                                                .width(96.)
+                                                .selected_text(selected)
+                                                .show_ui(ui, |ui| {
+                                                    for choice in output_rate_choices() {
+                                                        let label = match choice {
+                                                            Some(f) => f.label(),
+                                                            None => tr(
+                                                                "自动（跟随节目源）",
+                                                                "Auto (follow program)",
+                                                            )
+                                                            .to_owned(),
+                                                        };
+                                                        ui.selectable_value(
+                                                            &mut self.studio.fps,
+                                                            choice,
+                                                            label,
+                                                        );
+                                                    }
+                                                });
+                                        });
+                                        ui.horizontal_wrapped(|ui| {
+                                            ui.label(tr(
+                                                "录制 / 推流高度",
+                                                "Recording / streaming height",
+                                            ));
+                                            for (value, label) in [
+                                                (0u16, tr("自动", "Auto")),
+                                                (720, "720p"),
+                                                (1080, "1080p"),
+                                                (1440, "1440p"),
+                                                (2160, "2160p"),
+                                            ] {
+                                                ui.selectable_value(
+                                                    &mut self.studio.out_height,
+                                                    value,
+                                                    label,
+                                                );
+                                            }
+                                        });
+                                        ui.small(tr(
+                                            "自动帧率跟随当前节目源；自动高度使用输出窗口尺寸，固定高度时宽度按输出比例计算；录制开始后保持启动时的帧率和高度。",
+                                            "Auto FPS follows the program source; Auto height uses the output window, fixed heights derive width from its aspect. A running recording keeps its starting FPS and height.",
+                                        ));
+                                        ui.add_space(6.);
                                         let d = &self.decks[1];
                                         if d.decoded() > 0 {
                                             ui.small(format!(
@@ -354,6 +458,7 @@ impl Console {
                                                         size: [1280, 720],
                                                         path: None,
                                                         kind: Kind::Still,
+                                                        fps: Fps::default(),
                                                         poster: None,
                                                         length: 0.,
                                                         audio: false,
@@ -436,6 +541,21 @@ fn aspect_modes() {
     for mode in [Fit::Center, Fit::Tile] {
         assert_eq!(mode.dimensions(out, native), native);
     }
+}
+
+#[test]
+fn output_rate_choices_cover_pal_and_ntsc() {
+    assert_eq!(nearest_output_fps(Fps::new(25, 1)), Fps::new(25, 1));
+    assert_eq!(
+        nearest_output_fps(Fps::new(30000, 1001)),
+        Fps::new(30000, 1001)
+    );
+    assert_eq!(nearest_output_fps(Fps::new(50, 1)), Fps::new(50, 1));
+    assert_eq!(
+        nearest_output_fps(Fps::new(60000, 1001)),
+        Fps::new(60000, 1001)
+    );
+    assert_eq!(nearest_output_fps(Fps::new(24, 1)), Fps::new(24, 1));
 }
 
 /// Enumerate displays through WinForms in a short-lived helper process.

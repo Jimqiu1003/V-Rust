@@ -9,7 +9,7 @@
 [![Platform](https://img.shields.io/badge/platform-Windows%20x64-0078D4.svg)](#系统要求)
 [![Release](https://img.shields.io/github/v/release/Jimqiu1003/V-Rust?include_prereleases&label=release)](https://github.com/Jimqiu1003/V-Rust/releases)
 
-> **0.6.2 · 开源预览版（彩排候选）**  
+> **0.7.0 · 开源预览版（彩排候选）**  
 > 适合功能试用、活动彩排和二次开发。正式活动请保留现有播出方案与硬件备用信号；已知边界见[验证与限制](#验证与限制)。
 
 ![V-Rust 控制台](docs/assets/screenshot.png)
@@ -33,17 +33,17 @@
 
 | 文件 | 说明 |
 |---|---|
-| `V-Rust-0.6.2-Setup-x64.exe` | 完整安装版，内置 FFmpeg/FFprobe，安装到当前用户目录 |
-| `V-Rust-0.6.2-win64.zip` | 完整便携版，内置 FFmpeg/FFprobe，解压即用 |
-| `V-Rust-0.6.2-win64-lite.zip` | Lite 便携版，仅含 V-Rust 本体与文档，使用已有的 FFmpeg/FFprobe |
-| `V-Rust-0.6.2-SHA256SUMS.txt` | 发布包与 zip 的 SHA-256 校验值 |
+| `V-Rust-0.7.0-Setup-x64.exe` | 完整安装版，内置 FFmpeg/FFprobe，安装到当前用户目录 |
+| `V-Rust-0.7.0-win64.zip` | 完整便携版，内置 FFmpeg/FFprobe，解压即用 |
+| `V-Rust-0.7.0-win64-lite.zip` | Lite 便携版，仅含 V-Rust 本体与文档，使用已有的 FFmpeg/FFprobe |
+| `V-Rust-0.7.0-SHA256SUMS.txt` | 发布包与 zip 的 SHA-256 校验值 |
 
 完整版与 Lite 版二选一。完整包开箱即用；Lite 包面向已经配置好 FFmpeg 的电脑，无网络学校电脑的配置与后续“只更新 V-Rust 本体”的步骤见 [docs/LITE.md](docs/LITE.md)。发布包未做代码签名，首次运行可能出现 SmartScreen 提示；请在 PowerShell 中核对哈希：
 
 ```powershell
-Get-FileHash .\V-Rust-0.6.2-Setup-x64.exe -Algorithm SHA256
-Get-FileHash .\V-Rust-0.6.2-win64.zip -Algorithm SHA256
-Get-FileHash .\V-Rust-0.6.2-win64-lite.zip -Algorithm SHA256
+Get-FileHash .\V-Rust-0.7.0-Setup-x64.exe -Algorithm SHA256
+Get-FileHash .\V-Rust-0.7.0-win64.zip -Algorithm SHA256
+Get-FileHash .\V-Rust-0.7.0-win64-lite.zip -Algorithm SHA256
 ```
 
 便携包内另有 `SHA256SUMS.txt`，覆盖目录里的全部载荷文件。
@@ -63,6 +63,7 @@ Get-FileHash .\V-Rust-0.6.2-win64-lite.zip -Algorithm SHA256
 4. 按 `F11` 冻结节目帧（声音继续），按 `F12` 进入应急黑场静音并锁定切换。
 5. 点击「显示输出」自动投到第一块非主屏并全屏，直接显示节目画面，无需再按 Enter 确认；旁边箭头可选节目/预览/全屏/识别图。
 6. 录制或推流在底栏「录制 / 推流」中确认后启动；录制时保持输出窗口显示且不要改变尺寸。
+7. 设置 → 画面与投屏：`输出 / 录制帧率` 默认自动跟随当前节目源，也可手动选择 23.976 / 24 / 25 / 29.97 / 30 / 50 / 59.94 / 60；`录制 / 推流高度` 可选自动、720p、1080p、1440p、2160p（宽度按输出比例自动计算）。
 
 完整快捷键与现场流程见应用内「快捷键与操作」面板；也可参考[操作速览](#操作速览)。
 
@@ -81,6 +82,7 @@ Get-FileHash .\V-Rust-0.6.2-win64-lite.zip -Algorithm SHA256
 | **录制与直播** | H.264 ultrafast 30 fps + AAC 160k；分段 MP4；RTMP/RTMPS 二次确认；不覆盖同名文件；停止并完成封装 |
 | **工作区** | Studio / Event / Compact 预设；可拖动分区、双击复位；宽屏/窄屏/竖屏自适应；面板比例随工程保存 |
 | **工程与恢复** | `.vrust` JSON 工程；原子写；每 20 秒最多三代恢复副本；缺失素材重新定位；归档到 `media/`；可改键与界面语言 |
+| **帧率与输出尺寸** | 视频按源原生帧率解码调度（25/29.97/59.94 等精确有理数帧率）；输出/录制帧率自动或手动；录制/推流高度可选 720p–2160p，宽度按捕获比例计算 |
 
 ## 操作速览
 
@@ -140,7 +142,7 @@ cargo test --locked --release -- --ignored office_smoke --nocapture
 
 ## 验证与限制
 
-**0.6.2 本地验证**：`scripts/check.ps1` 通过 62 项 Rust 测试 + 1 项文档测试；`-Window` 双窗口烟测 30 秒通过（输出窗口开启）。`cargo fmt --check`、`cargo clippy -D warnings` 与 release 构建通过。完整 zip 使用 `SmallestSize` 压缩后为 **183.1 MB**（比 0.6.1 的 199.2 MB 小 16.1 MB）；新增的 Lite zip 为 **2.9 MB**。
+**0.7.0 本地验证**：`scripts/check.ps1` 通过 68 项 Rust 测试 + 1 项文档测试；生成并验证 25fps、29.97fps、59.94fps 夹具，确认解码输出帧数与源帧率一致。`cargo fmt --check`、`cargo clippy -D warnings` 与 release 构建通过。
 
 **尚未完成或未在本次验证中覆盖**：
 
@@ -194,7 +196,7 @@ V-Rust 源码采用 **MIT OR Apache-2.0** 双许可：
 
 **V-Rust** is an offline, native Windows x64 live production console written in Rust 2024 with egui/Glow. It provides PVW/PGM switching, transitions, cue sheets, PPT/PDF and Office playback, DirectShow camera input, a three-bus audio mixer, recording and RTMP streaming — without a WebView, account, subscription or network connection.
 
-- **Status**: 0.6.2, open-source preview / rehearsal candidate. Not yet validated for full-show production; keep a backup signal path.
+- **Status**: 0.7.0, open-source preview / rehearsal candidate. Not yet validated for full-show production; keep a backup signal path.
 - **Download**: see [Releases](https://github.com/Jimqiu1003/V-Rust/releases). Packages are unsigned; verify SHA-256 before running.
 - **Build**: `cargo build --release --locked --no-default-features`; see [CONTRIBUTING.md](CONTRIBUTING.md).
 - **License**: source is dual-licensed **MIT OR Apache-2.0**. Bundled FFmpeg/FFprobe binaries are GPLv3 (Gyan 9.1 full build) and are invoked as separate processes; see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).

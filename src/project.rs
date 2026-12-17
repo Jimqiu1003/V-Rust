@@ -45,6 +45,10 @@ pub struct Show {
     #[serde(default)]
     ratio: usize,
     #[serde(default)]
+    fps: Option<crate::media::Fps>,
+    #[serde(default)]
+    out_height: u16,
+    #[serde(default)]
     workspace: crate::layout::Workspace,
     #[serde(default)]
     cues: Vec<CueEntry>,
@@ -509,6 +513,8 @@ impl Console {
             duration: 750,
             fit: Default::default(),
             ratio: 0,
+            fps: None,
+            out_height: 0,
             workspace: Default::default(),
             cues: Vec::new(),
         };
@@ -557,6 +563,8 @@ impl Console {
             duration: self.duration,
             fit: self.studio.fit,
             ratio: self.studio.ratio,
+            fps: self.studio.fps,
+            out_height: self.studio.out_height,
             workspace: self.workspace,
             cues: self
                 .sheet
@@ -610,6 +618,7 @@ impl Console {
             pages: None,
             size: [1280, 720],
             kind: Kind::Still,
+            fps: crate::media::Fps::default(),
             path: None,
             poster: self.src(4).poster.clone(),
             length: 0.,
@@ -761,6 +770,15 @@ impl Console {
                     self.dirty = false;
                     self.studio.fit = show.fit;
                     self.studio.ratio = show.ratio.min(5);
+                    self.studio.fps = show
+                        .fps
+                        .filter(|f| f.num > 0 && f.den > 0 && (1.0..=240.0).contains(&f.as_f64()));
+                    self.studio.out_height =
+                        if [0, 720, 1080, 1440, 2160].contains(&show.out_height) {
+                            show.out_height
+                        } else {
+                            0
+                        };
                     self.duration = show.duration.clamp(100, 3000);
                     self.bus = Bus::default();
                     self.controls = Default::default();
@@ -855,6 +873,7 @@ impl Console {
                                     size: [0, 0],
                                     camera: false,
                                     kind: Kind::Still,
+                                    fps: crate::media::Fps::default(),
                                     pages: None,
                                     poster: None,
                                     length: 0.,
@@ -874,6 +893,7 @@ impl Console {
                                 pages: p.pages,
                                 size: p.size,
                                 kind: p.kind,
+                                fps: p.fps,
                                 path: Some(p.path),
                                 poster: p.poster.map(|i| media::texture(ctx, i)),
                                 length: p.length,
@@ -1386,6 +1406,23 @@ mod tests {
         assert!(app.armed && !app.identify);
     }
     #[test]
+    fn output_fps_follows_program_or_explicit_choice() {
+        let ctx = Context::default();
+        let mut app = Console::new(&ctx);
+        app.toggle_plates();
+        app.cue(1);
+        let _ = app.take(crate::Fx::Cut);
+        assert_eq!(app.output_fps(), crate::media::Fps::new(30, 1));
+        app.sources.iter_mut().find(|s| s.id == 1).unwrap().fps =
+            crate::media::Fps::new(30000, 1001);
+        assert_eq!(app.output_fps(), crate::media::Fps::new(30000, 1001));
+        app.studio.fps = Some(crate::media::Fps::new(50, 1));
+        assert_eq!(app.output_fps(), crate::media::Fps::new(50, 1));
+        app.studio.fps = None;
+        app.sources.iter_mut().find(|s| s.id == 1).unwrap().fps = crate::media::Fps::new(25, 1);
+        assert_eq!(app.output_fps(), crate::media::Fps::new(25, 1));
+    }
+    #[test]
     fn empty_pool_and_builtin_removal() {
         let ctx = Context::default();
         let mut app = Console::new(&ctx);
@@ -1674,6 +1711,8 @@ mod tests {
             duration: 800,
             fit: Default::default(),
             ratio: 0,
+            fps: None,
+            out_height: 0,
             workspace: Default::default(),
             cues: Vec::new(),
             inputs: vec![InputOptions {

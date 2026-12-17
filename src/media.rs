@@ -11,9 +11,54 @@ use std::{
 
 pub const W: usize = 1280;
 pub const H: usize = 720;
-pub const FPS: f64 = 30.;
 pub const BLOCK: usize = 480;
 pub type Samples = Box<[[f32; 2]; BLOCK]>;
+
+/// Exact frame rate as a rational number (for example 30000/1001 = 29.97).
+#[derive(serde::Serialize, serde::Deserialize, Copy, Clone, Debug, PartialEq, Eq)]
+pub struct Fps {
+    pub num: u32,
+    pub den: u32,
+}
+
+impl Default for Fps {
+    fn default() -> Self {
+        Self { num: 30, den: 1 }
+    }
+}
+
+impl Fps {
+    pub fn new(num: u32, den: u32) -> Self {
+        if num == 0 || den == 0 {
+            return Self::default();
+        }
+        let mut a = num;
+        let mut b = den;
+        while b != 0 {
+            let r = a % b;
+            a = b;
+            b = r;
+        }
+        Self {
+            num: num / a.max(1),
+            den: den / a.max(1),
+        }
+    }
+    pub fn as_f64(self) -> f64 {
+        self.num as f64 / self.den.max(1) as f64
+    }
+    pub fn ffmpeg(self) -> String {
+        format!("{}/{}", self.num, self.den.max(1))
+    }
+    pub fn label(self) -> String {
+        if self.den == 1 {
+            self.num.to_string()
+        } else {
+            let text = format!("{:.3}", self.as_f64());
+            text.trim_end_matches('0').trim_end_matches('.').to_owned()
+        }
+    }
+}
 #[derive(serde::Serialize, serde::Deserialize, Copy, Clone, PartialEq, Default)]
 pub enum Policy {
     #[default]
@@ -67,6 +112,7 @@ pub enum Kind {
 pub struct Probe {
     pub path: PathBuf,
     pub size: [usize; 2],
+    pub fps: Fps,
     pub pages: Option<std::sync::Arc<crate::pages::Pages>>,
     pub kind: Kind,
     pub length: f64,
@@ -127,17 +173,40 @@ pub fn fit_within(source: [usize; 2], max: [usize; 2]) -> [usize; 2] {
     ]
 }
 
-fn picture(cmd: &mut Command, still: bool, size: [usize; 2]) {
+fn picture(cmd: &mut Command, still: bool, size: [usize; 2], fps: Fps) {
+    let cadence = if still {
+        String::new()
+    } else {
+        format!("fps={},", fps.ffmpeg())
+    };
     let filter = format!(
         "{}scale={}:{}:flags=bilinear,setsar=1",
-        if still { "" } else { "fps=30," },
-        size[0],
-        size[1]
+        cadence, size[0], size[1]
     );
     cmd.args([
         "-an", "-sn", "-vf", &filter, "-pix_fmt", "rgb24", "-f", "rawvideo",
     ]);
 }
+
+fn parse_rate(value: &serde_json::Value) -> Option<Fps> {
+    let text = value.as_str()?;
+    let (n, d) = if let Some((num, den)) = text.split_once('/') {
+        (num.parse::<u32>().ok()?, den.parse::<u32>().ok()?)
+    } else {
+        let rate = text.parse::<f64>().ok()?;
+        if !rate.is_finite() || rate <= 0. {
+            return None;
+        }
+        ((rate * 100000.).round() as u32, 100000u32)
+    };
+    if n == 0 || d == 0 {
+        return None;
+    }
+    let fps = Fps::new(n, d);
+    let rate = fps.as_f64();
+    (rate.is_finite() && (1.0..=240.0).contains(&rate)).then_some(fps)
+}
+
 pub fn probe(path: PathBuf) -> Result<Probe, String> {
     let path = path
         .canonicalize()
@@ -160,7 +229,7 @@ pub fn probe(path: PathBuf) -> Result<Probe, String> {
     let info = command("ffprobe")
         .args([
             "-show_entries",
-            "stream=codec_type,width,height:stream_side_data=rotation:format=duration",
+            "stream=codec_type,width,height,avg_frame_rate,r_frame_rate:stream_side_data=rotation:format=duration",
             "-of",
             "json",
         ])
@@ -183,6 +252,7 @@ pub fn probe(path: PathBuf) -> Result<Probe, String> {
     }
     let audio = has("audio") && kind != Kind::Still;
     let mut size = [W, H];
+    let mut fps = Fps::default();
     if let Some(v) = data["streams"]
         .as_array()
         .and_then(|a| a.iter().find(|s| s["codec_type"] == "video"))
@@ -198,6 +268,9 @@ pub fn probe(path: PathBuf) -> Result<Probe, String> {
         if rotation % 180 != 0 {
             size.swap(0, 1);
         }
+        fps = parse_rate(&v["avg_frame_rate"])
+            .or_else(|| parse_rate(&v["r_frame_rate"]))
+            .unwrap_or_default();
     }
     let poster = if kind != Kind::Music {
         if !has("video") {
@@ -245,6 +318,7 @@ pub fn probe(path: PathBuf) -> Result<Probe, String> {
     Ok(Probe {
         pages: None,
         size,
+        fps,
         path,
         kind,
         length,
@@ -281,11 +355,11 @@ pub fn camera(name: &str) -> Frames {
     cmd.args(["-an","-vf","fps=30,scale=1280:720:force_original_aspect_ratio=decrease,pad=1280:720:(ow-iw)/2:(oh-ih)/2,setsar=1","-pix_fmt","rgb24","-f","rawvideo"]);
     video_reader(cmd, None, 2, [W, H])
 }
-pub fn video(path: &Path, start: f64, looped: bool, frame_size: [usize; 2]) -> Frames {
+pub fn video(path: &Path, start: f64, looped: bool, frame_size: [usize; 2], fps: Fps) -> Frames {
     let policy = Policy::current();
     let attempt = |gpu| {
         let mut cmd = input(path, start, gpu, looped);
-        picture(&mut cmd, false, frame_size);
+        picture(&mut cmd, false, frame_size, fps);
         cmd
     };
     // Auto follows what the machine reported. Without a listed accelerator the
@@ -379,6 +453,23 @@ mod tests {
         assert_eq!(fit_within([0, 0], [W, H]), [W, H]);
     }
     #[test]
+    fn parses_frame_rates() {
+        assert_eq!(
+            parse_rate(&serde_json::json!("25/1")),
+            Some(Fps::new(25, 1))
+        );
+        assert_eq!(
+            parse_rate(&serde_json::json!("30000/1001")),
+            Some(Fps::new(30000, 1001))
+        );
+        assert_eq!(
+            parse_rate(&serde_json::json!("60000/1001")),
+            Some(Fps::new(60000, 1001))
+        );
+        assert_eq!(parse_rate(&serde_json::json!("0/0")), None);
+        assert_eq!(parse_rate(&serde_json::json!("n/a")), None);
+    }
+    #[test]
     #[ignore = "requires local FFmpeg and a generated fixture"]
     fn fixture() {
         let fixture = std::env::var("VRUST_FIXTURE")
@@ -386,12 +477,13 @@ mod tests {
         let p = probe(fixture.into()).unwrap();
         assert_eq!(p.kind, Kind::Clip);
         assert!(p.audio && p.length > 2.9);
+        assert!((p.fps.as_f64() - 30.).abs() < 0.01);
         assert_eq!(
             p.poster.as_ref().unwrap().size,
             fit_within(p.size, [W / 4, H / 4])
         );
         let mut sw = input(&p.path, 0., false, false);
-        picture(&mut sw, false, [W, H]);
+        picture(&mut sw, false, [W, H], Fps::default());
         let retry = video_reader(
             Command::new("invalid-vrust-test-command.exe"),
             Some(sw),
@@ -406,7 +498,7 @@ mod tests {
         );
         drop(retry);
         let target = fit_within(p.size, [W, H]);
-        let rx = video(&p.path, 0., false, target);
+        let rx = video(&p.path, 0., false, target, p.fps);
         let timer = std::time::Instant::now();
         let mut count = 0;
         let mut first = None;
@@ -425,6 +517,49 @@ mod tests {
         assert_eq!(count, 90);
         let mut audio = sound(&p.path, 1., 48000, false).into_iter();
         assert!(audio.any(|block| block.iter().any(|x| x[0].abs() > 0.01)));
+    }
+    #[test]
+    #[ignore = "requires 25fps FFmpeg fixture (VRUST_FIXTURE_25)"]
+    fn native_25fps_fixture() {
+        let fixture = std::env::var("VRUST_FIXTURE_25")
+            .expect("set VRUST_FIXTURE_25 to a generated 3 s 25 fps clip");
+        let p = probe(fixture.into()).unwrap();
+        assert_eq!(p.kind, Kind::Clip);
+        assert_eq!(p.fps, Fps::new(25, 1));
+        let target = fit_within(p.size, [W, H]);
+        let rx = video(&p.path, 0., false, target, p.fps);
+        let mut count = 0;
+        for _ in rx {
+            count += 1;
+        }
+        assert_eq!(count, 75);
+    }
+    #[test]
+    #[ignore = "requires NTSC FFmpeg fixtures (VRUST_FIXTURE_2997 / VRUST_FIXTURE_5994)"]
+    fn native_ntsc_fixtures() {
+        for (env, rate, frames) in [
+            (
+                "VRUST_FIXTURE_2997",
+                Fps::new(30000, 1001),
+                (89usize..=90).collect::<Vec<_>>(),
+            ),
+            (
+                "VRUST_FIXTURE_5994",
+                Fps::new(60000, 1001),
+                (179usize..=180).collect::<Vec<_>>(),
+            ),
+        ] {
+            let fixture = std::env::var(env)
+                .unwrap_or_else(|_| panic!("set {env} to a generated 3 s NTSC clip"));
+            let p = probe(fixture.into()).unwrap();
+            assert_eq!(p.fps, rate, "{env}");
+            let target = fit_within(p.size, [W, H]);
+            let mut count = 0;
+            for _ in video(&p.path, 0., false, target, p.fps) {
+                count += 1;
+            }
+            assert!(frames.contains(&count), "{env}: frames={count}");
+        }
     }
 }
 #[cfg(test)]

@@ -3,7 +3,7 @@ resolver = "3"
 
 [package]
 name = "v-rust"
-version = "0.6.2"
+version = "0.7.0"
 edition = "2024"
 publish = false
 license = "MIT OR Apache-2.0"

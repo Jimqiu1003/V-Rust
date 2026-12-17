@@ -174,6 +174,7 @@ impl Console {
                 pages: None,
                 size: [1280, 720],
                 kind: Kind::Still,
+                fps: media::Fps::default(),
                 length: 0.,
                 path: None,
                 audio: false,

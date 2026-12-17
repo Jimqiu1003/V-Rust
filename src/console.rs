@@ -360,12 +360,13 @@ impl Console {
                     DIM
                 },
             ) {
+                let frame = 1. / self.decks[i].fps.as_f64().max(1.);
                 match j {
                     0 => self.seek(i, 0., playing),
-                    1 => self.seek(i, pos - 1. / 30., false),
+                    1 => self.seek(i, pos - frame, false),
                     2 => self.seek(i, 0., false),
                     3 => self.toggle(i),
-                    4 => self.seek(i, pos + 1. / 30., false),
+                    4 => self.seek(i, pos + frame, false),
                     _ => self.input_action(self.decks[i].id, crate::controls::Action::Looping),
                 }
             }

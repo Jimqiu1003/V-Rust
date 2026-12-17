@@ -24,6 +24,14 @@ pub struct Session {
     stopping: bool,
     live: bool,
     exit_after: bool,
+    fps: media::Fps,
+}
+struct EncodeRequest {
+    path: Option<PathBuf>,
+    url: String,
+    rate: u32,
+    fps: media::Fps,
+    out_height: u16,
 }
 impl Session {
     pub fn label(&self, lang: crate::text::Lang) -> String {
@@ -68,6 +76,8 @@ impl Console {
         while audio.try_recv().is_ok() {}
         self.audio.enabled.store(true, Ordering::Relaxed);
         let rate = self.audio.rate;
+        let fps = self.output_fps();
+        let out_height = self.studio.out_height;
         self.controls.preview_out = false;
         if !self.output {
             self.arm_output();
@@ -85,9 +95,17 @@ impl Console {
             stopping: false,
             live,
             exit_after: false,
+            fps,
         });
+        let request = EncodeRequest {
+            path,
+            url: endpoint,
+            rate,
+            fps,
+            out_height,
+        };
         thread::spawn(move || {
-            let _ = tx.send(encode(path, endpoint, rx, done, audio, rate, repeated));
+            let _ = tx.send(encode(request, rx, done, audio, repeated));
         });
     }
     pub fn encode_tick(&mut self, ctx: &Context) {
@@ -146,6 +164,7 @@ impl Console {
                 crate::text::en_record_task(self.prefs.lang)
             });
             ui.label(s.label(self.prefs.lang));
+            ui.small(format!("{} fps", s.fps.label()));
             ui.small(format!(
                 "{} {}",
                 crate::text::tr("编码复用帧", "Encoder repeats"),
@@ -217,14 +236,19 @@ impl Console {
     }
 }
 fn encode(
-    path: Option<PathBuf>,
-    url: String,
+    request: EncodeRequest,
     frames: Receiver<Arc<ColorImage>>,
     stop: Receiver<()>,
     audio: Receiver<Vec<f32>>,
-    rate: u32,
     repeated: Arc<std::sync::atomic::AtomicU64>,
 ) -> Result<(), String> {
+    let EncodeRequest {
+        path,
+        url,
+        rate,
+        fps,
+        out_height,
+    } = request;
     let first = frames
         .recv_timeout(Duration::from_secs(8))
         .map_err(|_| crate::text::en_no_frame(L))?;
@@ -238,6 +262,14 @@ fn encode(
         .port();
     let mut cmd = media::command("ffmpeg");
     // Override the input protocol list for the second, local-only audio input.
+    let fps_text = fps.ffmpeg();
+    let gop = ((fps.as_f64() * 2.).round() as u32).max(1).to_string();
+    let target = scaled_output_size([first.width(), first.height()], out_height);
+    let filter = if out_height == 0 {
+        "scale=trunc(iw/2)*2:trunc(ih/2)*2".to_owned()
+    } else {
+        format!("scale={}:{}:flags=bilinear", target[0], target[1])
+    };
     cmd.args([
         "-n",
         "-f",
@@ -247,7 +279,7 @@ fn encode(
         "-s",
         &format!("{}x{}", first.width(), first.height()),
         "-framerate",
-        "30",
+        &fps_text,
         "-i",
         "pipe:0",
         "-protocol_whitelist",
@@ -265,7 +297,7 @@ fn encode(
         "-i",
         &format!("tcp://127.0.0.1:{port}"),
         "-vf",
-        "scale=trunc(iw/2)*2:trunc(ih/2)*2",
+        &filter,
         "-c:v",
         "libx264",
         "-preset",
@@ -275,7 +307,7 @@ fn encode(
         "-pix_fmt",
         "yuv420p",
         "-g",
-        "60",
+        &gop,
         "-c:a",
         "aac",
         "-b:a",
@@ -336,10 +368,13 @@ fn encode(
         let mut buf = Vec::new();
         let mut pending = Vec::new().into_iter();
         let mut tick = 0u64;
+        let num = fps.num.max(1) as u64;
+        let den = fps.den.max(1) as u64;
+        let samples_at = |t: u64| t * rate as u64 * den / num;
         let origin = Instant::now();
         while stop_audio.try_recv() == Err(crossbeam_channel::TryRecvError::Empty) {
             buf.clear();
-            for _ in 0..((tick + 1) * rate as u64 / 30 - tick * rate as u64 / 30) * 2 {
+            for _ in 0..(samples_at(tick + 1) - samples_at(tick)) * 2 {
                 if pending.len() == 0
                     && let Ok(chunk) = audio.try_recv()
                 {
@@ -353,7 +388,8 @@ fn encode(
 
             tick += 1;
             thread::sleep(
-                Duration::from_secs_f64(tick as f64 / 30.).saturating_sub(origin.elapsed()),
+                Duration::from_secs_f64(tick as f64 * den as f64 / num as f64)
+                    .saturating_sub(origin.elapsed()),
             );
         }
         true
@@ -362,6 +398,7 @@ fn encode(
     let mut current = first;
     let mut failure = None;
     let clock = Instant::now();
+    let fps_f = fps.as_f64().max(1.);
     let mut n = 0;
     while matches!(stop.try_recv(), Err(crossbeam_channel::TryRecvError::Empty)) {
         if audio_writer.is_finished() {
@@ -392,7 +429,7 @@ fn encode(
             repeated.fetch_add(1, Ordering::Relaxed);
         }
         n += 1;
-        thread::sleep(Duration::from_secs_f64(n as f64 / 30.).saturating_sub(clock.elapsed()));
+        thread::sleep(Duration::from_secs_f64(n as f64 / fps_f).saturating_sub(clock.elapsed()));
     }
     drop(vtx);
     drop(audio_stop);
@@ -417,5 +454,28 @@ fn encode(
             return Err(crate::text::en_end_timeout(L).into());
         }
         thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// Target capture size for a fixed output height; width follows the captured
+/// aspect ratio and is rounded to an even number for H.264 yuv420p.
+pub fn scaled_output_size(first: [usize; 2], height: u16) -> [usize; 2] {
+    if height == 0 || first[0] == 0 || first[1] == 0 {
+        return first;
+    }
+    let width = ((first[0] as f64 * height as f64 / first[1] as f64) / 2.).round() as usize * 2;
+    [width.max(2), height as usize]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fixed_output_height_keeps_capture_aspect() {
+        assert_eq!(scaled_output_size([960, 540], 720), [1280, 720]);
+        assert_eq!(scaled_output_size([1920, 1080], 720), [1280, 720]);
+        assert_eq!(scaled_output_size([1080, 1920], 1280), [720, 1280]);
+        assert_eq!(scaled_output_size([960, 540], 0), [960, 540]);
     }
 }

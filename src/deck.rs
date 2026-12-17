@@ -1,5 +1,5 @@
 //! Each deck owns its playhead and decoder. A take moves the prepared deck.
-use crate::media::{self, FPS, Frames, H, Kind, W};
+use crate::media::{self, Fps, Frames, H, Kind, W};
 use eframe::egui::{ColorImage, Context, TextureHandle, TextureOptions};
 use std::{path::PathBuf, time::Instant};
 
@@ -11,6 +11,8 @@ pub struct Source {
     pub pages: Option<std::sync::Arc<crate::pages::Pages>>,
     pub camera: bool,
     pub kind: Kind,
+    /// Native video frame rate; stills, titles and cameras use 30 fps.
+    pub fps: Fps,
     pub path: Option<PathBuf>,
     pub poster: Option<TextureHandle>,
     pub length: f64,
@@ -41,6 +43,8 @@ pub struct Deck {
     pub looped: bool,
     pub id: usize,
     pub size: [usize; 2],
+    /// Playback frame rate for this deck; zero only on a bare default deck.
+    pub fps: Fps,
     /// Pixel size of decoded frames. Non-16:9 clips keep their own aspect ratio.
     pub frame_size: [usize; 2],
     pub pos: f64,
@@ -84,13 +88,18 @@ impl Deck {
         } else {
             [W, H]
         };
+        let fps = if s.kind == Kind::Clip {
+            s.fps
+        } else {
+            Fps::default()
+        };
         let stream = if s.camera {
             Some(media::camera(&s.name))
         } else {
             s.path
                 .as_ref()
                 .filter(|_| s.kind == Kind::Clip)
-                .map(|p| media::video(p, at, looped, frame_size))
+                .map(|p| media::video(p, at, looped, frame_size, fps))
         };
         let frame = if stream.is_none() {
             s.poster.clone()
@@ -100,6 +109,7 @@ impl Deck {
         Self {
             id: s.id,
             size: s.size,
+            fps,
             frame_size,
             live: s.camera,
             pos: at,
@@ -132,13 +142,17 @@ impl Deck {
         if !self.playing || self.stream.is_none() {
             return None;
         }
-        let next = self.base + (self.shown + 1) as f64 / FPS;
+        let fps = self.fps.as_f64().max(1.);
+        let frame_ms = 1000. / fps;
+        let next = self.base + (self.shown + 1) as f64 / fps;
         // Only accelerate when a full frame behind. Avoid waking repeatedly
         // between two WASAPI clock updates for the same frame.
         Some(if next <= self.pos {
             8
         } else {
-            ((next - self.pos) * 1000.).ceil().clamp(31., 33.) as u64
+            ((next - self.pos) * 1000.)
+                .ceil()
+                .clamp(frame_ms * 0.93, frame_ms) as u64
         })
     }
     pub fn decoded(&self) -> i64 {
@@ -203,7 +217,7 @@ impl Deck {
             let wanted = if self.live {
                 self.shown + 2
             } else {
-                ((self.pos - self.base) * FPS).floor() as i64
+                ((self.pos - self.base) * self.fps.as_f64().max(1.)).floor() as i64
             };
             let mut latest = None;
             for _ in 0..4 {
@@ -276,6 +290,7 @@ mod tests {
             pages: None,
             camera: false,
             kind: Kind::Music,
+            fps: Fps::default(),
             path: Some(PathBuf::from("bgm.mp3")),
             poster: None,
             length: 10.,
@@ -296,9 +311,11 @@ mod tests {
         let mut clip = music();
         clip.kind = Kind::Clip;
         clip.path = None;
+        clip.fps = Fps::new(25, 1);
         clip.size = [1440, 1080];
         let deck = Deck::cue(&clip, 0., false, false);
         assert_eq!(deck.frame_size, [960, 720]);
+        assert_eq!(deck.fps, Fps::new(25, 1));
         clip.size = [1080, 1920];
         let deck = Deck::cue(&clip, 0., false, false);
         assert_eq!(deck.frame_size, [405, 720]);

@@ -129,6 +129,7 @@ pub fn render(path: PathBuf) -> Result<Probe, String> {
     Ok(Probe {
         path,
         kind: Kind::Still,
+        fps: crate::media::Fps::default(),
         audio: false,
         length: 0.,
         poster: Some(poster),
