@@ -69,6 +69,9 @@ impl Console {
         self.audio.enabled.store(true, Ordering::Relaxed);
         let rate = self.audio.rate;
         self.controls.preview_out = false;
+        if !self.output {
+            self.arm_output();
+        }
         self.output = true;
         self.studio.result = crate::text::en_starting(self.prefs.lang).into();
         self.studio.repeated = Default::default();

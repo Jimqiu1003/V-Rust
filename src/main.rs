@@ -125,6 +125,8 @@ struct Console {
     armed: bool,
     /// Last observed monitor size for the output window.
     out_device: Option<(f32, f32)>,
+    /// Intentional output open/move: ignore monitor-size churn until settled.
+    monitor_settle: Option<Instant>,
     /// User key bindings.
     keys: keys::Keys,
     /// Action waiting for its new chord.
@@ -245,6 +247,7 @@ impl Console {
             identify: false,
             armed: true,
             out_device: None,
+            monitor_settle: None,
             keys,
             capturing: None,
             prefs,

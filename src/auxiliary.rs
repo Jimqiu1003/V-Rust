@@ -2,6 +2,60 @@
 use crate::{Console, Dialog, widgets::*};
 use eframe::egui::*;
 impl Console {
+    /// Arm a fresh output session. A deliberate open/move must never show the
+    /// identify card: only a later, unexpected monitor change does.
+    pub fn arm_output(&mut self) {
+        self.out_device = None;
+        self.identify = false;
+        self.armed = true;
+        self.monitor_settle = Some(std::time::Instant::now());
+    }
+
+    pub fn show_output_on(&mut self, bounds: [i32; 4]) {
+        self.arm_output();
+        self.studio.destination = Some(bounds);
+        self.output = true;
+    }
+
+    pub fn show_output_here(&mut self) {
+        self.arm_output();
+        self.output = true;
+        self.full = true;
+    }
+
+    pub fn close_output(&mut self) {
+        self.output = false;
+        self.full = false;
+        self.out_device = None;
+        self.monitor_settle = None;
+        self.identify = false;
+        self.armed = true;
+    }
+
+    /// Handle monitor_size reports from the output window. A short settle
+    /// window absorbs the move/fullscreen transition; a real replacement after
+    /// that still disarms and shows the identify card.
+    pub fn observe_output_monitor(&mut self, key: (f32, f32), now: std::time::Instant) {
+        if self
+            .monitor_settle
+            .is_some_and(|t| now.saturating_duration_since(t) < std::time::Duration::from_secs(2))
+        {
+            self.out_device = Some(key);
+            return;
+        }
+        self.monitor_settle = None;
+        match self.out_device {
+            None => self.out_device = Some(key),
+            Some(old) if old != key => {
+                self.out_device = Some(key);
+                self.armed = false;
+                self.identify = true;
+                self.note = crate::text::out_changed(self.prefs.lang).into();
+            }
+            _ => {}
+        }
+    }
+
     pub fn stage(&mut self, ctx: &Context) {
         if !self.output {
             self.studio.stage_pixels = Vec2::ZERO;
@@ -24,8 +78,7 @@ impl Console {
                         self.dialog = Dialog::Settings;
                         self.studio.tab = 2;
                     } else {
-                        self.output = false;
-                        self.full = false;
+                        self.close_output();
                     }
                 }
                 if let Some([x, y, w, h]) = self.studio.destination.take() {
@@ -42,6 +95,7 @@ impl Console {
                     // in order on the next frame.
                     out.send_viewport_cmd(ViewportCommand::Fullscreen(true));
                     self.full = true;
+                    self.arm_output();
                     // `stage` is in logical points; the bounds are physical.
                     self.studio.stage = vec2(w as f32, h as f32) / ppp;
                 }
@@ -85,22 +139,13 @@ impl Console {
                         let r = ui.max_rect();
                         self.studio.stage = r.size();
                         self.studio.stage_pixels = r.size() * out.pixels_per_point();
-                        // A changed monitor footprint means the target may have
-                        // been swapped or reset. Demand a fresh confirmation
-                        // instead of silently painting program onto whatever is
-                        // now in that window's place.
+                        // A changed monitor footprint after an intentional
+                        // open/move settles still demands confirmation.
                         if let Some(size) = out.input(|i| i.viewport().monitor_size) {
-                            let key = (size.x, size.y);
-                            match self.out_device {
-                                None => self.out_device = Some(key),
-                                Some(old) if old != key => {
-                                    self.out_device = Some(key);
-                                    self.armed = false;
-                                    self.identify = true;
-                                    self.note = crate::text::out_changed(self.prefs.lang).into();
-                                }
-                                _ => {}
-                            }
+                            self.observe_output_monitor(
+                                (size.x, size.y),
+                                std::time::Instant::now(),
+                            );
                         }
                         if self.bus.dark() {
                             ui.painter().rect_filled(r, 0, BLACK);

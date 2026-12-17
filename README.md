@@ -9,7 +9,7 @@
 [![Platform](https://img.shields.io/badge/platform-Windows%20x64-0078D4.svg)](#系统要求)
 [![Release](https://img.shields.io/github/v/release/Jimqiu1003/V-Rust?include_prereleases&label=release)](https://github.com/Jimqiu1003/V-Rust/releases)
 
-> **0.6.0 · 首个开源预览版（彩排候选）**  
+> **0.6.1 · 开源预览版（彩排候选）**  
 > 适合功能试用、活动彩排和二次开发。正式活动请保留现有播出方案与硬件备用信号；已知边界见[验证与限制](#验证与限制)。
 
 ![V-Rust 控制台](docs/assets/screenshot.png)
@@ -33,15 +33,15 @@
 
 | 文件 | 说明 |
 |---|---|
-| `V-Rust-0.6.0-Setup-x64.exe` | 安装版，安装到当前用户目录，不清理工程与素材 |
-| `V-Rust-0.6.0-win64.zip` | 便携版，解压后直接运行 `V-Rust-0.6.0.exe` |
-| `V-Rust-0.6.0-SHA256SUMS.txt` | 发布包与 zip 的 SHA-256 校验值 |
+| `V-Rust-0.6.1-Setup-x64.exe` | 安装版，安装到当前用户目录，不清理工程与素材 |
+| `V-Rust-0.6.1-win64.zip` | 便携版，解压后直接运行 `V-Rust-0.6.1.exe` |
+| `V-Rust-0.6.1-SHA256SUMS.txt` | 发布包与 zip 的 SHA-256 校验值 |
 
 安装版与便携版二选一。发布包未做代码签名，首次运行可能出现 SmartScreen 提示；请在 PowerShell 中核对哈希：
 
 ```powershell
-Get-FileHash .\V-Rust-0.6.0-Setup-x64.exe -Algorithm SHA256
-Get-FileHash .\V-Rust-0.6.0-win64.zip -Algorithm SHA256
+Get-FileHash .\V-Rust-0.6.1-Setup-x64.exe -Algorithm SHA256
+Get-FileHash .\V-Rust-0.6.1-win64.zip -Algorithm SHA256
 ```
 
 便携包内另有 `SHA256SUMS.txt`，覆盖目录里的全部载荷文件。
@@ -59,7 +59,7 @@ Get-FileHash .\V-Rust-0.6.0-win64.zip -Algorithm SHA256
 2. 按 `F9` 直切，`F10` 淡化；`F8` 按当前面板执行 GO。
 3. 在「素材 / 节目单」中编排节目单；双击行编辑备注、起始页、触发与结束方式。
 4. 按 `F11` 冻结节目帧（声音继续），按 `F12` 进入应急黑场静音并锁定切换。
-5. 点击「显示输出」自动投到第一块非主屏并全屏；旁边箭头可选节目/预览/全屏/识别图。
+5. 点击「显示输出」自动投到第一块非主屏并全屏，直接显示节目画面，无需再按 Enter 确认；旁边箭头可选节目/预览/全屏/识别图。
 6. 录制或推流在底栏「录制 / 推流」中确认后启动；录制时保持输出窗口显示且不要改变尺寸。
 
 完整快捷键与现场流程见应用内「快捷键与操作」面板；也可参考[操作速览](#操作速览)。
@@ -138,7 +138,7 @@ cargo test --locked --release -- --ignored office_smoke --nocapture
 
 ## 验证与限制
 
-**0.6.0 本地验证**：`scripts/check.ps1` 通过 61 项 Rust 测试 + 1 项文档测试；`-Window` 双窗口烟测 30 秒通过（主进程 902 帧读取、1 帧合并跳过、首帧 233 ms，输出窗口开启）。`cargo fmt --check`、`cargo clippy -D warnings` 与 release 构建通过。
+**0.6.1 本地验证**：`scripts/check.ps1` 通过 62 项 Rust 测试 + 1 项文档测试；`-Window` 双窗口烟测 30 秒通过（输出窗口开启）。`cargo fmt --check`、`cargo clippy -D warnings` 与 release 构建通过。
 
 **尚未完成或未在本次验证中覆盖**：
 
@@ -188,7 +188,7 @@ V-Rust 源码采用 **MIT OR Apache-2.0** 双许可：
 
 **V-Rust** is an offline, native Windows x64 live production console written in Rust 2024 with egui/Glow. It provides PVW/PGM switching, transitions, cue sheets, PPT/PDF and Office playback, DirectShow camera input, a three-bus audio mixer, recording and RTMP streaming — without a WebView, account, subscription or network connection.
 
-- **Status**: 0.6.0, first open-source preview / rehearsal candidate. Not yet validated for full-show production; keep a backup signal path.
+- **Status**: 0.6.1, open-source preview / rehearsal candidate. Not yet validated for full-show production; keep a backup signal path.
 - **Download**: see [Releases](https://github.com/Jimqiu1003/V-Rust/releases). Packages are unsigned; verify SHA-256 before running.
 - **Build**: `cargo build --release --locked --no-default-features`; see [CONTRIBUTING.md](CONTRIBUTING.md).
 - **License**: source is dual-licensed **MIT OR Apache-2.0**. Bundled FFmpeg/FFprobe binaries are GPLv3 (Gyan 9.1 full build) and are invoked as separate processes; see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).

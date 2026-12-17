@@ -95,7 +95,12 @@ impl Console {
                                         }
                                         (2, 0) => self.jobs.pick(ui.ctx()),
                                         (2, 1) => self.dialog = Dialog::Title,
-                                        (3, 2) => self.output = true,
+                                        (3, 2) => {
+                                            if !self.output {
+                                                self.arm_output();
+                                            }
+                                            self.output = true;
+                                        }
                                         (3, 3) => {
                                             if self.slides.is_some() {
                                                 self.stop_office();
@@ -293,21 +298,16 @@ impl Console {
                 self.dialog = Dialog::Settings;
                 self.studio.tab = 2;
             } else if self.output {
-                self.output = false;
-                self.full = false;
+                self.close_output();
             } else {
                 // One press puts the picture on a screen and fills it, the way
                 // vMix's 显示输出 does. Detail lives behind the arrow.
                 match crate::display::preferred_screen(&self.studio.screens) {
-                    Some(screen) => {
-                        self.studio.destination = Some(screen.bounds);
-                        self.output = true;
-                    }
+                    Some(screen) => self.show_output_on(screen.bounds),
                     None => {
                         // Nothing enumerated yet: go fullscreen on the display
                         // the window is already on.
-                        self.output = true;
-                        self.full = true;
+                        self.show_output_here();
                     }
                 }
             }
@@ -341,7 +341,10 @@ impl Console {
                     .clicked()
                 {
                     self.controls.preview_out = pv;
-                    self.output = true;
+                    if !self.output {
+                        self.arm_output();
+                        self.output = true;
+                    }
                 }
             }
             ui.separator();
@@ -356,7 +359,10 @@ impl Console {
                 )
                 .clicked()
             {
-                self.output = true;
+                if !self.output {
+                    self.arm_output();
+                    self.output = true;
+                }
                 self.full = !self.full;
             }
             if ui
@@ -370,6 +376,7 @@ impl Console {
                     ))
                 });
             }
+            let mut chosen_screen = None;
             for (index, screen) in self.studio.screens.iter().enumerate() {
                 if ui
                     .add_enabled(
@@ -383,10 +390,12 @@ impl Console {
                     )
                     .clicked()
                 {
-                    self.full = false;
-                    self.output = true;
-                    self.studio.destination = Some(screen.bounds);
+                    chosen_screen = Some(screen.bounds);
                 }
+            }
+            if let Some(bounds) = chosen_screen {
+                self.full = false;
+                self.show_output_on(bounds);
             }
             if ui
                 .button(crate::text::out_picture(self.prefs.lang))

@@ -1363,6 +1363,29 @@ mod tests {
         assert_eq!(app.decks[1].pos, 0.);
     }
     #[test]
+    fn intentional_output_move_skips_identify_card() {
+        let ctx = Context::default();
+        let mut app = Console::new(&ctx);
+        app.show_output_on([1920, 0, 1920, 1080]);
+        assert!(app.output && app.armed && !app.identify);
+        let opened = app.monitor_settle.unwrap();
+        app.observe_output_monitor((1920., 1080.), opened + Duration::from_millis(50));
+        assert!(app.armed && !app.identify);
+        app.observe_output_monitor((1280., 720.), opened + Duration::from_millis(100));
+        assert!(app.armed && !app.identify);
+        let settled = opened + Duration::from_secs(3);
+        app.observe_output_monitor((1280., 720.), settled);
+        assert!(app.armed && !app.identify);
+        app.observe_output_monitor((800., 600.), settled);
+        assert!(!app.armed && app.identify);
+        app.close_output();
+        assert!(!app.output && app.armed && !app.identify);
+        app.show_output_on([0, 0, 1920, 1080]);
+        let reopened = app.monitor_settle.unwrap();
+        app.observe_output_monitor((1920., 1080.), reopened + Duration::from_millis(500));
+        assert!(app.armed && !app.identify);
+    }
+    #[test]
     fn empty_pool_and_builtin_removal() {
         let ctx = Context::default();
         let mut app = Console::new(&ctx);
