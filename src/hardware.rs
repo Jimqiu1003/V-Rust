@@ -19,6 +19,14 @@ static ACCELERATOR: AtomicU8 = AtomicU8::new(0);
 /// job object, which is what a managed desktop image often applies, so ask the
 /// runtime instead of trusting the package label.
 pub fn cores() -> usize {
+    // Diagnostic override for reproducing a lower-end host (or matching a
+    // school machine's thread budget) while CPU affinity limits the process.
+    if let Ok(text) = std::env::var("VRUST_CORES")
+        && let Ok(cores) = text.parse::<usize>()
+        && (1..=256).contains(&cores)
+    {
+        return cores;
+    }
     thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(4)

@@ -9,7 +9,7 @@
 [![Platform](https://img.shields.io/badge/platform-Windows%20x64-0078D4.svg)](#系统要求)
 [![Release](https://img.shields.io/github/v/release/Jimqiu1003/V-Rust?include_prereleases&label=release)](https://github.com/Jimqiu1003/V-Rust/releases)
 
-> **0.8.1 · 开源预览版（彩排候选）**  
+> **0.8.2 · 开源预览版（彩排候选）**  
 > 适合功能试用、活动彩排和二次开发。正式活动请保留现有播出方案与硬件备用信号；已知边界见[验证与限制](#验证与限制)。
 
 ![V-Rust 控制台](docs/assets/screenshot.png)
@@ -33,17 +33,17 @@
 
 | 文件 | 说明 |
 |---|---|
-| `V-Rust-0.8.1-Setup-x64.exe` | 完整安装版，内置 FFmpeg/FFprobe，安装到当前用户目录 |
-| `V-Rust-0.8.1-win64.zip` | 完整便携版，内置 FFmpeg/FFprobe，解压即用 |
-| `V-Rust-0.8.1-win64-lite.zip` | Lite 便携版，仅含 V-Rust 本体与文档，使用已有的 FFmpeg/FFprobe |
-| `V-Rust-0.8.1-SHA256SUMS.txt` | 发布包与 zip 的 SHA-256 校验值 |
+| `V-Rust-0.8.2-Setup-x64.exe` | 完整安装版，内置 FFmpeg/FFprobe，安装到当前用户目录 |
+| `V-Rust-0.8.2-win64.zip` | 完整便携版，内置 FFmpeg/FFprobe，解压即用 |
+| `V-Rust-0.8.2-win64-lite.zip` | Lite 便携版，仅含 V-Rust 本体与文档，使用已有的 FFmpeg/FFprobe |
+| `V-Rust-0.8.2-SHA256SUMS.txt` | 发布包与 zip 的 SHA-256 校验值 |
 
 完整版与 Lite 版二选一。完整包开箱即用；Lite 包面向已经配置好 FFmpeg 的电脑，无网络学校电脑的配置与后续“只更新 V-Rust 本体”的步骤见 [docs/LITE.md](docs/LITE.md)。发布包未做代码签名，首次运行可能出现 SmartScreen 提示；请在 PowerShell 中核对哈希：
 
 ```powershell
-Get-FileHash .\V-Rust-0.8.1-Setup-x64.exe -Algorithm SHA256
-Get-FileHash .\V-Rust-0.8.1-win64.zip -Algorithm SHA256
-Get-FileHash .\V-Rust-0.8.1-win64-lite.zip -Algorithm SHA256
+Get-FileHash .\V-Rust-0.8.2-Setup-x64.exe -Algorithm SHA256
+Get-FileHash .\V-Rust-0.8.2-win64.zip -Algorithm SHA256
+Get-FileHash .\V-Rust-0.8.2-win64-lite.zip -Algorithm SHA256
 ```
 
 便携包内另有 `SHA256SUMS.txt`，覆盖目录里的全部载荷文件。
@@ -142,10 +142,11 @@ cargo test --locked --release -- --ignored office_smoke --nocapture
 ```
 
 - GitHub Actions 的 Windows CI 运行格式、测试、文档测试、Clippy 与无默认 feature 构建；不运行需要本机 Office/FFmpeg 夹具的显式忽略项。
+- 复现低端机：可用 `VRUST_CORES=8`（或 4）叠加系统 CPU 亲和性限制，让 V-Rust 的线程预算按学校档位分配；Windows 的 `available_parallelism` 不会自动读取进程亲和性，因此该环境变量用于把 CPU 配额与线程预算对齐。
 
 ## 验证与限制
 
-**0.8.1 本地验证**：`scripts/check.ps1` 通过 70 项 Rust 测试 + 1 项文档测试；生成并验证 25fps、29.97fps、59.94fps 夹具，确认解码输出帧数与源帧率一致。独立进程性能测试 10 秒运行通过（25fps / 1080p / 录制编码：读取 253 帧、跳帧 0、1 个编码复用帧，结论 A）。`cargo fmt --check`、`cargo clippy -D warnings` 与 release 构建通过。
+**0.8.2 本地验证**：`scripts/check.ps1` 通过 70 项 Rust 测试 + 1 项文档测试；生成并验证 25fps、29.97fps、59.94fps 夹具，确认解码输出帧数与源帧率一致。独立进程性能测试 10 秒运行通过（25fps / 1080p / 录制编码：读取 253 帧、跳帧 0、1 个编码复用帧，结论 A）。受限复测（4 个现代性能核/8 线程 + Intel 集显 + 硬件解码 + 25fps/1080p 录制编码）：默认低配关闭为 **B · 可用**（丢帧 1.6%–2.0%，编码复用 7 帧）；开启低配性能模式为 **B · 可用**（丢帧 0.79%，编码复用 3 帧）。详情见 [docs/releases/0.8.2.md](docs/releases/0.8.2.md)。`cargo fmt --check`、`cargo clippy -D warnings` 与 release 构建通过。
 
 **尚未完成或未在本次验证中覆盖**：
 
@@ -199,7 +200,7 @@ V-Rust 源码采用 **MIT OR Apache-2.0** 双许可：
 
 **V-Rust** is an offline, native Windows x64 live production console written in Rust 2024 with egui/Glow. It provides PVW/PGM switching, transitions, cue sheets, PPT/PDF and Office playback, DirectShow camera input, a three-bus audio mixer, recording and RTMP streaming — without a WebView, account, subscription or network connection.
 
-- **Status**: 0.8.1, open-source preview / rehearsal candidate. Not yet validated for full-show production; keep a backup signal path.
+- **Status**: 0.8.2, open-source preview / rehearsal candidate. Not yet validated for full-show production; keep a backup signal path.
 - **Download**: see [Releases](https://github.com/Jimqiu1003/V-Rust/releases). Packages are unsigned; verify SHA-256 before running.
 - **Build**: `cargo build --release --locked --no-default-features`; see [CONTRIBUTING.md](CONTRIBUTING.md).
 - **License**: source is dual-licensed **MIT OR Apache-2.0**. Bundled FFmpeg/FFprobe binaries are GPLv3 (Gyan 9.1 full build) and are invoked as separate processes; see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
