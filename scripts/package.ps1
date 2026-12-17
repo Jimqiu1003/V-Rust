@@ -1,57 +1,104 @@
-# Build the portable Windows release folder and zip.
+# Build full and Lite portable Windows release folders and zips.
 #
-#   powershell -NoProfile -Command "& { . .\scripts\package.ps1 }"
+#   pwsh -NoProfile -File scripts\package.ps1
 #
-# Expects a release build already present in target\x86_64-pc-windows-msvc\release. Produces
-# dist\V-Rust-<version>-win64\ and the matching .zip.
+# Expects a release build already present in target\x86_64-pc-windows-msvc\release.
+# Produces:
+#   dist\V-Rust-<version>-win64\             full offline package (FFmpeg + FFprobe)
+#   dist\V-Rust-<version>-win64.zip
+#   dist\V-Rust-<version>-win64-lite\        app only, uses existing FFmpeg/FFprobe
+#   dist\V-Rust-<version>-win64-lite.zip
+#
+# Zips use .NET SmallestSize when available (PowerShell 7); Windows PowerShell
+# falls back to Optimal. Both are far better than Compress-Archive -Fastest.
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 Set-Location $root
 
 $version = (Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"').Matches[0].Groups[1].Value
 $name = "V-Rust-$version-win64"
+$liteName = "V-Rust-$version-win64-lite"
 $dist = Join-Path $root 'dist'
 $out = Join-Path $dist $name
-if ((Test-Path $out) -or (Test-Path "$out.zip")) { throw "Package exists: $out" }
-New-Item -ItemType Directory -Force -Path $out | Out-Null
+$liteOut = Join-Path $dist $liteName
+$zip = Join-Path $dist "$name.zip"
+$liteZip = Join-Path $dist "$liteName.zip"
+foreach ($p in @($out, $liteOut, $zip, $liteZip)) {
+    if (Test-Path $p) { throw "Package exists: $p" }
+}
 
 $exe = Join-Path $root 'target\x86_64-pc-windows-msvc\release\v-rust.exe'
 if (-not (Test-Path $exe)) { throw "release binary missing: $exe" }
-Copy-Item $exe (Join-Path $out "V-Rust-$version.exe")
 
-# Runtime pieces the app looks for beside itself.
+function Copy-Docs([string]$dest) {
+    foreach ($doc in 'README.md', 'CHANGELOG.md', 'LICENSE-MIT', 'LICENSE-APACHE', 'THIRD_PARTY_NOTICES.md') {
+        if (Test-Path $doc) { Copy-Item $doc $dest }
+    }
+    $docsOut = Join-Path $dest 'docs'
+    New-Item -ItemType Directory -Force -Path $docsOut | Out-Null
+    foreach ($doc in 'docs\ARCHITECTURE.md', 'docs\LITE.md', 'docs\ROADMAP.md') {
+        if (Test-Path $doc) { Copy-Item $doc (Join-Path $docsOut (Split-Path -Leaf $doc)) }
+    }
+}
+
+function Write-Sums([string]$dest) {
+    $destFull = (Resolve-Path -LiteralPath $dest).Path
+    $sums = Get-ChildItem -LiteralPath $destFull -Recurse -File |
+        Where-Object { $_.Name -ne 'SHA256SUMS.txt' } |
+        Sort-Object FullName |
+        ForEach-Object {
+            $h = (Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash.ToLower()
+            $rel = $_.FullName.Substring($destFull.Length + 1).Replace('\', '/')
+            "$h  $rel"
+        }
+    $sums | Set-Content (Join-Path $destFull 'SHA256SUMS.txt') -Encoding ASCII
+}
+
+function Compress-Smallest([string]$srcDir, [string]$zipPath) {
+    Add-Type -AssemblyName System.IO.Compression
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    $srcFull = (Resolve-Path -LiteralPath $srcDir).Path
+    $level = [System.IO.Compression.CompressionLevel]::Optimal
+    if ([Enum]::GetNames([System.IO.Compression.CompressionLevel]) -contains 'SmallestSize') {
+        $level = [System.IO.Compression.CompressionLevel]::SmallestSize
+    }
+    $archive = [System.IO.Compression.ZipFile]::Open($zipPath, [System.IO.Compression.ZipArchiveMode]::Create)
+    try {
+        Get-ChildItem -LiteralPath $srcFull -Recurse -File | Sort-Object FullName | ForEach-Object {
+            $rel = $_.FullName.Substring($srcFull.Length + 1).Replace('\', '/')
+            [void][System.IO.Compression.ZipFileExtensions]::CreateEntryFromFile($archive, $_.FullName, $rel, $level)
+        }
+    } finally {
+        $archive.Dispose()
+    }
+}
+
+# Full package: self-contained offline runtime.
+New-Item -ItemType Directory -Force -Path $out | Out-Null
+Copy-Item $exe (Join-Path $out "V-Rust-$version.exe")
 $media = if ($env:VRUST_MEDIA_DIR) { $env:VRUST_MEDIA_DIR } else {
     Get-ChildItem -LiteralPath $dist -Directory -Filter 'V-Rust-*-win64' | Where-Object {
         $_.FullName -ne $out -and (Test-Path (Join-Path $_.FullName 'FFmpeg-LICENSE.txt'))
     } | Sort-Object LastWriteTime -Descending | Select-Object -First 1 -ExpandProperty FullName
 }
 if (!$media) { throw 'Set VRUST_MEDIA_DIR to the FFmpeg runtime directory' }
-if (Test-Path (Join-Path $media 'ffmpeg.exe')) {
-    Copy-Item (Join-Path $media 'ffmpeg.exe') $out
-    Copy-Item (Join-Path $media 'ffprobe.exe') $out
-    Copy-Item (Join-Path $media 'FFmpeg-LICENSE.txt') $out
+foreach ($file in 'ffmpeg.exe', 'ffprobe.exe', 'FFmpeg-LICENSE.txt') {
+    $src = Join-Path $media $file
+    if (!(Test-Path $src)) { throw "missing runtime file: $src" }
+    Copy-Item $src $out
 }
-else {
-    throw 'ffmpeg.exe not found in the previous dist; the package will need FFmpeg on PATH'
-}
+Copy-Docs $out
+Write-Sums $out
+Compress-Smallest $out $zip
 
-foreach ($doc in 'README.md', 'CHANGELOG.md', 'LICENSE-MIT', 'LICENSE-APACHE', 'THIRD_PARTY_NOTICES.md') {
-    if (Test-Path $doc) { Copy-Item $doc $out }
-}
+# Lite package: app + docs only. Expects FFmpeg/FFprobe beside the exe or on PATH.
+New-Item -ItemType Directory -Force -Path $liteOut | Out-Null
+Copy-Item $exe (Join-Path $liteOut "V-Rust-$version.exe")
+Copy-Docs $liteOut
+Write-Sums $liteOut
+Compress-Smallest $liteOut $liteZip
 
-# Checksums over everything shipped.
-$sums = Get-ChildItem $out -File | Where-Object { $_.Name -ne 'SHA256SUMS.txt' } | ForEach-Object {
-    $h = (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower()
-    "$h  $($_.Name)"
-}
-$sums | Set-Content (Join-Path $out 'SHA256SUMS.txt') -Encoding ASCII
-
-$zip = Join-Path $dist "$name.zip"
-
-Compress-Archive -Path (Join-Path $out '*') -DestinationPath $zip -CompressionLevel Fastest
-
-$sizeMb = [math]::Round((Get-Item $zip).Length / 1MB, 1)
-Write-Output "folder $out"
-Write-Output "zip    $zip ($sizeMb MB)"
-Get-ChildItem $out -File | Sort-Object Length -Descending |
-    ForEach-Object { Write-Output ("  {0,8:N1} MB  {1}" -f ($_.Length / 1MB), $_.Name) }
+Write-Output "full folder $out"
+Write-Output "full zip    $zip ($([math]::Round((Get-Item $zip).Length / 1MB, 1)) MiB)"
+Write-Output "lite folder $liteOut"
+Write-Output "lite zip    $liteZip ($([math]::Round((Get-Item $liteZip).Length / 1MB, 1)) MiB)"

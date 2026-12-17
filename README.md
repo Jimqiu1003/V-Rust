@@ -9,7 +9,7 @@
 [![Platform](https://img.shields.io/badge/platform-Windows%20x64-0078D4.svg)](#系统要求)
 [![Release](https://img.shields.io/github/v/release/Jimqiu1003/V-Rust?include_prereleases&label=release)](https://github.com/Jimqiu1003/V-Rust/releases)
 
-> **0.6.1 · 开源预览版（彩排候选）**  
+> **0.6.2 · 开源预览版（彩排候选）**  
 > 适合功能试用、活动彩排和二次开发。正式活动请保留现有播出方案与硬件备用信号；已知边界见[验证与限制](#验证与限制)。
 
 ![V-Rust 控制台](docs/assets/screenshot.png)
@@ -33,15 +33,17 @@
 
 | 文件 | 说明 |
 |---|---|
-| `V-Rust-0.6.1-Setup-x64.exe` | 安装版，安装到当前用户目录，不清理工程与素材 |
-| `V-Rust-0.6.1-win64.zip` | 便携版，解压后直接运行 `V-Rust-0.6.1.exe` |
-| `V-Rust-0.6.1-SHA256SUMS.txt` | 发布包与 zip 的 SHA-256 校验值 |
+| `V-Rust-0.6.2-Setup-x64.exe` | 完整安装版，内置 FFmpeg/FFprobe，安装到当前用户目录 |
+| `V-Rust-0.6.2-win64.zip` | 完整便携版，内置 FFmpeg/FFprobe，解压即用 |
+| `V-Rust-0.6.2-win64-lite.zip` | Lite 便携版，仅含 V-Rust 本体与文档，使用已有的 FFmpeg/FFprobe |
+| `V-Rust-0.6.2-SHA256SUMS.txt` | 发布包与 zip 的 SHA-256 校验值 |
 
-安装版与便携版二选一。发布包未做代码签名，首次运行可能出现 SmartScreen 提示；请在 PowerShell 中核对哈希：
+完整版与 Lite 版二选一。完整包开箱即用；Lite 包面向已经配置好 FFmpeg 的电脑，无网络学校电脑的配置与后续“只更新 V-Rust 本体”的步骤见 [docs/LITE.md](docs/LITE.md)。发布包未做代码签名，首次运行可能出现 SmartScreen 提示；请在 PowerShell 中核对哈希：
 
 ```powershell
-Get-FileHash .\V-Rust-0.6.1-Setup-x64.exe -Algorithm SHA256
-Get-FileHash .\V-Rust-0.6.1-win64.zip -Algorithm SHA256
+Get-FileHash .\V-Rust-0.6.2-Setup-x64.exe -Algorithm SHA256
+Get-FileHash .\V-Rust-0.6.2-win64.zip -Algorithm SHA256
+Get-FileHash .\V-Rust-0.6.2-win64-lite.zip -Algorithm SHA256
 ```
 
 便携包内另有 `SHA256SUMS.txt`，覆盖目录里的全部载荷文件。
@@ -51,7 +53,7 @@ Get-FileHash .\V-Rust-0.6.1-win64.zip -Algorithm SHA256
 - Windows 10 1809+ 或 Windows 11，64 位
 - 显卡驱动支持 OpenGL 3.3（系统自带的 `opengl32.dll` 只有 1.1）
 - 使用微软雅黑字体与默认音频输出设备
-- 可执行文件静态链接 C/C++ 运行库；便携包与安装包自带 FFmpeg / FFprobe，无需配置 PATH
+- 可执行文件静态链接 C/C++ 运行库；完整便携包与安装包自带 FFmpeg / FFprobe，无需配置 PATH；Lite 包需已有 FFmpeg / FFprobe（同目录或 PATH）
 
 ### 第一次上手
 
@@ -117,11 +119,11 @@ cargo build --release --locked --no-default-features
 
 # 便携包与 NSIS 安装包
 cargo build --release --locked --no-default-features --target x86_64-pc-windows-msvc
-powershell -NoProfile -ExecutionPolicy Bypass -File scripts\package.ps1
-powershell -NoProfile -ExecutionPolicy Bypass -File scripts\installer.ps1
+pwsh -NoProfile -File scripts\package.ps1
+pwsh -NoProfile -File scripts\installer.ps1
 ```
 
-`package.ps1` 会从 `dist` 中最近的旧包复制 FFmpeg/FFprobe 与许可文本；也可用 `VRUST_MEDIA_DIR` 指定运行时目录。`installer.ps1` 接受 `-Compiler` 指定 `makensis.exe`。
+`package.ps1` 会生成完整包与 Lite 包两个 zip（使用 .NET `SmallestSize` 最高 Deflate 压缩；Windows PowerShell 5.1 自动回退 `Optimal`，建议用 `pwsh`），并从 `dist` 中最近的旧包复制 FFmpeg/FFprobe 与许可文本；也可用 `VRUST_MEDIA_DIR` 指定运行时目录。Lite 包只含本体、文档与校验清单。`installer.ps1` 接受 `-Compiler` 指定 `makensis.exe`。
 
 ### 测试边界
 
@@ -138,7 +140,7 @@ cargo test --locked --release -- --ignored office_smoke --nocapture
 
 ## 验证与限制
 
-**0.6.1 本地验证**：`scripts/check.ps1` 通过 62 项 Rust 测试 + 1 项文档测试；`-Window` 双窗口烟测 30 秒通过（输出窗口开启）。`cargo fmt --check`、`cargo clippy -D warnings` 与 release 构建通过。
+**0.6.2 本地验证**：`scripts/check.ps1` 通过 62 项 Rust 测试 + 1 项文档测试；`-Window` 双窗口烟测 30 秒通过（输出窗口开启）。`cargo fmt --check`、`cargo clippy -D warnings` 与 release 构建通过。完整 zip 使用 `SmallestSize` 压缩后为 **183.1 MB**（比 0.6.1 的 199.2 MB 小 16.1 MB）；新增的 Lite zip 为 **2.9 MB**。
 
 **尚未完成或未在本次验证中覆盖**：
 
@@ -168,6 +170,10 @@ Console（Bus、Cue Sheet、Jobs、对话框、快捷键、工程快照）
 
 更细的模块职责、线程模型与安全边界见 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)。
 
+## 路线图
+
+后续计划记录在 [docs/ROADMAP.md](docs/ROADMAP.md)。长期专项是**自建 V-Rust 专用精简 FFmpeg 发行版**，目标把完整离线包压到当前体积的几分之一；当前先用完整包 + Lite 包 + 最高压缩 zip 过渡。该专项尚未开始。
+
 ## 许可证
 
 V-Rust 源码采用 **MIT OR Apache-2.0** 双许可：
@@ -175,7 +181,7 @@ V-Rust 源码采用 **MIT OR Apache-2.0** 双许可：
 - [LICENSE-MIT](LICENSE-MIT)
 - [LICENSE-APACHE](LICENSE-APACHE)
 
-**FFmpeg 注意**：发行包内置的 `ffmpeg.exe` / `ffprobe.exe` 来自 Gyan FFmpeg 9.1 full build（`--enable-gpl --enable-version3`），以 **GPLv3** 分发，随包附带 `FFmpeg-LICENSE.txt`。它们作为独立进程调用，不链接进 V-Rust 可执行文件。重新分发带 FFmpeg 的安装包/便携包时，请遵守 GPLv3 的源码提供等义务；详见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
+**FFmpeg 注意**：完整发行包内置的 `ffmpeg.exe` / `ffprobe.exe` 来自 Gyan FFmpeg 9.1 full build（`--enable-gpl --enable-version3`），以 **GPLv3** 分发，随包附带 `FFmpeg-LICENSE.txt`。它们作为独立进程调用，不链接进 V-Rust 可执行文件。重新分发带 FFmpeg 的安装包/便携包时，请遵守 GPLv3 的源码提供等义务；Lite 包不包含 FFmpeg 二进制。详见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
 
 ## 参与贡献
 
@@ -188,7 +194,7 @@ V-Rust 源码采用 **MIT OR Apache-2.0** 双许可：
 
 **V-Rust** is an offline, native Windows x64 live production console written in Rust 2024 with egui/Glow. It provides PVW/PGM switching, transitions, cue sheets, PPT/PDF and Office playback, DirectShow camera input, a three-bus audio mixer, recording and RTMP streaming — without a WebView, account, subscription or network connection.
 
-- **Status**: 0.6.1, open-source preview / rehearsal candidate. Not yet validated for full-show production; keep a backup signal path.
+- **Status**: 0.6.2, open-source preview / rehearsal candidate. Not yet validated for full-show production; keep a backup signal path.
 - **Download**: see [Releases](https://github.com/Jimqiu1003/V-Rust/releases). Packages are unsigned; verify SHA-256 before running.
 - **Build**: `cargo build --release --locked --no-default-features`; see [CONTRIBUTING.md](CONTRIBUTING.md).
 - **License**: source is dual-licensed **MIT OR Apache-2.0**. Bundled FFmpeg/FFprobe binaries are GPLv3 (Gyan 9.1 full build) and are invoked as separate processes; see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).

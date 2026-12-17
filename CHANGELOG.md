@@ -1,5 +1,12 @@
 # 版本记录
 
+## 0.6.2 · 更小的 zip 与 Lite 包
+
+- 完整便携 zip 从 `Compress-Archive -CompressionLevel Fastest`（逐文件 Deflate 快速档）改为 .NET `SmallestSize` 最高压缩（PowerShell 7），保持文件内容不变、仅压缩更紧；Windows PowerShell 5.1 回退 `Optimal`。
+- 新增 `V-Rust-<版本>-win64-lite.zip`：只含 V-Rust 本体、README/CHANGELOG、许可证与文档，不内置 FFmpeg/FFprobe；适合已有 FFmpeg 的电脑，以后只替换 V-Rust 本体。
+- 完整包与安装包附带 `docs/LITE.md`、`docs/ARCHITECTURE.md`、`docs/ROADMAP.md`；新增无网络学校工作电脑的 FFmpeg 一次性配置与 Lite 更新指南。
+- 将“自建 V-Rust 专用精简 FFmpeg 发行版”写入 [docs/ROADMAP.md](docs/ROADMAP.md) 长期计划，尚未开始。
+
 ## 0.6.1 · 输出直接上屏
 
 - 修复点击「显示输出」或选择显示器后，窗口移到副屏引起的监视器尺寸变化被误判为显示器被替换，先显示识别黑屏、必须再按 Enter 才出画的问题。
