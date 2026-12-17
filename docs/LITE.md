@@ -57,6 +57,40 @@ C:\V-Rust\
 
 > 注意：不要把新的完整包直接解压覆盖到 `C:\V-Rust\`，否则可能连带替换或覆盖 FFmpeg；更新本体请使用 Lite 包或只复制 exe。
 
+## 方案 A+：同目录 + PATH（两者同时使用）
+
+如果希望 V-Rust 优先使用同目录的 FFmpeg，同时让 PowerShell、其他软件也能直接运行 `ffmpeg` / `ffprobe`，**只需要把同一个 `C:\V-Rust` 目录加入 PATH，不要复制两份 FFmpeg**。
+
+1. 先按方案 A 把 `ffmpeg.exe`、`ffprobe.exe`、`FFmpeg-LICENSE.txt` 和 `V-Rust.exe` 放在 `C:\V-Rust\`。
+2. 把 `C:\V-Rust` 加入当前用户的 PATH（无需管理员权限）：
+   - 图形界面：按 `Win + R` 输入 `sysdm.cpl` → 高级 → 环境变量 → 用户变量里的 `Path` → 编辑 → 新建 → 填 `C:\V-Rust` → 连续确定。
+   - 或在 PowerShell 中执行（只改当前用户，不覆盖系统 PATH）：
+
+```powershell
+$dir = 'C:\V-Rust'
+$old = [Environment]::GetEnvironmentVariable('Path', 'User')
+if (($old -split ';') -notcontains $dir) {
+    $new = if ([string]::IsNullOrWhiteSpace($old)) { $dir } else { $old.TrimEnd(';') + ';' + $dir }
+    [Environment]::SetEnvironmentVariable('Path', $new, 'User')
+}
+```
+
+3. **关闭并重新打开 PowerShell / 资源管理器**，然后验证：
+
+```powershell
+where.exe ffmpeg
+where.exe ffprobe
+ffmpeg -version
+ffprobe -version
+```
+
+`where.exe` 应能找到 `C:\V-Rust\ffmpeg.exe` 与 `C:\V-Rust\ffprobe.exe`。
+如果机房电脑由多个操作员使用不同 Windows 账户，请让管理员把 `C:\V-Rust` 加入**系统变量 Path**（需要管理员权限），或用组策略统一推送。
+
+4. 以后更新仍然只替换 `C:\V-Rust\V-Rust.exe`；同目录的 FFmpeg、PATH 条目都不需要改。**不要移动或改名 `C:\V-Rust` 文件夹**，否则 PATH 会失效。
+
+> 如果 `where.exe ffmpeg` 首先显示另一个旧版本，V-Rust 仍会优先用同目录的版本；若想让命令行也固定用 `C:\V-Rust`，请让管理员调整系统 PATH 顺序，或命令行中直接调用 `C:\V-Rust\ffmpeg.exe`。
+
 ## 方案 B：PATH 方式（机房统一管理）
 
 如果多台电脑由管理员统一维护，可以把 FFmpeg 放到固定目录并加入系统 PATH：
