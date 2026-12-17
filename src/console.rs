@@ -1,0 +1,560 @@
+//! Docked workspace and both transport panels.
+use crate::{
+    Console, Kind,
+    glyph::{Icon::*, draw, tool},
+    widgets::*,
+};
+use eframe::egui::*;
+impl Console {
+    pub fn draw(&mut self, ctx: &Context) {
+        CentralPanel::default()
+            .frame(Frame::NONE.fill(RULE))
+            .show(ctx, |ui| {
+                let (w, h) = (
+                    ui.max_rect().width().max(780.),
+                    ui.max_rect().height().max(490.),
+                );
+                self.top(ui, w);
+                let d = crate::layout::Layout::new(w, h, self.workspace);
+                if let Some(i) = self.zoomed {
+                    self.monitor(
+                        ui,
+                        rect(0., d.preview.top(), w, h - d.preview.top() - 29.),
+                        i,
+                    );
+                    self.status(ui, w, h - 28.);
+                    return;
+                }
+                self.monitor(ui, d.preview, 0);
+                self.monitor(ui, d.program, 1);
+                if d.horizontal {
+                    self.row(ui, d.keys);
+                } else {
+                    self.strip(ui, d.keys);
+                }
+                self.inputs(ui, d.pool);
+                if d.mix_visible {
+                    self.mixer(ui, d.mixer);
+                }
+                if let Some(r) = d.inspector {
+                    self.inspect(ui, r);
+                }
+                self.status(ui, w, h - 28.);
+                self.workspace.handles(ui, &d, w, h);
+            });
+        self.dialogs(ctx);
+    }
+    pub(crate) fn program(&self, p: &Painter, r: Rect) {
+        p.rect_filled(r, 0, BLACK);
+        if self.bus.dark() {
+            return;
+        }
+        if self.bus.still()
+            && let Some(held) = &self.still
+        {
+            held.paint(p, r);
+            return;
+        }
+        let r = self.studio.canvas(r);
+        let d = &self.decks[1];
+        let title = &self.src(d.id).caption;
+        let Some(current) = &d.frame else { return };
+        if let Some(t) = &self.transition {
+            let progress = t.start.elapsed().as_secs_f32() * 1000. / t.ms as f32;
+            let (a, b, c) = v_rust::layers(t.fx, progress);
+            t.fit
+                .paint(p, r, &t.old, &t.caption, a, self.studio.relative(t.size));
+            let clip = p.with_clip_rect(rect(r.left(), r.top(), r.width() * c, r.height()));
+            d.fit
+                .paint(&clip, r, current, title, b, self.studio.relative(d.size));
+        } else {
+            d.fit
+                .paint(p, r, current, title, 1., self.studio.relative(d.size));
+            if self.manual > 0.
+                && let Some(f) = &self.decks[0].frame
+            {
+                self.decks[0].fit.paint(
+                    p,
+                    r,
+                    f,
+                    &self.src(self.bus.preview).caption,
+                    self.manual,
+                    self.studio.relative(self.decks[0].size),
+                );
+            }
+        }
+        self.draw_layers(p, r);
+    }
+
+    fn monitor(&mut self, ui: &mut Ui, r: Rect, i: usize) {
+        let (x, y, w) = (r.left(), r.top(), r.width());
+        let color = if i == 0 { GREEN } else { RED };
+        if hit(ui, rect(x, y + 29., w, r.height() - 82.), Sense::click())
+            .on_hover_text(crate::text::cn_max_hint(self.prefs.lang))
+            .double_clicked()
+        {
+            self.zoomed = if self.zoomed.is_some() { None } else { Some(i) };
+        }
+        let d = &self.decks[i];
+        let s = self.src(d.id);
+        let empty = d.id == 0 && !self.sources.iter().any(|s| s.id == 0);
+        let clip = s.kind == Kind::Clip && !s.camera;
+        let (pos, len, playing, repeat) = (d.pos, s.length, d.playing, d.repeat);
+        let title = if i == 1 && self.bus.locked() {
+            crate::text::cn_panic_muted(self.prefs.lang)
+        } else if i == 1 && self.bus.dark() {
+            crate::text::cn_forced_black(self.prefs.lang)
+        } else if d.error {
+            crate::text::cn_decode_lost(self.prefs.lang)
+        } else if d.frame.is_none() {
+            crate::text::cn_preparing(self.prefs.lang)
+        } else if empty {
+            crate::text::tr("无输入", "No input")
+        } else {
+            &s.name
+        };
+        fill(ui, r, 0, PANEL);
+        let compact = w < 490.;
+        let rail = if compact { 59. } else { 108. };
+        fill(ui, rect(x, y, w, 28.), 0, WELL);
+        fill(
+            ui,
+            rect(x, y, rail, 28.),
+            0,
+            if i == 0 { TALLY_PVW } else { TALLY_PGM },
+        );
+        fill(ui, rect(x, y, 3., 28.), 0, color);
+        center(
+            ui,
+            rect(x + 3., y, rail - 3., 28.),
+            match (i, compact) {
+                (0, true) => crate::text::tr("预监", "PVW"),
+                (0, false) => crate::text::cn_pvw(self.prefs.lang),
+                (_, true) => crate::text::tr("节目", "PGM"),
+                _ => crate::text::cn_pgm(self.prefs.lang),
+            },
+            SMALL,
+            WHITE,
+        );
+        let info = if clip && w < 445. {
+            format!("{}   −{}", clock(pos), clock((len - pos).max(0.)))
+        } else if clip {
+            format!(
+                "{}  /  {}  /  −{}",
+                clock(pos),
+                clock(len),
+                clock((len - pos).max(0.))
+            )
+        } else if self.slides_for == Some(d.id)
+            && let Some(host) = &self.slides
+        {
+            // Office owns the real position, including animation steps.
+            format!(
+                "{} / {} {}",
+                host.page,
+                host.total.max(1),
+                crate::text::cn_native(self.prefs.lang)
+            )
+        } else if let Some(pages) = &s.pages {
+            format!("{} / {}", d.page + 1, pages.count)
+        } else if s.camera {
+            crate::text::tr("摄像机", "CAM").into()
+        } else if empty {
+            String::new()
+        } else {
+            s.label(self.prefs.lang).into()
+        };
+        let tw = text_width(ui, &info, SMALL) + 2.;
+        let start = rail + 6.;
+        let room = w - start - tw - 15.;
+        let extra = format!("{} · {}", title, s.label(self.prefs.lang));
+        let name = if (clip || s.pages.is_some()) && text_width(ui, &extra, 13.) <= room {
+            &extra
+        } else {
+            title
+        };
+        fitted(
+            ui,
+            rect(x + start, y, room, 28.),
+            name,
+            13.,
+            WHITE,
+            Align2::CENTER_CENTER,
+        );
+        right(
+            ui,
+            rect(r.right() - tw - 10., y, tw, 28.),
+            info,
+            SMALL,
+            WHITE,
+        );
+        rule(ui, x, y + 28., w, 1.);
+        let screen = rect(x, y + 29., w, r.height() - 82.);
+        fill(ui, screen, 0, BG);
+        let video = self.studio.canvas(screen.shrink(9.));
+        if i == 1 {
+            self.program(ui.painter(), video);
+        } else if let Some(tex) = &d.frame {
+            fill(ui, video, 0, BLACK);
+            d.fit.paint(
+                ui.painter(),
+                video,
+                tex,
+                &s.caption,
+                1.,
+                self.studio.relative(d.size),
+            );
+        } else {
+            center(ui, screen, title, 14., DIM);
+        }
+        let y = screen.bottom();
+        if empty {
+            return;
+        }
+        let pages = s.pages.as_ref().map(|p| p.count);
+        let label = s.label(self.prefs.lang);
+        // Anything with a duration gets a rail: clips, music and audio all
+        // scrub, and the preview side seeks deck 0 the same way program does.
+        if s.length > 0. || pages.is_some() {
+            let total = pages.map_or(len, |n| n.saturating_sub(1) as f64);
+            let current = if pages.is_some() { d.page as f64 } else { pos };
+            let rail = rect(x + 14., y + 10., w - 28., 3.);
+            let enabled = total > 0. && (i == 0 || !self.bus.locked());
+            if let Some(to) = scrub(
+                ui,
+                rail,
+                current,
+                total,
+                pages.is_some(),
+                enabled,
+                self.prefs.lang,
+            ) {
+                if pages.is_some() {
+                    self.jump(i, to.round() as usize, ui.ctx());
+                } else {
+                    self.seek(i, to, playing);
+                }
+            }
+        }
+        if let Some(count) = pages {
+            self.page_controls(ui, i, rect(x, y + 20., w, 32.), count);
+            return;
+        }
+
+        if !clip {
+            draw(
+                ui,
+                if label == "摄像机" { Video } else { Still },
+                pos2(x + 21., y + 26.),
+                16.,
+                DIM,
+            );
+            left(ui, rect(x + 39., y, 56., 52.), label, SMALL, DIM);
+            let lang = self.prefs.lang;
+            let mode = &mut self.decks[i].fit;
+            ui.scope_builder(
+                UiBuilder::new().max_rect(rect(x + 94., y + 13., 92., 28.)),
+                |ui| {
+                    ComboBox::from_id_salt(("fit", i))
+                        .width(86.)
+                        .selected_text(crate::display::fits(lang)[*mode as usize].1)
+                        .show_ui(ui, |ui| {
+                            for (value, label, hint) in crate::display::fits(lang) {
+                                ui.selectable_value(mode, value, label).on_hover_text(hint);
+                            }
+                        });
+                },
+            );
+            right(
+                ui,
+                rect(r.right() - 107., y, 90., 52.),
+                if i == 0 {
+                    crate::text::cn_mute_preview(self.prefs.lang)
+                } else if self.bus.silent() {
+                    crate::text::cn_mute_master(self.prefs.lang)
+                } else {
+                    crate::text::cn_hold_frame(self.prefs.lang)
+                },
+                12.,
+                DIM,
+            );
+            return;
+        }
+        let fy = y + 36.;
+        draw(ui, Video, pos2(x + 20., fy), 16., DIM);
+        fill(ui, rect(x + 38., fy - 9., 1., 18.), 0, BORDER);
+        draw(
+            ui,
+            if i == 0
+                || self.bus.silent()
+                || self.controls.muted.contains(&self.bus.program)
+                || self.audio.mute[0]
+                || self.audio.mute[2]
+            {
+                Mute
+            } else {
+                Speaker
+            },
+            pos2(x + 57., fy),
+            17.,
+            if i == 1 && self.bus.silent() {
+                RED
+            } else {
+                DIM
+            },
+        );
+        if w > 500. {
+            left(
+                ui,
+                rect(x + 76., fy - 12., 65., 24.),
+                crate::text::cn_video(self.prefs.lang),
+                SMALL,
+                MID,
+            );
+        }
+        let restart = rect(r.right() - 82., fy - 13., 76., 26.);
+        if i == 0 || !self.bus.locked() {
+            fill(ui, restart, 4, rgb(0x384757));
+            if button(
+                ui,
+                restart,
+                crate::text::cn_restart(self.prefs.lang),
+                SOFT,
+                WHITE,
+                12.,
+            ) {
+                self.seek(i, 0., true);
+            }
+        }
+        for (j, (ic, help)) in [
+            (Start, crate::text::cn_to_start(self.prefs.lang)),
+            (Left, crate::text::cn_step_back(self.prefs.lang)),
+            (Stop, crate::text::cn_stop_zero(self.prefs.lang)),
+            (
+                if playing { Pause } else { Play },
+                crate::text::cn_play_pause(self.prefs.lang),
+            ),
+            (Right, crate::text::cn_step_fwd(self.prefs.lang)),
+            (Loop, crate::text::cn_loop(self.prefs.lang)),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let pitch = ((w - 170.) / 6.).clamp(24., 35.);
+            let b = rect(r.center().x + (j as f32 - 3.) * pitch, fy - 14., pitch, 28.);
+            if i == 1 && self.bus.locked() {
+                draw(ui, ic, b.center(), 18., rgb(0x626368));
+                continue;
+            }
+            if tool(
+                ui,
+                b,
+                ic,
+                "",
+                help,
+                if j == 5 && repeat {
+                    BLUE
+                } else if j == 3 && playing {
+                    WHITE
+                } else {
+                    DIM
+                },
+            ) {
+                match j {
+                    0 => self.seek(i, 0., playing),
+                    1 => self.seek(i, pos - 1. / 30., false),
+                    2 => self.seek(i, 0., false),
+                    3 => self.toggle(i),
+                    4 => self.seek(i, pos + 1. / 30., false),
+                    _ => self.input_action(self.decks[i].id, crate::controls::Action::Looping),
+                }
+            }
+        }
+    }
+}
+
+fn scrub(
+    ui: &mut Ui,
+    r: Rect,
+    pos: f64,
+    total: f64,
+    pages: bool,
+    enabled: bool,
+    lang: crate::text::Lang,
+) -> Option<f64> {
+    let resp = hit(
+        ui,
+        r.expand2(vec2(6., 8.)),
+        if enabled {
+            Sense::click_and_drag()
+        } else {
+            Sense::hover()
+        },
+    );
+    let target = |x: f32| {
+        let raw = ((x - r.left()) / r.width()).clamp(0., 1.) as f64 * total;
+        if pages { raw.round() } else { raw }
+    };
+    let mut cursor = pos;
+    let mut result = None;
+    if enabled
+        && let Some(p) = resp
+            .interact_pointer_pos()
+            .or_else(|| ui.input(|i| i.pointer.latest_pos()))
+    {
+        let to = target(p.x);
+        if resp.is_pointer_button_down_on() || resp.dragged() {
+            cursor = to;
+        }
+        if resp.clicked() || resp.drag_stopped() {
+            result = Some(to);
+            cursor = to;
+        }
+        if resp.hovered() || resp.dragged() {
+            ui.ctx().set_cursor_icon(CursorIcon::ResizeHorizontal);
+            let label = if pages {
+                crate::text::cn_page(lang, to as usize + 1)
+            } else {
+                timecode(to)
+            };
+            let b = rect(
+                p.x.clamp(r.left() + 49., r.right() - 49.) - 49.,
+                r.top() - 29.,
+                98.,
+                22.,
+            );
+            fill(ui, b, 3, BG);
+            center(ui, b, label, SMALL, WHITE);
+        }
+    }
+    let steps = if pages {
+        (total as usize).clamp(1, 60)
+    } else {
+        (r.width() / 17.) as usize
+    };
+    for k in 0..=steps {
+        let h = if k % 5 == 0 { 5. } else { 2. };
+        fill(
+            ui,
+            rect(
+                r.left() + r.width() * k as f32 / steps as f32,
+                r.top() - h - 2.,
+                1.,
+                h,
+            ),
+            0,
+            MID,
+        );
+    }
+    let x = r.width() * (cursor / total.max(f64::EPSILON)).clamp(0., 1.) as f32;
+    fill(ui, r, 1, BORDER);
+    fill(ui, rect(r.left(), r.top(), x, r.height()), 1, BLUE);
+    let head = Rect::from_center_size(pos2(r.left() + x, r.center().y), vec2(7., 14.));
+    fill(ui, head, 1, if enabled { WHITE } else { MID });
+    edge(ui, head, 1, BG);
+    result
+}
+
+// Pin the actual layer textures; future uploads allocate a replacement once.
+struct Layer {
+    tex: TextureHandle,
+    caption: String,
+    fit: crate::display::Fit,
+    relative: Vec2,
+    alpha: f32,
+    clip: f32,
+    corner: Option<usize>,
+}
+pub struct Frozen {
+    aspect: f32,
+    layers: Vec<Layer>,
+}
+impl Frozen {
+    fn paint(&self, p: &Painter, r: Rect) {
+        let width = r.width().min(r.height() * self.aspect);
+        let canvas = Rect::from_center_size(r.center(), vec2(width, width / self.aspect));
+        for l in &self.layers {
+            let area = if let Some(n) = l.corner {
+                Rect::from_min_size(
+                    canvas.min
+                        + canvas.size() * 0.035
+                        + vec2((n % 2) as f32 * width, (n / 2) as f32 * canvas.height()) * 0.63,
+                    canvas.size() * 0.3,
+                )
+            } else {
+                canvas
+            };
+            l.fit.paint(
+                &p.with_clip_rect(rect(
+                    area.left(),
+                    area.top(),
+                    area.width() * l.clip,
+                    area.height(),
+                )),
+                area,
+                &l.tex,
+                &l.caption,
+                l.alpha,
+                l.relative,
+            );
+        }
+    }
+}
+impl Console {
+    pub fn pin_program(&mut self) {
+        let view = self.studio.canvas(rect(0., 0., 1000., 1000.));
+        let mut layers = Vec::new();
+        let mut alpha = 1.;
+        let mut clip = 1.;
+        if let Some(t) = &self.transition {
+            let (a, b, c) = v_rust::layers(
+                t.fx,
+                (t.start.elapsed().as_secs_f32() * 1000. / t.ms as f32).min(1.),
+            );
+            alpha = b;
+            clip = c;
+            layers.push(Layer {
+                tex: t.old.clone(),
+                caption: t.caption.clone(),
+                fit: t.fit,
+                relative: self.studio.relative(t.size),
+                alpha: a,
+                clip: 1.,
+                corner: None,
+            });
+        }
+        let mut pin = |d: &mut crate::Deck, alpha, clip, corner: Option<usize>| {
+            if let Some(tex) = &d.frame {
+                d.pinned = true;
+                layers.push(Layer {
+                    tex: tex.clone(),
+                    caption: self
+                        .sources
+                        .iter()
+                        .find(|s| s.id == d.id)
+                        .map(|s| s.caption.clone())
+                        .unwrap_or_default(),
+                    fit: d.fit,
+                    relative: self.studio.relative(d.size)
+                        / if corner.is_some() { 0.3 } else { 1. },
+                    alpha,
+                    clip,
+                    corner,
+                });
+            }
+        };
+        pin(&mut self.decks[1], alpha, clip, None);
+        if self.manual > 0. && self.transition.is_none() {
+            pin(&mut self.decks[0], self.manual, 1., None);
+        }
+        for (n, d) in self.controls.layers.iter_mut().enumerate() {
+            if let Some(d) = d {
+                pin(d, 1., 1., Some(n));
+            }
+        }
+        self.still = Some(Frozen {
+            aspect: view.aspect_ratio(),
+            layers,
+        });
+    }
+}

@@ -1,0 +1,196 @@
+<img src="docs/assets/banner.svg" alt="V-Rust — 离线导播台与舞台播控" width="100%">
+
+# V-Rust
+
+**Windows x64 离线导播台与舞台播控台。** 用 Rust 原生构建，不依赖 WebView / Electron，面向校园、报告厅和中小型活动的现场切播、节目单、PPT/PDF、混音与录制。
+
+[![License](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-3b82f6.svg)](#许可证)
+[![Rust](https://img.shields.io/badge/Rust-2024-orange.svg)](https://www.rust-lang.org)
+[![Platform](https://img.shields.io/badge/platform-Windows%20x64-0078D4.svg)](#系统要求)
+[![Release](https://img.shields.io/github/v/release/Jimqiu1003/V-Rust?include_prereleases&label=release)](https://github.com/Jimqiu1003/V-Rust/releases)
+
+> **0.6.0 · 首个开源预览版（彩排候选）**  
+> 适合功能试用、活动彩排和二次开发。正式活动请保留现有播出方案与硬件备用信号；已知边界见[验证与限制](#验证与限制)。
+
+![V-Rust 控制台](docs/assets/screenshot.png)
+
+## 为什么是 V-Rust
+
+- **离线可用**：不需要账号、订阅或联网；启动后直接读取本地素材。
+- **原生界面**：Rust 2024 + egui/Glow 自绘控制台，`#![forbid(unsafe_code)]`，没有浏览器内核。
+- **双监看工作流**：PVW / PGM 分离，Cut / Fade / Dip / Wipe 与手动推杆，输入就绪才允许 TAKE。
+- **节目单**：重复素材、备注、起始页、手动 / 跟随上条、保持末帧 / 循环 / 回到首帧 / 返回上一输入。
+- **多类型输入**：视频、音乐、图片、字幕、PPT/PPTX/PDF、DirectShow 摄像机；非 16:9 素材保持比例。
+- **三总线音频**：Program、BGM、Master 独立推子与峰值表，支持输入增益、静音、BGM 循环。
+- **录制与直播**：独立节目窗口 + 主混音编码为 H.264 30 fps + AAC；支持本地分段 MP4 与 RTMP/RTMPS。
+- **为现场设计**：应急锁定、黑场、主静音、冻结帧、独立输出窗口、彩排检查、恢复副本、同名归档保护、可改键、中英双语。
+
+## 快速开始
+
+### 下载
+
+从 [Releases](https://github.com/Jimqiu1003/V-Rust/releases) 获取最新版本：
+
+| 文件 | 说明 |
+|---|---|
+| `V-Rust-0.6.0-Setup-x64.exe` | 安装版，安装到当前用户目录，不清理工程与素材 |
+| `V-Rust-0.6.0-win64.zip` | 便携版，解压后直接运行 `V-Rust-0.6.0.exe` |
+| `V-Rust-0.6.0-SHA256SUMS.txt` | 发布包与 zip 的 SHA-256 校验值 |
+
+安装版与便携版二选一。发布包未做代码签名，首次运行可能出现 SmartScreen 提示；请在 PowerShell 中核对哈希：
+
+```powershell
+Get-FileHash .\V-Rust-0.6.0-Setup-x64.exe -Algorithm SHA256
+Get-FileHash .\V-Rust-0.6.0-win64.zip -Algorithm SHA256
+```
+
+便携包内另有 `SHA256SUMS.txt`，覆盖目录里的全部载荷文件。
+
+### 系统要求
+
+- Windows 10 1809+ 或 Windows 11，64 位
+- 显卡驱动支持 OpenGL 3.3（系统自带的 `opengl32.dll` 只有 1.1）
+- 使用微软雅黑字体与默认音频输出设备
+- 可执行文件静态链接 C/C++ 运行库；便携包与安装包自带 FFmpeg / FFprobe，无需配置 PATH
+
+### 第一次上手
+
+1. 启动后 Program 为黑场。点击「晨曦」或拖入视频，在左侧 PVW 中确认画面。
+2. 按 `F9` 直切，`F10` 淡化；`F8` 按当前面板执行 GO。
+3. 在「素材 / 节目单」中编排节目单；双击行编辑备注、起始页、触发与结束方式。
+4. 按 `F11` 冻结节目帧（声音继续），按 `F12` 进入应急黑场静音并锁定切换。
+5. 点击「显示输出」自动投到第一块非主屏并全屏；旁边箭头可选节目/预览/全屏/识别图。
+6. 录制或推流在底栏「录制 / 推流」中确认后启动；录制时保持输出窗口显示且不要改变尺寸。
+
+完整快捷键与现场流程见应用内「快捷键与操作」面板；也可参考[操作速览](#操作速览)。
+
+## 功能地图
+
+| 区域 | 能力 |
+|---|---|
+| **输入与素材池** | 拖拽导入、分类筛选、搜索、缩略图/列表、拖拽排序、重复输入、移除仅移出工程、右键重新定位、离线检查 |
+| **双监看** | PVW/PGM 独立画面与音频状态；点击刻度条定位；静帧隐藏时间轴；转场期间保留旧帧 |
+| **转场与切换** | Cut、Fade、Dip to Black、Wipe；250/500/1000 ms 或自定义 100–3000 ms；手动 T-Bar 拖到末端提交 |
+| **节目单** | 重复素材、备注、起始页、手动/跟随、保持末帧/循环/回到首帧/返回上一输入；仅就绪后执行 |
+| **文档与演示** | PPT/PPTX/PPSX/PDF 静态整页合成；Office 原生直出保留动画与嵌入影音（不进入录制/推流/混音） |
+| **画中画** | 4 路独立视频画中画，静音播放；与节目/PGM 叠加合成 |
+| **音频** | Program / BGM / Master dB 推子、峰值保持、输入增益与静音、BGM 独立播放与循环、独立静音监看 |
+| **输出** | 独立输出窗口、显示器枚举与自动投屏、识别图确认、画幅 16:9/4:3/16:10/21:9/9:16、Fill/Contain/Stretch/Tile/Center |
+| **录制与直播** | H.264 ultrafast 30 fps + AAC 160k；分段 MP4；RTMP/RTMPS 二次确认；不覆盖同名文件；停止并完成封装 |
+| **工作区** | Studio / Event / Compact 预设；可拖动分区、双击复位；宽屏/窄屏/竖屏自适应；面板比例随工程保存 |
+| **工程与恢复** | `.vrust` JSON 工程；原子写；每 20 秒最多三代恢复副本；缺失素材重新定位；归档到 `media/`；可改键与界面语言 |
+
+## 操作速览
+
+| 快捷键 | 动作 |
+|---|---|
+| `F8` | GO：媒体池切到下一项；节目单执行当前行 |
+| `F9` / `F10` | 直切 / 淡化到节目 |
+| `F11` | 冻结 / 解除冻结当前节目帧（音频继续） |
+| `F12` | 应急：黑场、主静音并锁定切换（需确认恢复） |
+| `←` / `→` | 按顺序预备上一项 / 下一项 |
+| `Shift + Page Up/Down` | 预监翻页；单独 `Page Up/Down` 翻节目页 |
+| `Ctrl + O` | 导入媒体文件 |
+| `Ctrl + S` | 另存工程 |
+| `Ctrl + T` | 启停倒计时（默认 300 秒） |
+| `Ctrl + Shift + R` | 打开最近的恢复副本 |
+| `Ctrl + Shift + A` | 归档素材到所选目录的 `media/` |
+| `Ctrl + Shift + P` | Office 原生直出 / 停止 |
+
+快捷键可在应用内逐项改绑；`F12` 与系统导航键保留为不可占用。
+
+## 从源码构建
+
+环境：Rust stable（MSVC 工具链，edition 2024）、Windows x64；运行 `check.ps1` 需要 `ffmpeg`/`ffprobe` 在 PATH 中；构建安装包需要 NSIS（`makensis.exe`）。
+
+```powershell
+git clone https://github.com/Jimqiu1003/V-Rust.git
+cd V-Rust
+
+# 开发验证（默认启用 smoke 测试入口）
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\check.ps1
+# 追加双窗口 30 秒烟测，写出 console.png / smoke.json
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\check.ps1 -Window
+
+# 正式发行构建（移除 smoke 入口）
+cargo build --release --locked --no-default-features
+
+# 便携包与 NSIS 安装包
+cargo build --release --locked --no-default-features --target x86_64-pc-windows-msvc
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\package.ps1
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\installer.ps1
+```
+
+`package.ps1` 会从 `dist` 中最近的旧包复制 FFmpeg/FFprobe 与许可文本；也可用 `VRUST_MEDIA_DIR` 指定运行时目录。`installer.ps1` 接受 `-Compiler` 指定 `makensis.exe`。
+
+### 测试边界
+
+- 默认 `cargo test` 运行不依赖外部素材的单元、属性与文档测试。
+- `scripts/check.ps1` 生成 3 秒 1080p H.264/AAC 夹具，运行 FFmpeg 解码、PDF 渲染与全部非 Office 交互测试。
+- Office 原生直出测试是显式忽略项，需设置 `VRUST_OFFICE_FIXTURE` 指向静态 3 页演示文稿并单独运行：
+
+```powershell
+$env:VRUST_OFFICE_FIXTURE = "C:\path\to\three-slide.pptx"
+cargo test --locked --release -- --ignored office_smoke --nocapture
+```
+
+- GitHub Actions 的 Windows CI 运行格式、测试、文档测试、Clippy 与无默认 feature 构建；不运行需要本机 Office/FFmpeg 夹具的显式忽略项。
+
+## 验证与限制
+
+**0.6.0 本地验证**：`scripts/check.ps1` 通过 61 项 Rust 测试 + 1 项文档测试；`-Window` 双窗口烟测 30 秒通过（主进程 902 帧读取、1 帧合并跳过、首帧 233 ms，输出窗口开启）。`cargo fmt --check`、`cargo clippy -D warnings` 与 release 构建通过。
+
+**尚未完成或未在本次验证中覆盖**：
+
+- 8 小时连续录制/推流 soak、实体采集卡、外部直播平台断线恢复与整场稳定性
+- 双屏不同 DPI 热插拔、音频设备掉线、物理大屏与扬声器的现场核对
+- Office 原生直出的 WPS 兼容性、动画/嵌入影音全矩阵、宿主卡死接管
+- 长时间 4K/高码率多路解码与硬件编码器矩阵
+- 代码签名、自动更新与正式生产 SLA
+
+这是一个诚实标注边界的**彩排候选**。关键活动请同时准备独立备用信号与硬件切换方案。
+
+## 架构
+
+```text
+媒体文件 / 摄像机
+      │ ffprobe（元数据）  ffmpeg（保持比例解码 RGB / PCM）
+      ▼
+Deck（播放头、解码队列、纹理） ──► PVW / PGM / 4 路画中画
+      │                                  │
+      │                                  ├─► 独立输出窗口（Win32 + Glow）
+      │                                  └─► 录制 / RTMP（回读 RGBA + TCP 音频 → ffmpeg）
+      ▼
+Audio（WASAPI 回调、峰值、Program / BGM / Master 三总线）
+
+Console（Bus、Cue Sheet、Jobs、对话框、快捷键、工程快照）
+```
+
+更细的模块职责、线程模型与安全边界见 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)。
+
+## 许可证
+
+V-Rust 源码采用 **MIT OR Apache-2.0** 双许可：
+
+- [LICENSE-MIT](LICENSE-MIT)
+- [LICENSE-APACHE](LICENSE-APACHE)
+
+**FFmpeg 注意**：发行包内置的 `ffmpeg.exe` / `ffprobe.exe` 来自 Gyan FFmpeg 9.1 full build（`--enable-gpl --enable-version3`），以 **GPLv3** 分发，随包附带 `FFmpeg-LICENSE.txt`。它们作为独立进程调用，不链接进 V-Rust 可执行文件。重新分发带 FFmpeg 的安装包/便携包时，请遵守 GPLv3 的源码提供等义务；详见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
+
+## 参与贡献
+
+欢迎缺陷报告、可复现的测试与聚焦的 PR。请先阅读 [CONTRIBUTING.md](CONTRIBUTING.md)；安全问题请按 [SECURITY.md](SECURITY.md) 私密报告。
+
+---
+
+<details>
+<summary><strong>English summary</strong></summary>
+
+**V-Rust** is an offline, native Windows x64 live production console written in Rust 2024 with egui/Glow. It provides PVW/PGM switching, transitions, cue sheets, PPT/PDF and Office playback, DirectShow camera input, a three-bus audio mixer, recording and RTMP streaming — without a WebView, account, subscription or network connection.
+
+- **Status**: 0.6.0, first open-source preview / rehearsal candidate. Not yet validated for full-show production; keep a backup signal path.
+- **Download**: see [Releases](https://github.com/Jimqiu1003/V-Rust/releases). Packages are unsigned; verify SHA-256 before running.
+- **Build**: `cargo build --release --locked --no-default-features`; see [CONTRIBUTING.md](CONTRIBUTING.md).
+- **License**: source is dual-licensed **MIT OR Apache-2.0**. Bundled FFmpeg/FFprobe binaries are GPLv3 (Gyan 9.1 full build) and are invoked as separate processes; see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+
+</details>

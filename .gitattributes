@@ -1,0 +1,2 @@
+# PDF xref offsets depend on byte-exact line endings.
+tests/fixtures/*.pdf binary

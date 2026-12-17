@@ -1,0 +1,38 @@
+name: 缺陷报告
+description: 报告可复现的错误或回归
+title: "[Bug] "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: "请不要粘贴真实活动素材、个人路径、账号或推流密钥。安全问题请按 SECURITY.md 私密报告。"
+  - type: input
+    id: version
+    attributes:
+      label: 版本
+      placeholder: "例如 0.6.0 / 安装版或便携版"
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: 复现步骤
+      description: 尽量使用生成的测试夹具或脱敏后的文件名
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: 期望行为与实际行为
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: 环境
+      placeholder: "Windows 版本、CPU/显卡、音频设备、是否使用硬件解码"
+  - type: textarea
+    id: logs
+    attributes:
+      label: 日志或截图
+      description: 请先脱敏；可包含 smoke.json 或 session.log 的相关片段

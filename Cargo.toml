@@ -1,0 +1,39 @@
+[workspace]
+resolver = "3"
+
+[package]
+name = "v-rust"
+version = "0.6.0"
+edition = "2024"
+publish = false
+license = "MIT OR Apache-2.0"
+description = "Offline Windows live production console: PVW/PGM switching, cue sheets, slides, audio and recording"
+repository = "https://github.com/Jimqiu1003/V-Rust"
+readme = "README.md"
+keywords = ["live-production", "switcher", "windows", "ffmpeg", "egui"]
+categories = ["multimedia::video", "gui"]
+
+[features]
+default = ["smoke"]
+# Local GUI smoke harness. Release builds use --no-default-features.
+smoke = []
+
+[dependencies]
+eframe = { version = "0.31.1", default-features = false, features = ["default_fonts", "glow"] }
+rfd = "0.15"
+cpal = "0.18"
+crossbeam-channel = "0.5"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+png = "0.18"
+
+tempfile = '3'
+image = {version='0.25', default-features=false, features=['png']}
+[dev-dependencies]
+proptest = { version = "1", default-features = false, features = ["std"] }
+
+[profile.release]
+strip = true
+
+[profile.dev]
+debug = 0
