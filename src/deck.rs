@@ -84,7 +84,7 @@ impl Deck {
     pub fn cue(s: &Source, at: f64, playing: bool, looped: bool) -> Self {
         let requested = Some(Instant::now());
         let frame_size = if s.kind == Kind::Clip {
-            media::fit_within(s.size, [W, H])
+            media::fit_within(s.size, media::decode_max())
         } else {
             [W, H]
         };
@@ -308,6 +308,7 @@ mod tests {
 
     #[test]
     fn video_frames_keep_the_source_aspect_ratio() {
+        media::set_low_end(false);
         let mut clip = music();
         clip.kind = Kind::Clip;
         clip.path = None;

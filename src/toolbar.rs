@@ -666,7 +666,7 @@ impl Console {
                     crate::text::dropped(self.prefs.lang, self.decks[1].dropped)
                 ),
                 12.,
-                DIM,
+                if self.decks[1].dropped > 0 { WARN } else { DIM },
             );
             return;
         }
@@ -709,7 +709,7 @@ impl Console {
             rect(x + 269., y, 85., 28.),
             crate::text::dropped(self.prefs.lang, self.decks[1].dropped),
             12.,
-            DIM,
+            if self.decks[1].dropped > 0 { WARN } else { DIM },
         );
         draw(ui, Clock, pos2(x + 380., y + 14.), TITLE, DIM);
         left(

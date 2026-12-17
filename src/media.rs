@@ -6,6 +6,7 @@ use std::{
     io::{Error, Read},
     path::{Path, PathBuf},
     process::{Command, Stdio},
+    sync::atomic::{AtomicBool, Ordering},
     thread,
 };
 
@@ -13,6 +14,19 @@ pub const W: usize = 1280;
 pub const H: usize = 720;
 pub const BLOCK: usize = 480;
 pub type Samples = Box<[[f32; 2]; BLOCK]>;
+static LOW_END: AtomicBool = AtomicBool::new(false);
+
+pub fn set_low_end(enabled: bool) {
+    LOW_END.store(enabled, Ordering::Relaxed);
+}
+
+pub fn decode_bounds(low_end: bool) -> [usize; 2] {
+    if low_end { [960, 540] } else { [W, H] }
+}
+
+pub fn decode_max() -> [usize; 2] {
+    decode_bounds(LOW_END.load(Ordering::Relaxed))
+}
 
 /// Exact frame rate as a rational number (for example 30000/1001 = 29.97).
 #[derive(serde::Serialize, serde::Deserialize, Copy, Clone, Debug, PartialEq, Eq)]
@@ -451,6 +465,11 @@ mod tests {
         assert_eq!(fit_within([1440, 1080], [W, H]), [960, 720]);
         assert_eq!(fit_within([1080, 1920], [W, H]), [405, 720]);
         assert_eq!(fit_within([0, 0], [W, H]), [W, H]);
+    }
+    #[test]
+    fn low_end_mode_lowers_internal_decode_target() {
+        assert_eq!(decode_bounds(false), [W, H]);
+        assert_eq!(decode_bounds(true), [960, 540]);
     }
     #[test]
     fn parses_frame_rates() {

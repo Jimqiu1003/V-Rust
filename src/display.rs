@@ -181,6 +181,99 @@ impl Console {
         nearest_output_fps(fps)
     }
 
+    fn performance_panel(&mut self, ui: &mut Ui) {
+        use crate::text::tr;
+        ui.strong(tr("性能与诊断", "Performance & diagnostics"));
+        ui.small(crate::hardware::summary());
+        ui.small(format!(
+            "{} {} · {} {} · {} {}",
+            tr("解码线程/路", "Decoder threads/input"),
+            crate::hardware::decoder_threads(),
+            tr("编码线程", "Encoder threads"),
+            crate::hardware::encoder_threads(),
+            tr("导入并发", "Import workers"),
+            crate::hardware::import_workers()
+        ));
+        ui.add_space(8.);
+        ui.separator();
+        ui.strong(tr("当前节目", "Current program"));
+        let d = &self.decks[1];
+        ui.label(format!(
+            "{}: {} fps  →  {}: {} fps",
+            tr("源帧率", "Source FPS"),
+            d.fps.label(),
+            tr("输出 / 录制", "Output / recording"),
+            self.output_fps().label()
+        ));
+        ui.label(format!(
+            "{} {}   {} {}   {} {}   {} {} ms",
+            tr("解码", "Read"),
+            d.decoded(),
+            tr("提交", "Submitted"),
+            d.submitted,
+            tr("跳帧", "Skipped"),
+            d.dropped,
+            tr("首帧", "First frame"),
+            d.first_ms.unwrap_or_default()
+        ));
+        ui.label(format!(
+            "{}: {}",
+            tr("解码状态", "Decode status"),
+            if d.fallback {
+                tr(
+                    "软件回退（硬件首帧失败）",
+                    "Software fallback (hardware first frame failed)",
+                )
+            } else if d.error {
+                tr("解码中断", "Decode failed")
+            } else {
+                tr(
+                    "正常（按上方解码设置）",
+                    "OK (follows decode setting above)",
+                )
+            }
+        ));
+        if d.dropped > 0 {
+            ui.colored_label(
+                WARN,
+                tr(
+                    "检测到跳帧：可切换解码方式、降低录制高度或关闭其他视频源。",
+                    "Frames skipped: try another decoder, lower recording height or close other video inputs.",
+                ),
+            );
+        }
+        if ui.button(tr("清零统计", "Reset stats")).clicked() {
+            let d = &mut self.decks[1];
+            d.dropped = 0;
+            d.submitted = 0;
+            d.first_ms = None;
+        }
+        ui.add_space(8.);
+        ui.separator();
+        ui.strong(tr("低配性能模式", "Low-end performance"));
+        let changed = ui
+            .checkbox(
+                &mut self.prefs.low_end,
+                tr("降低内部解码到 960×540", "Lower internal decode to 960×540"),
+            )
+            .changed();
+        if changed {
+            crate::media::set_low_end(self.prefs.low_end);
+            self.prefs.save();
+        }
+        ui.small(tr(
+            "减少缩放、RGB 转换与纹理上传开销；新载入或重新定位的视频生效，输出仍按所选帧率与高度。",
+            "Reduces scaling, RGB conversion and texture upload cost; applies to newly loaded or sought videos; output still uses the selected FPS and height.",
+        ));
+        let bounds = crate::media::decode_max();
+        ui.small(format!(
+            "{}: {}×{}",
+            tr("当前内部解码上限", "Current internal decode limit"),
+            bounds[0],
+            bounds[1]
+        ));
+    }
+
     pub fn settings(&mut self, ctx: &Context) {
         let modal = Modal::new(Id::new("studio"))
             .frame(Frame::window(&ctx.style()).fill(PANEL).inner_margin(14))
@@ -207,6 +300,7 @@ impl Console {
                             crate::text::dp_camera(lang),
                             crate::text::dp_record(lang),
                             crate::text::dp_slides_keys(lang),
+                            crate::text::tr("性能", "Performance"),
                         ]
                         .iter()
                         .enumerate()
@@ -472,7 +566,7 @@ impl Console {
                                         });
                                     }
                                     2 => self.broadcast_controls(ui),
-                                    _ => {
+                                    3 => {
                                         ui.strong(crate::text::dp_slides(lang));
                                         ui.label(crate::text::dp_slides_note(lang));
                                         ui.small(crate::text::dp_slides_limits(lang));
@@ -502,6 +596,8 @@ impl Console {
                                             });
                                         }
                                     }
+                                    4 => self.performance_panel(ui),
+                                    _ => {}
                                 }
                             });
                     });

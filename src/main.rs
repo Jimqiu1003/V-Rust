@@ -192,6 +192,7 @@ impl Console {
         let keys = keys::Keys::load();
         let prefs = text::Prefs::load();
         prefs.decode.apply();
+        media::set_low_end(prefs.low_end);
         let prefs_lang = prefs.lang;
         text::set_current(prefs_lang);
         let mut app = Self {

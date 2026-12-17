@@ -66,6 +66,8 @@ pub struct Prefs {
     pub lang: Lang,
     #[serde(default)]
     pub decode: crate::media::Policy,
+    #[serde(default)]
+    pub low_end: bool,
 }
 
 impl Prefs {
