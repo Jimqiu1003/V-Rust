@@ -9,7 +9,7 @@
 [![Platform](https://img.shields.io/badge/platform-Windows%20x64-0078D4.svg)](#系统要求)
 [![Release](https://img.shields.io/github/v/release/Jimqiu1003/V-Rust?include_prereleases&label=release)](https://github.com/Jimqiu1003/V-Rust/releases)
 
-> **0.8.0 · 开源预览版（彩排候选）**  
+> **0.8.1 · 开源预览版（彩排候选）**  
 > 适合功能试用、活动彩排和二次开发。正式活动请保留现有播出方案与硬件备用信号；已知边界见[验证与限制](#验证与限制)。
 
 ![V-Rust 控制台](docs/assets/screenshot.png)
@@ -33,17 +33,17 @@
 
 | 文件 | 说明 |
 |---|---|
-| `V-Rust-0.8.0-Setup-x64.exe` | 完整安装版，内置 FFmpeg/FFprobe，安装到当前用户目录 |
-| `V-Rust-0.8.0-win64.zip` | 完整便携版，内置 FFmpeg/FFprobe，解压即用 |
-| `V-Rust-0.8.0-win64-lite.zip` | Lite 便携版，仅含 V-Rust 本体与文档，使用已有的 FFmpeg/FFprobe |
-| `V-Rust-0.8.0-SHA256SUMS.txt` | 发布包与 zip 的 SHA-256 校验值 |
+| `V-Rust-0.8.1-Setup-x64.exe` | 完整安装版，内置 FFmpeg/FFprobe，安装到当前用户目录 |
+| `V-Rust-0.8.1-win64.zip` | 完整便携版，内置 FFmpeg/FFprobe，解压即用 |
+| `V-Rust-0.8.1-win64-lite.zip` | Lite 便携版，仅含 V-Rust 本体与文档，使用已有的 FFmpeg/FFprobe |
+| `V-Rust-0.8.1-SHA256SUMS.txt` | 发布包与 zip 的 SHA-256 校验值 |
 
 完整版与 Lite 版二选一。完整包开箱即用；Lite 包面向已经配置好 FFmpeg 的电脑，无网络学校电脑的配置与后续“只更新 V-Rust 本体”的步骤见 [docs/LITE.md](docs/LITE.md)。发布包未做代码签名，首次运行可能出现 SmartScreen 提示；请在 PowerShell 中核对哈希：
 
 ```powershell
-Get-FileHash .\V-Rust-0.8.0-Setup-x64.exe -Algorithm SHA256
-Get-FileHash .\V-Rust-0.8.0-win64.zip -Algorithm SHA256
-Get-FileHash .\V-Rust-0.8.0-win64-lite.zip -Algorithm SHA256
+Get-FileHash .\V-Rust-0.8.1-Setup-x64.exe -Algorithm SHA256
+Get-FileHash .\V-Rust-0.8.1-win64.zip -Algorithm SHA256
+Get-FileHash .\V-Rust-0.8.1-win64-lite.zip -Algorithm SHA256
 ```
 
 便携包内另有 `SHA256SUMS.txt`，覆盖目录里的全部载荷文件。
@@ -65,6 +65,7 @@ Get-FileHash .\V-Rust-0.8.0-win64-lite.zip -Algorithm SHA256
 6. 录制或推流在底栏「录制 / 推流」中确认后启动；录制时保持输出窗口显示且不要改变尺寸。
 7. 设置 → 画面与投屏：`输出 / 录制帧率` 默认自动跟随当前节目源，也可手动选择 23.976 / 24 / 25 / 29.97 / 30 / 50 / 59.94 / 60；`录制 / 推流高度` 可选自动、720p、1080p、1440p、2160p（宽度按输出比例自动计算）。
 8. 设置 → 性能：查看当前节目源/输出帧率、解码/提交/跳帧/首帧、硬件软解回退状态。老机器卡顿时可勾选「低配性能模式」，将内部解码降到 960×540（新载入或重新定位的视频生效，输出仍按所选帧率/高度）。
+9. 设置 → 性能 → 性能测试：点击「开始性能测试（10 秒）」，以当前解码策略、低配模式、输出帧率和录制高度运行 1080p H.264/AAC 测试场景（含本地录制编码）。测试在独立进程中进行，不改动当前工程；完成后显示 A/B/C/D 结论与统计。
 
 完整快捷键与现场流程见应用内「快捷键与操作」面板；也可参考[操作速览](#操作速览)。
 
@@ -84,7 +85,7 @@ Get-FileHash .\V-Rust-0.8.0-win64-lite.zip -Algorithm SHA256
 | **工作区** | Studio / Event / Compact 预设；可拖动分区、双击复位；宽屏/窄屏/竖屏自适应；面板比例随工程保存 |
 | **工程与恢复** | `.vrust` JSON 工程；原子写；每 20 秒最多三代恢复副本；缺失素材重新定位；归档到 `media/`；可改键与界面语言 |
 | **帧率与输出尺寸** | 视频按源原生帧率解码调度（25/29.97/59.94 等精确有理数帧率）；输出/录制帧率自动或手动；录制/推流高度可选 720p–2160p，宽度按捕获比例计算 |
-| **性能与诊断** | 设置 → 性能页显示解码路径、帧率、解码/提交/跳帧/首帧统计；跳帧时状态栏警示；可选低配性能模式（内部解码 960×540） |
+| **性能与诊断** | 设置 → 性能页显示解码路径、帧率、解码/提交/跳帧/首帧统计；跳帧时状态栏警示；可选低配性能模式（内部解码 960×540）；内置 10 秒性能测试（按当前设置运行 1080p 场景并给出 A/B/C/D 结论） |
 
 ## 操作速览
 
@@ -144,7 +145,7 @@ cargo test --locked --release -- --ignored office_smoke --nocapture
 
 ## 验证与限制
 
-**0.8.0 本地验证**：`scripts/check.ps1` 通过 69 项 Rust 测试 + 1 项文档测试；生成并验证 25fps、29.97fps、59.94fps 夹具，确认解码输出帧数与源帧率一致。`cargo fmt --check`、`cargo clippy -D warnings` 与 release 构建通过。
+**0.8.1 本地验证**：`scripts/check.ps1` 通过 70 项 Rust 测试 + 1 项文档测试；生成并验证 25fps、29.97fps、59.94fps 夹具，确认解码输出帧数与源帧率一致。独立进程性能测试 10 秒运行通过（25fps / 1080p / 录制编码：读取 253 帧、跳帧 0、1 个编码复用帧，结论 A）。`cargo fmt --check`、`cargo clippy -D warnings` 与 release 构建通过。
 
 **尚未完成或未在本次验证中覆盖**：
 
@@ -198,7 +199,7 @@ V-Rust 源码采用 **MIT OR Apache-2.0** 双许可：
 
 **V-Rust** is an offline, native Windows x64 live production console written in Rust 2024 with egui/Glow. It provides PVW/PGM switching, transitions, cue sheets, PPT/PDF and Office playback, DirectShow camera input, a three-bus audio mixer, recording and RTMP streaming — without a WebView, account, subscription or network connection.
 
-- **Status**: 0.8.0, open-source preview / rehearsal candidate. Not yet validated for full-show production; keep a backup signal path.
+- **Status**: 0.8.1, open-source preview / rehearsal candidate. Not yet validated for full-show production; keep a backup signal path.
 - **Download**: see [Releases](https://github.com/Jimqiu1003/V-Rust/releases). Packages are unsigned; verify SHA-256 before running.
 - **Build**: `cargo build --release --locked --no-default-features`; see [CONTRIBUTING.md](CONTRIBUTING.md).
 - **License**: source is dual-licensed **MIT OR Apache-2.0**. Bundled FFmpeg/FFprobe binaries are GPLv3 (Gyan 9.1 full build) and are invoked as separate processes; see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).

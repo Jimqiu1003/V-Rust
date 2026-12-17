@@ -94,6 +94,8 @@ impl Fit {
 pub struct Studio {
     pub fit: Fit,
     pub screens: Vec<Screen>,
+    pub bench_report: Option<crate::benchmark::BenchmarkReport>,
+    pub bench_running: bool,
     pub destination: Option<[i32; 4]>,
     pub stage: Vec2,
     pub stage_pixels: Vec2,
@@ -272,6 +274,103 @@ impl Console {
             bounds[0],
             bounds[1]
         ));
+        ui.add_space(8.);
+        ui.separator();
+        ui.strong(tr("性能测试", "Benchmark"));
+        ui.small(tr(
+            "以当前解码策略、低配模式、输出帧率与录制高度，运行 10 秒 1080p 测试场景（含本地录制编码）。运行时另外打开测试窗口与输出窗口；请先停止当前输出/录制。",
+            "Runs a 10 s 1080p scene with the current decode policy, low-end mode, output FPS and recording height, including local recording. Opens separate test and output windows; stop current output/recording first.",
+        ));
+        let can_run = !self.studio.bench_running
+            && self.jobs.busy == 0
+            && !self.output
+            && self.studio.session.is_none()
+            && !self.bus.locked();
+        if ui
+            .add_enabled(
+                can_run,
+                Button::new(if self.studio.bench_running {
+                    tr("性能测试运行中…", "Benchmark running…")
+                } else {
+                    tr("开始性能测试（10 秒）", "Run benchmark (10 s)")
+                }),
+            )
+            .clicked()
+        {
+            self.start_benchmark(ui.ctx());
+        }
+        if let Some(r) = &self.studio.bench_report {
+            let color = if r.grade.starts_with('A') {
+                GREEN
+            } else if r.grade.starts_with('B') {
+                BLUE
+            } else if r.grade.starts_with('C') {
+                WARN
+            } else {
+                RED
+            };
+            ui.add_space(4.);
+            ui.colored_label(color, format!("{} · {}", tr("结论", "Result"), r.grade));
+            ui.label(format!(
+                "{}: {} fps → {} fps · {}: {}p · {}: {}",
+                tr("帧率", "FPS"),
+                r.source_fps,
+                r.output_fps,
+                tr("录制高度", "Height"),
+                r.output_height,
+                tr("低配模式", "Low-end"),
+                if r.low_end {
+                    tr("开", "on")
+                } else {
+                    tr("关", "off")
+                }
+            ));
+            ui.label(format!(
+                "{} {}   {} {}   {} {} ({:.2}%)   {} {} ms",
+                tr("读取", "Read"),
+                r.frames_read,
+                tr("提交", "Submitted"),
+                r.submitted,
+                tr("跳帧", "Skipped"),
+                r.dropped,
+                r.drop_percent,
+                tr("首帧", "First frame"),
+                r.first_ms.unwrap_or_default()
+            ));
+            ui.label(format!(
+                "{} {}   {}: {} ({:.1} MB)",
+                tr("编码复用帧", "Encoder repeats"),
+                r.encoder_repeats,
+                tr("录制输出", "Recording"),
+                if r.encoder_ok {
+                    tr("成功", "OK")
+                } else {
+                    tr("失败", "Failed")
+                },
+                r.recorded_bytes as f64 / 1_048_576.0
+            ));
+            if r.software_fallback {
+                ui.colored_label(
+                    WARN,
+                    tr(
+                        "本次使用软件回退（硬件首帧失败）。",
+                        "Software fallback was used (hardware first frame failed).",
+                    ),
+                );
+            }
+            ui.small(format!(
+                "{}: {} · {}: {}",
+                tr("解码策略", "Decode policy"),
+                r.decode_policy,
+                tr("硬件", "Hardware"),
+                r.hardware
+            ));
+            ui.small(&r.encoder_result);
+            ui.small(tr(
+                "临时测试文件已清理；结果同时保存为 benchmark.json。",
+                "Temporary test files were cleaned; the result is also saved as benchmark.json.",
+            ));
+        }
     }
 
     pub fn settings(&mut self, ctx: &Context) {

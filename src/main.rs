@@ -4,6 +4,7 @@
 mod art;
 mod audio;
 mod auxiliary;
+mod benchmark;
 mod console;
 mod controls;
 mod cue;
@@ -138,6 +139,7 @@ struct Console {
     /// Input the live slideshow belongs to.
     office_alarm: bool,
     slides_for: Option<usize>,
+    bench_run: Option<benchmark::BenchRun>,
 }
 impl Console {
     fn new(ctx: &Context) -> Self {
@@ -256,6 +258,7 @@ impl Console {
             slides: None,
             office_alarm: false,
             slides_for: None,
+            bench_run: None,
         };
         app.saved = Some(Box::new(app.snapshot()));
         // Displays are enumerated once at startup so a freshly attached screen
@@ -958,6 +961,7 @@ impl eframe::App for Console {
         self.tick(ctx);
         self.poll_controls(ctx);
         self.encode_tick(ctx);
+        self.benchmark_tick(ctx);
         #[cfg(feature = "smoke")]
         self.validate(ctx);
         self.draw(ctx);
@@ -1001,6 +1005,17 @@ fn main() -> eframe::Result {
     // Resolve the accelerator list while the window is still opening, so the
     // first decode already knows whether a GPU attempt is worth making.
     hardware::probe();
+    let bench_cfg = match benchmark::BenchConfig::from_env() {
+        Some(cfg) => match benchmark::prepare(&cfg) {
+            Ok(()) => Some(cfg),
+            Err(e) => {
+                benchmark::write_error(&cfg, &e);
+                return Ok(());
+            }
+        },
+        None => None,
+    };
+    let bench_clip = bench_cfg.as_ref().map(|c| c.clip.clone());
     let options = eframe::NativeOptions {
         viewport: ViewportBuilder::default()
             .with_maximized(
@@ -1012,13 +1027,16 @@ fn main() -> eframe::Result {
             .with_icon(widgets::icon()),
         ..Default::default()
     };
-    eframe::run_native(
+    let result = eframe::run_native(
         concat!("V-Rust    ", env!("CARGO_PKG_VERSION")),
         options,
-        Box::new(|cc| {
+        Box::new(move |cc| {
             let mut app = Console::new(&cc.egui_ctx);
             let mut paths = Vec::new();
             for arg in std::env::args_os().skip(1) {
+                if arg == "--benchmark" {
+                    continue;
+                }
                 if cfg!(feature = "smoke") && arg == "--smoke" {
                     app.smoke = true;
                     match std::env::var("VRUST_DIALOG_CHECK").as_deref() {
@@ -1035,7 +1053,14 @@ fn main() -> eframe::Result {
                 }
             }
             app.enqueue(paths);
+            if let Some(cfg) = bench_cfg {
+                app.init_benchmark(&cc.egui_ctx, cfg);
+            }
             Ok(Box::new(app))
         }),
-    )
+    );
+    if let Some(clip) = bench_clip {
+        let _ = std::fs::remove_file(clip);
+    }
+    result
 }

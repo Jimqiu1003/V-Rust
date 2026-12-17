@@ -82,6 +82,7 @@ pub enum Event {
     Archived(Vec<(usize, PathBuf, PathBuf)>, Vec<String>),
     Relink(usize, PathBuf),
     Recovery(Result<(), String>),
+    Benchmark(Result<crate::benchmark::BenchmarkReport, String>),
 }
 enum Disk {
     Log(String),
@@ -710,6 +711,23 @@ impl Console {
                             crate::text::tr("恢复失败", "Backup failed").into()
                         }
                     };
+                }
+                Event::Benchmark(result) => {
+                    self.studio.bench_running = false;
+                    match result {
+                        Ok(report) => {
+                            self.note = format!(
+                                "{} · {}",
+                                crate::text::tr("性能测试完成", "Benchmark complete"),
+                                report.grade
+                            );
+                            self.studio.bench_report = Some(report);
+                        }
+                        Err(e) => {
+                            self.errors.push(e.clone());
+                            self.note = e;
+                        }
+                    }
                 }
                 Event::Relink(id, path) => {
                     if self.decks.iter().any(|d| d.id == id)

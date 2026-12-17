@@ -73,7 +73,7 @@ impl Fps {
         }
     }
 }
-#[derive(serde::Serialize, serde::Deserialize, Copy, Clone, PartialEq, Default)]
+#[derive(serde::Serialize, serde::Deserialize, Copy, Clone, PartialEq, Default, Debug)]
 pub enum Policy {
     #[default]
     Auto,
