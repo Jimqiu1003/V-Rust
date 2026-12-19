@@ -92,6 +92,7 @@ struct Console {
     decks: [Deck; 3],
     standby_zero: Option<Deck>,
     audio: Audio,
+    endpoints: audio::Endpoints,
     jobs: Jobs,
     duration: u32,
     transition: Option<Transition>,
@@ -216,7 +217,8 @@ impl Console {
             next: 5,
             decks,
             standby_zero: None,
-            audio: Audio::new(),
+            audio: Audio::new(prefs.master_device.as_deref()),
+            endpoints: Default::default(),
             jobs: Jobs::new(ctx),
             duration: 750,
             transition: None,
@@ -1002,6 +1004,7 @@ impl eframe::App for Console {
                     })
             });
         self.events(ctx);
+        self.poll_endpoint(ctx);
         self.hotkeys(ctx);
         self.poll_pages(ctx);
         self.tick(ctx);

@@ -68,6 +68,8 @@ pub struct Prefs {
     pub decode: crate::media::Policy,
     #[serde(default)]
     pub low_end: bool,
+    #[serde(default)]
+    pub master_device: Option<String>,
 }
 
 impl Prefs {

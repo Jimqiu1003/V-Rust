@@ -60,6 +60,8 @@ struct Shared {
 }
 pub struct Audio {
     _stream: Option<cpal::Stream>,
+    name: String,
+    endpoint: Option<String>,
     tx: Sender<(usize, Feed)>,
     shared: Arc<Shared>,
     pub rate: u32,
@@ -84,15 +86,28 @@ fn feed_for(path: &Path, pos: f64, rate: u32, looping: bool) -> (Receiver<Sample
     )
 }
 impl Audio {
-    pub fn new() -> Self {
+    pub fn new(target: Option<&str>) -> Self {
         let (tx, rx) = unbounded();
         let shared = Arc::new(Shared::default());
         let (sink, tap) = crossbeam_channel::bounded(32);
         let enabled = Arc::new(AtomicBool::new(false));
-        let (stream, rate) = open(rx, shared.clone(), sink, enabled.clone())
+        let device = resolve(target);
+        let name = device
+            .as_ref()
+            .and_then(|d| d.description().ok())
+            .map(|d| d.name().to_owned())
+            .unwrap_or_default();
+        let endpoint = device
+            .as_ref()
+            .and_then(|d| d.id().ok())
+            .map(|d| d.to_string());
+        let (stream, rate) = device
+            .and_then(|d| open(d, rx, shared.clone(), sink, enabled.clone()))
             .map_or((None, 48000), |(s, r)| (Some(s), r));
         Self {
             _stream: stream,
+            name,
+            endpoint,
             tap,
             enabled,
             tx,
@@ -144,16 +159,36 @@ impl Audio {
     }
 }
 fn open(
+    device: cpal::Device,
     control: Receiver<(usize, Feed)>,
     shared: Arc<Shared>,
     sink: Sender<Vec<f32>>,
     enabled: Arc<AtomicBool>,
 ) -> Option<(cpal::Stream, u32)> {
-    let device = cpal::default_host().default_output_device()?;
     let config = device.default_output_config().ok()?;
-    if config.sample_format() != cpal::SampleFormat::F32 {
-        return None;
+    use cpal::SampleFormat::*;
+    macro_rules! build {
+        ($t:ty) => {
+            build::<$t>(device, config, control, shared, sink, enabled)
+        };
     }
+    match config.sample_format() {
+        F32 => build!(f32),
+        I16 => build!(i16),
+        I32 => build!(i32),
+        U16 => build!(u16),
+        F64 => build!(f64),
+        _ => None,
+    }
+}
+fn build<T: cpal::SizedSample + cpal::FromSample<f32>>(
+    device: cpal::Device,
+    config: cpal::SupportedStreamConfig,
+    control: Receiver<(usize, Feed)>,
+    shared: Arc<Shared>,
+    sink: Sender<Vec<f32>>,
+    enabled: Arc<AtomicBool>,
+) -> Option<(cpal::Stream, u32)> {
     let channels = config.channels() as usize;
     let rate = config.sample_rate();
     let smoke = cfg!(feature = "smoke") && std::env::args_os().any(|a| a == "--smoke");
@@ -162,7 +197,7 @@ fn open(
     let stream = device
         .build_output_stream(
             config.into(),
-            move |data: &mut [f32], _| {
+            move |data: &mut [T], _| {
                 while let Ok((i, rx)) = control.try_recv() {
                     let (stream, clock) = rx.unzip();
                     readers[i] = Reader {
@@ -182,10 +217,12 @@ fn open(
                         .enumerate()
                         .all(|(i, r)| paused[i] || r.rx.is_none())
                 {
-                    data.fill(0.);
+                    data.fill(T::EQUILIBRIUM);
                     return;
                 }
                 let mut peaks = [[0_f32; 2]; 3];
+                let mut capture = (enabled.load(Relaxed) && !sink.is_full())
+                    .then(|| Vec::with_capacity(data.len() / channels * 2));
                 for frame in data.chunks_exact_mut(channels) {
                     let mut out = [0_f32; 2];
                     for (i, reader) in readers.iter_mut().enumerate() {
@@ -199,28 +236,29 @@ fn open(
                             out[j] += s;
                         }
                     }
-                    frame.fill(0.);
+                    frame.fill(T::EQUILIBRIUM);
                     for j in 0..2 {
                         let mixed = out[j] * gain[2];
                         peaks[2][j] = peaks[2][j].max(mixed.abs());
                         out[j] = mixed.clamp(-1., 1.);
                     }
                     if channels == 1 {
-                        frame[0] = (out[0] + out[1]) * 0.5;
+                        let mono = (out[0] + out[1]) * 0.5;
+                        out.fill(mono);
+                        frame[0] = T::from_sample(out[0]);
                     } else {
-                        frame[..2].copy_from_slice(&out);
+                        frame[0] = T::from_sample(out[0]);
+                        frame[1] = T::from_sample(out[1]);
+                    }
+                    if let Some(samples) = capture.as_mut() {
+                        samples.extend_from_slice(&out);
                     }
                 }
-                if enabled.load(Relaxed) && !sink.is_full() {
-                    let mut samples = Vec::with_capacity(data.len() / channels * 2);
-                    for f in data.chunks_exact(channels) {
-                        samples.push(f[0]);
-                        samples.push(f[1.min(channels - 1)]);
-                    }
+                if let Some(samples) = capture {
                     let _ = sink.try_send(samples);
                 }
                 if smoke {
-                    data.fill(0.);
+                    data.fill(T::EQUILIBRIUM);
                 }
                 for reader in &readers {
                     if let Some(clock) = &reader.clock {
@@ -276,4 +314,182 @@ fn repeated_clip_pcm() {
             "pass {pass} has only {audible} audible samples"
         );
     }
+}
+
+fn resolve(target: Option<&str>) -> Option<cpal::Device> {
+    let host = cpal::default_host();
+    match target {
+        None => host.default_output_device(),
+        Some(id) => host
+            .output_devices()
+            .ok()?
+            .find(|d| d.id().is_ok_and(|v| v.to_string() == id)),
+    }
+}
+type DeviceList = Vec<(String, String)>;
+#[derive(Default)]
+pub(crate) struct Endpoints {
+    devices: Option<DeviceList>,
+    scanning: Option<Receiver<DeviceList>>,
+    opening: Option<Receiver<(Option<String>, Audio)>>,
+    retry: Option<std::time::Instant>,
+    failed: bool,
+}
+impl Endpoints {
+    fn scan(&mut self, ctx: &eframe::egui::Context) {
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        self.scanning = Some(rx);
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let list = cpal::default_host()
+                .output_devices()
+                .into_iter()
+                .flatten()
+                .filter_map(|d| {
+                    Some((
+                        d.id().ok()?.to_string(),
+                        d.description().ok()?.name().to_owned(),
+                    ))
+                })
+                .collect();
+            let _ = tx.send(list);
+            ctx.request_repaint();
+        });
+    }
+    fn switch(&mut self, ctx: &eframe::egui::Context, target: Option<String>, save: bool) {
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        self.opening = Some(rx);
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let audio = Audio::new(target.as_deref());
+            let _ = tx.send((if save { target } else { None }, audio));
+            ctx.request_repaint();
+        });
+    }
+}
+impl crate::Console {
+    pub(crate) fn poll_endpoint(&mut self, ctx: &eframe::egui::Context) {
+        use std::time::{Duration, Instant};
+        let ep = &mut self.endpoints;
+        if let Some(rx) = &ep.scanning
+            && let Ok(list) = rx.try_recv()
+        {
+            ep.devices = Some(list);
+            ep.scanning = None;
+        }
+        if let Some(rx) = &ep.opening {
+            let Ok((target, mut next)) = rx.try_recv() else {
+                return;
+            };
+            ep.opening = None;
+            ep.retry = Some(Instant::now() + Duration::from_secs(4));
+            ep.failed = !next.available() || self.studio.session.is_some();
+            if ep.failed {
+                return;
+            }
+            if self.prefs.master_device != target {
+                self.prefs.master_device = target;
+                self.prefs.save();
+            }
+            next.levels = self.audio.levels;
+            next.mute = self.audio.mute;
+            next.selected = self.audio.selected;
+            next.input_gain = self.audio.input_gain;
+            next.input_mute = self.audio.input_mute;
+            next.update([true, true], true);
+            let old = std::mem::replace(&mut self.audio, next);
+            old.shared.taps[2].gain.store(0, Relaxed);
+            std::thread::spawn(move || drop(old));
+            for i in 1..=2 {
+                if self.decks[i].id != 0 && self.decks[i].pos < self.src(self.decks[i].id).length {
+                    self.route(i);
+                }
+            }
+            return;
+        }
+        if self.audio.available() || self.studio.session.is_some() {
+            return;
+        }
+        ctx.request_repaint_after(Duration::from_secs(1));
+        let due = ep
+            .retry
+            .get_or_insert_with(|| Instant::now() + Duration::from_secs(3));
+        if Instant::now() >= *due {
+            // Pin even a formerly default endpoint during fault recovery.
+            let target = self
+                .prefs
+                .master_device
+                .clone()
+                .or_else(|| self.audio.endpoint.clone());
+            ep.switch(ctx, target, self.prefs.master_device.is_some());
+        }
+    }
+    pub(crate) fn audio_settings(&mut self, ui: &mut eframe::egui::Ui) {
+        use crate::text::tr;
+        let ep = &mut self.endpoints;
+        ui.heading(tr("主输出 · HDMI / USB", "Master · HDMI / USB"));
+        if self.audio.available() {
+            ui.label(format!("{} · {} Hz", self.audio.name, self.audio.rate));
+        } else {
+            ui.colored_label(
+                eframe::egui::Color32::LIGHT_RED,
+                tr("设备离线 · 请检查接线", "Output offline · check cable"),
+            );
+        }
+        ui.small(tr("先接好礼堂音响，再选择对应设备。指定设备失联时不会切到其他扬声器。","Connect the hall system first. A pinned output will never fall back to other speakers."));
+        ui.separator();
+        if ep.scanning.is_none()
+            && (ep.devices.is_none() || ui.button(tr("重新扫描", "Rescan")).clicked())
+        {
+            ep.scan(ui.ctx());
+        }
+        if ep.scanning.is_some() || ep.opening.is_some() {
+            ui.spinner();
+        }
+        if self.studio.session.is_some() {
+            ui.label(tr(
+                "录制或直播结束后可切换和恢复设备",
+                "Stop recording or streaming to change or recover the output.",
+            ));
+        }
+        if ep.failed {
+            ui.colored_label(
+                eframe::egui::Color32::LIGHT_RED,
+                tr(
+                    "未能切换设备，保留原设置",
+                    "Could not switch. Previous settings retained.",
+                ),
+            );
+        }
+        let mut choose = None;
+        ui.add_enabled_ui(
+            self.studio.session.is_none() && ep.opening.is_none() && !self.bus.locked(),
+            |ui| {
+                if ui
+                    .selectable_label(
+                        self.prefs.master_device.is_none(),
+                        tr("使用当前系统默认设备", "Use current system default"),
+                    )
+                    .clicked()
+                {
+                    choose = Some(None);
+                }
+                for (id, name) in ep.devices.iter().flatten() {
+                    if ui
+                        .selectable_label(self.prefs.master_device.as_ref() == Some(id), name)
+                        .clicked()
+                    {
+                        choose = Some(Some(id.clone()));
+                    }
+                }
+            },
+        );
+        if let Some(target) = choose {
+            ep.switch(ui.ctx(), target, true);
+        }
+    }
+}
+#[test]
+fn invalid_endpoint_never_uses_default() {
+    assert!(resolve(Some("missing-endpoint-for-test")).is_none());
 }
