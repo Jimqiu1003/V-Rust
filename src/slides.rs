@@ -50,6 +50,8 @@ pub struct Slides {
     probe: Option<std::time::Instant>,
     last_query: std::time::Instant,
     pipe_closed: bool,
+    queue: std::collections::VecDeque<String>,
+    pub warning: Option<String>,
 }
 
 fn powershell() -> String {
@@ -65,6 +67,7 @@ impl Slides {
     pub fn open(
         path: &Path,
         screen: Option<usize>,
+        first_page: usize,
         repeat: bool,
         lang: crate::text::Lang,
     ) -> Result<Self, String> {
@@ -77,6 +80,9 @@ impl Slides {
             "-Command",
             include_str!("../scripts/slides.ps1"),
         ])
+        .env_remove("VR_SCREEN")
+        .env_remove("VR_LOOP")
+        .env("VR_FIRST", first_page.max(1).to_string())
         .env("VR_FILE", full.strip_prefix(r"\\?\").unwrap_or(&full))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -116,6 +122,8 @@ impl Slides {
             probe: None,
             last_query: std::time::Instant::now(),
             pipe_closed: false,
+            queue: Default::default(),
+            warning: None,
         })
     }
 
@@ -136,34 +144,31 @@ impl Slides {
         }
     }
 
-    /// Whether a page command may be issued right now.
-    fn ready_for_page(&mut self) -> bool {
-        if self.stopping.is_some()
-            || self.total == 0
-            || self.last_cmd.elapsed() < std::time::Duration::from_millis(250)
-        {
-            return false;
+    pub fn pending(&self) -> usize {
+        self.queue.len()
+    }
+    fn queue(&mut self, command: String) {
+        if self.stopping.is_some() || self.ended || self.pipe_closed {
+            return;
         }
-        self.last_cmd = std::time::Instant::now();
-        true
+        if self.queue.len() >= 6 {
+            self.warning = Some(crate::text::tr("点击过快，队列已满", "Click queue full").into());
+            return;
+        }
+        self.queue.push_back(command);
     }
     pub fn next(&mut self) {
-        if self.ready_for_page() {
-            self.send("next");
-        }
+        self.queue("next".into());
     }
     pub fn prev(&mut self) {
-        if self.ready_for_page() {
-            self.send("prev");
-        }
+        self.queue("prev".into());
     }
     pub fn goto(&mut self, slide: usize) {
-        if self.ready_for_page() {
-            self.send(&format!("goto {}", slide.max(1)));
-        }
+        self.queue.clear();
+        self.queue(format!("goto {}", slide.max(1)));
     }
-
     pub fn stop(&mut self) {
+        self.queue.clear();
         if self.stopping.is_none() {
             self.stopping = Some(std::time::Instant::now());
             self.send("stop");
@@ -208,10 +213,28 @@ impl Slides {
                 moved = true;
             } else if let Some(rest) = line.strip_prefix("error ") {
                 self.status = rest.to_owned();
+                self.warning = Some(rest.to_owned());
+                self.probe = None;
+                self.queue.clear();
             }
         }
         if self.total == 0 && self.started.elapsed().as_secs() > 20 {
             self.stop();
+        }
+        if self.stale() {
+            self.queue.clear();
+        }
+        if self.total > 0
+            && !self.pipe_closed
+            && self.stopping.is_none()
+            && self.probe.is_none()
+            && self.last_cmd.elapsed().as_millis() >= 250
+            && let Some(line) = self.queue.pop_front()
+        {
+            self.last_cmd = std::time::Instant::now();
+            self.probe = Some(self.last_cmd);
+            self.send(&line);
+            moved = true;
         }
         // COM may report the previous slide until the transition finishes.
         // Keep at most one idle query in flight even if Office stops responding.
@@ -254,6 +277,7 @@ mod tests {
         let mut host = super::Slides::open(
             std::path::Path::new(&path),
             None,
+            1,
             false,
             crate::text::Lang::Zh,
         )

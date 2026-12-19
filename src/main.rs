@@ -143,6 +143,7 @@ struct Console {
     slides: Option<slides::Slides>,
     /// Input the live slideshow belongs to.
     office_alarm: bool,
+    office_target: Option<[i32; 4]>,
     slides_for: Option<usize>,
     bench_run: Option<benchmark::BenchRun>,
 }
@@ -266,6 +267,7 @@ impl Console {
             prefs,
             slides: None,
             office_alarm: false,
+            office_target: None,
             slides_for: None,
             bench_run: None,
         };
@@ -395,12 +397,25 @@ impl Console {
             }
         };
         // Which display Office should run on; 1 based, unset means the default.
-        let screen = std::env::var("VRUST_SLIDES_SCREEN")
-            .ok()
-            .and_then(|s| s.parse::<usize>().ok());
+        let screen = if let Ok(n) = std::env::var("VRUST_SLIDES_SCREEN") {
+            let Ok(n) = n.parse::<usize>() else {
+                self.note = text::tr("放映屏编号无效", "Invalid display index").into();
+                return;
+            };
+            Some(n)
+        } else if let Some(bounds) = self.office_target.filter(|_| self.output) {
+            let Some(i) = self.studio.screens.iter().position(|s| s.bounds == bounds) else {
+                self.note = text::tr("请重新选择输出屏", "Reselect output display").into();
+                return;
+            };
+            Some(i + 1)
+        } else {
+            None
+        };
         match slides::Slides::open(
             &path,
             screen,
+            self.decks[0].page + 1,
             self.controls.repeat.contains(&id),
             self.prefs.lang,
         ) {
@@ -439,6 +454,10 @@ impl Console {
                     "Office not responding · check stage",
                 )
                 .into()
+            } else if let Some(w) = &h.warning {
+                format!("Office · {}", w.chars().take(48).collect::<String>())
+            } else if h.pending() > 0 {
+                format!("Office · {} {}", tr("等待执行", "Pending"), h.pending())
             } else if h.total == 0 {
                 tr("Office 启动中", "Starting Office").into()
             } else {
@@ -757,7 +776,9 @@ impl Console {
             }
             if host.ended {
                 self.office_alarm = !host.confirmed;
-                self.note = if host.confirmed {
+                self.note = if let Some(w) = &host.warning {
+                    format!("Office · {w}")
+                } else if host.confirmed {
                     crate::text::mn_slides_stopped(self.prefs.lang).into()
                 } else {
                     crate::text::mn_slides_ended(self.prefs.lang, &host.status)

@@ -13,17 +13,20 @@ impl Console {
 
     pub fn show_output_on(&mut self, bounds: [i32; 4]) {
         self.arm_output();
+        self.office_target = Some(bounds);
         self.studio.destination = Some(bounds);
         self.output = true;
     }
 
     pub fn show_output_here(&mut self) {
+        self.office_target = None;
         self.arm_output();
         self.output = true;
         self.full = true;
     }
 
     pub fn close_output(&mut self) {
+        self.office_target = None;
         self.output = false;
         self.full = false;
         self.out_device = None;

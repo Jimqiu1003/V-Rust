@@ -38,13 +38,43 @@ try {
 
     $settings = $pres.SlideShowSettings
     $settings.ShowScrollbar = $false
+    $settings.ShowWithAnimation = -1
     if ($env:VR_LOOP -eq '1') { $settings.LoopUntilStopped = $true }
     if ($env:VR_SCREEN) {
-        try { $settings.DisplaySetting = [int]$env:VR_SCREEN } catch { }
+        Add-Type -AssemblyName System.Windows.Forms
+        $screens = [System.Windows.Forms.Screen]::AllScreens
+        $n = [int]$env:VR_SCREEN
+        if ($n -lt 1 -or $n -gt $screens.Length) { throw 'Invalid target display' }
+        $target = $screens[$n - 1]
+        Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+public static class StagePlacement {
+    [DllImport("user32.dll", SetLastError=true)]
+    public static extern bool SetWindowPos(IntPtr hwnd, IntPtr after, int x, int y, int width, int height, uint flags);
+}
+'@
     }
     $settings.Run() | Out-Null
-    $view = $pres.SlideShowWindow.View
+    $window = $pres.SlideShowWindow
+    $view = $window.View
+    if ($env:VR_SCREEN) {
+        $handle = [IntPtr]([long]$window.HWND)
+        if ($handle -eq [IntPtr]::Zero) { throw 'Office did not report a slide show window' }
+        $b = $target.Bounds
+        if ([System.Windows.Forms.Screen]::FromHandle($handle).DeviceName -ne $target.DeviceName) {
+            if (![StagePlacement]::SetWindowPos($handle,[IntPtr]::Zero,$b.X,$b.Y,$b.Width,$b.Height,4)) {
+                throw 'Cannot move slide show to stage'
+            }
+        }
+        Start-Sleep -Milliseconds 200
+        if ([System.Windows.Forms.Screen]::FromHandle($handle).DeviceName -ne $target.DeviceName) {
+            throw 'Slide show is on the wrong monitor'
+        }
+    }
     $total = $pres.Slides.Count
+    $first = [Math]::Max(1,[Math]::Min([int]$total,[int]$env:VR_FIRST))
+    if ($first -gt 1) { $view.GotoSlide($first); Start-Sleep -Milliseconds 180 }
     Write-Output "ready $total $($view.Slide.SlideIndex)"
 
     while ($true) {
@@ -70,6 +100,7 @@ try {
         }
     }
 }
+catch { Write-Output "error $($_.Exception.Message)" }
 finally {
     try {
         if ($view) { $view.Exit() }
