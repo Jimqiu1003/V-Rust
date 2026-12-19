@@ -221,6 +221,26 @@ fn parse_rate(value: &serde_json::Value) -> Option<Fps> {
     (rate.is_finite() && (1.0..=240.0).contains(&rate)).then_some(fps)
 }
 
+// Common small posters avoid two process launches. Leave large images and
+// unfamiliar PNG encodings on FFmpeg's bounded scaling path.
+fn png_poster(path: &std::path::Path) -> Option<Probe> {
+    let (w, h) = image::image_dimensions(path).ok()?;
+    if w == 0 || h == 0 || u64::from(w) * u64::from(h) > 2_100_000 {
+        return None;
+    }
+    let img = image::open(path).ok()?.into_rgba8();
+    let size = [img.width() as usize, img.height() as usize];
+    Some(Probe {
+        path: path.to_owned(),
+        size,
+        fps: Fps::default(),
+        pages: None,
+        kind: Kind::Still,
+        length: 0.,
+        audio: false,
+        poster: Some(ColorImage::from_rgba_unmultiplied(size, &img)),
+    })
+}
 pub fn probe(path: PathBuf) -> Result<Probe, String> {
     let path = path
         .canonicalize()
@@ -233,8 +253,13 @@ pub fn probe(path: PathBuf) -> Result<Probe, String> {
         .unwrap_or_default()
         .to_string_lossy()
         .to_lowercase();
+    if ext == "png"
+        && let Some(p) = png_poster(&path)
+    {
+        return Ok(p);
+    }
     let kind = match ext.as_str() {
-        "ppt" | "pptx" | "ppsx" | "pdf" => return crate::pages::render(path),
+        "ppt" | "pptx" | "pps" | "ppsx" | "pdf" => return crate::pages::render(path),
         "jpg" | "jpeg" | "png" | "bmp" | "webp" => Kind::Still,
         "mp4" | "mkv" | "avi" | "mov" | "webm" | "m4v" | "wmv" | "ts" => Kind::Clip,
         "mp3" | "wav" | "flac" | "m4a" | "aac" | "ogg" | "opus" => Kind::Music,
@@ -594,4 +619,12 @@ fn import_bench() {
         assert_eq!(probe.poster.unwrap().size, [W / 4, H / 4]);
         println!("probe {:?}", start.elapsed());
     }
+}
+
+#[test]
+fn poster_import_keeps_portrait_pixels() {
+    let tmp = tempfile::tempdir().unwrap();
+    let file = tmp.path().join("side.png");
+    image::RgbaImage::new(360, 1080).save(&file).unwrap();
+    assert_eq!(probe(file).unwrap().poster.unwrap().size, [360, 1080]);
 }

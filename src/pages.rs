@@ -16,6 +16,7 @@ use std::{
 pub struct Pages {
     dir: tempfile::TempDir,
     pub count: usize,
+    completion: std::sync::OnceLock<Result<(), String>>,
     pub steps: Steps,
 }
 
@@ -49,7 +50,21 @@ impl Steps {
 }
 impl Pages {
     pub fn read(&self, n: usize) -> Result<ColorImage, String> {
-        let img = image::open(self.dir.path().join(format!("{n}.png")))
+        if n >= self.count {
+            return Err(crate::text::pg_read(L).into());
+        }
+        let path = self.dir.path().join(format!("{n}.png"));
+        while !path.is_file() {
+            if let Some(done) = self.completion.get() {
+                done.clone()?;
+                if !path.is_file() {
+                    return Err(crate::text::pg_read(L).into());
+                }
+                break;
+            }
+            thread::sleep(Duration::from_millis(30));
+        }
+        let img = image::open(path)
             .map_err(|_| crate::text::pg_read(L))?
             .into_rgba8();
         Ok(ColorImage::from_rgba_unmultiplied(
@@ -76,6 +91,21 @@ fn kill_tree(child: &mut std::process::Child) {
     let _ = child.wait();
 }
 
+fn renderer_error(trace: &std::path::Path) -> String {
+    let detail = std::fs::read_to_string(trace).unwrap_or_default();
+    let message: String = detail
+        .lines()
+        .next()
+        .unwrap_or("")
+        .chars()
+        .take(240)
+        .collect();
+    if message.is_empty() {
+        crate::text::pg_render(L).into()
+    } else {
+        message
+    }
+}
 pub fn render(path: PathBuf) -> Result<Probe, String> {
     let dir = tempfile::tempdir().map_err(|_| crate::text::pg_cache(L))?;
     let shell = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".into());
@@ -83,6 +113,8 @@ pub fn render(path: PathBuf) -> Result<Probe, String> {
         r"{shell}\System32\WindowsPowerShell\v1.0\powershell.exe"
     ));
     let normal = path.to_string_lossy();
+    let trace = dir.path().join("renderer.txt");
+    let log = std::fs::File::create(&trace).map_err(|_| crate::text::pg_cache(L))?;
     let mut child = cmd
         .creation_flags(0x08000000)
         .args([
@@ -96,34 +128,64 @@ pub fn render(path: PathBuf) -> Result<Probe, String> {
         .env("VR_DIR", dir.path())
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
+        .stderr(log)
         .spawn()
         .map_err(|_| crate::text::pg_engine(L))?;
     let start = Instant::now();
-    loop {
+    let manifest = dir.path().join("count");
+    let (count, finished) = loop {
+        if let Some(count) = std::fs::read_to_string(&manifest)
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .filter(|n| (1..=100000).contains(n))
+        {
+            break (count, false);
+        }
         if let Some(status) = child.try_wait().map_err(|_| crate::text::pg_status(L))? {
             if !status.success() {
-                return Err(crate::text::pg_render(L).into());
+                return Err(renderer_error(&trace));
             }
-            break;
+            let count = (0..)
+                .take_while(|i| dir.path().join(format!("{i}.png")).is_file())
+                .count();
+            if count == 0 {
+                return Err(crate::text::pg_empty(L).into());
+            }
+            break (count, true);
         }
         if start.elapsed().as_secs() > 240 {
             kill_tree(&mut child);
             return Err(crate::text::pg_timeout(L).into());
         }
-        thread::sleep(Duration::from_millis(80));
-    }
-    let count = (0..)
-        .take_while(|i| dir.path().join(format!("{i}.png")).is_file())
-        .count();
-    if count == 0 {
-        return Err(crate::text::pg_empty(L).into());
-    }
+        thread::sleep(Duration::from_millis(50));
+    };
     let pages = Arc::new(Pages {
         dir,
         count,
         steps: Steps(vec![1; count]),
+        completion: Default::default(),
     });
+    if finished {
+        let _ = pages.completion.set(Ok(()));
+    } else {
+        let owner = pages.clone();
+        thread::spawn(move || {
+            let outcome = loop {
+                match child.try_wait() {
+                    Ok(Some(s)) if s.success() => break Ok(()),
+                    Ok(Some(_)) => break Err(renderer_error(&trace)),
+                    Ok(None) if start.elapsed().as_secs() < 240 => {
+                        thread::sleep(Duration::from_millis(60))
+                    }
+                    _ => {
+                        kill_tree(&mut child);
+                        break Err(crate::text::pg_timeout(L).into());
+                    }
+                }
+            };
+            let _ = owner.completion.set(outcome);
+        });
+    }
     let poster = pages.read(0)?;
     let size = poster.size;
     Ok(Probe {

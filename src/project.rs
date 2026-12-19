@@ -675,6 +675,7 @@ impl Console {
         }
     }
     pub fn events(&mut self, ctx: &Context) {
+        let started = Instant::now();
         while let Ok(event) = self.jobs.recv.try_recv() {
             match event {
                 Event::Screens(s) => {
@@ -937,6 +938,10 @@ impl Console {
                         }
                     }
                 }
+            }
+            if started.elapsed() >= Duration::from_millis(3) && !self.jobs.recv.is_empty() {
+                ctx.request_repaint();
+                break;
             }
         }
     }
