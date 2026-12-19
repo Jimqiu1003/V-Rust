@@ -194,13 +194,14 @@ impl Deck {
             }
             if self.pos >= length {
                 self.playing = false;
-                self.pos = length;
                 if self.repeat && self.looped && length > 0. {
                     // FFmpeg already wrapped inside its own process; keep the
                     // decoder alive and rewind only the clock. Restarting here
                     // cost a few hundred milliseconds of black per loop.
-                    self.pos = 0.;
-                    self.start = 0.;
+                    // PCM sample count is cumulative across FFmpeg passes.
+                    // Shift the origin once, keeping overshoot and A/V phase.
+                    self.pos = (self.pos - length).max(0.);
+                    self.start -= length;
                     // The frame counters are relative to the current pass.
                     // Leaving `shown` high would make `wanted` negative and
                     // stop consuming frames, i.e. freeze on the loop point.
@@ -210,6 +211,7 @@ impl Deck {
                     self.reset_clock();
                     return Tick::Loop;
                 }
+                self.pos = length;
                 return if self.repeat { Tick::Loop } else { Tick::End };
             }
         }

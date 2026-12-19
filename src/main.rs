@@ -90,6 +90,7 @@ struct Console {
     order: Vec<usize>,
     next: usize,
     decks: [Deck; 3],
+    standby_zero: Option<Deck>,
     audio: Audio,
     jobs: Jobs,
     duration: u32,
@@ -214,6 +215,7 @@ impl Console {
             sources: Vec::new(),
             next: 5,
             decks,
+            standby_zero: None,
             audio: Audio::new(),
             jobs: Jobs::new(ctx),
             duration: 750,
@@ -302,6 +304,7 @@ impl Console {
             self.note = crate::text::mn_bgm_armed(self.prefs.lang).into();
         } else {
             self.decks[0] = Deck::cue(s, 0., false, self.controls.repeat.contains(&id));
+            self.standby_zero = None;
             self.decks[0].fit = self
                 .controls
                 .fit
@@ -511,6 +514,7 @@ impl Console {
         self.run = None;
         self.sheet.live = None;
         self.last_take = Some(Instant::now());
+        self.standby_zero = None;
         self.decks.swap(0, 1);
         if fx != Fx::Cut {
             self.decks[0].pinned = true;
@@ -557,7 +561,10 @@ impl Console {
         let s = self.src(d.id);
         let clock = self.audio.route(
             i - 1,
-            s.path.as_deref().filter(|_| s.audio).map(|p| (p, d.pos)),
+            s.path
+                .as_deref()
+                .filter(|_| s.audio)
+                .map(|p| (p, d.pos, d.looped && d.repeat)),
         );
         self.decks[i].set_clock(clock);
     }
@@ -576,8 +583,37 @@ impl Console {
             next.frame = old.frame.clone();
             next.pinned = old.pinned;
         }
-        self.decks[i] = next;
+        if i == 0 && pos > 0. && old.pos == 0. && !old.error && old.streaming() {
+            let mut first = std::mem::replace(&mut self.decks[0], next);
+            first.playing = false;
+            self.standby_zero = Some(first);
+        } else {
+            self.decks[i] = next;
+            if i == 0 && pos <= 0. {
+                self.standby_zero = None;
+            }
+        }
         self.route(i);
+    }
+    /// GO and library quick cuts use the head of the clip. Manual TAKE
+    /// deliberately keeps the selected PVW position.
+    fn preview_start(&mut self, repeat: bool) {
+        let d = &self.decks[0];
+        if self.src(d.id).kind != Kind::Clip || d.live {
+            return;
+        }
+        let (id, fit) = (d.id, d.fit);
+        if d.pos != 0. || d.error || d.looped != repeat {
+            let mut head = self
+                .standby_zero
+                .take()
+                .filter(|h| h.id == id && h.looped == repeat && h.ready())
+                .unwrap_or_else(|| Deck::cue(self.src(id), 0., false, repeat));
+            head.fit = fit;
+            self.decks[0] = head;
+        }
+        self.decks[0].playing = false;
+        self.decks[0].repeat = repeat;
     }
     fn toggle(&mut self, i: usize) {
         let d = &self.decks[i];
@@ -590,6 +626,10 @@ impl Console {
         } else {
             if i == 2 && d.pos == 0. && !d.playing {
                 self.route(i);
+            }
+            let d = &self.decks[i];
+            if i == 0 && !d.playing && d.pos == 0. && d.streaming() && !d.live {
+                self.standby_zero = Some(Deck::cue(self.src(d.id), 0., false, d.repeat));
             }
             self.decks[i].toggle();
         }
@@ -619,7 +659,7 @@ impl Console {
                 self.decks[i].looped,
                 self.decks[i].streaming(),
             );
-            if repeat && !looped && streaming && self.src(id).length > 0. {
+            if repeat != looped && streaming && self.src(id).length > 0. {
                 let (pos, play) = (self.decks[i].pos, self.decks[i].playing);
                 self.seek(i, pos, play);
             }
@@ -631,6 +671,12 @@ impl Console {
             self.jump(0, page, ctx);
         }
 
+        if let Some(head) = &mut self.standby_zero
+            && !head.ready()
+            && !head.error
+        {
+            head.tick(ctx, 0.);
+        }
         if let Some(at) = self.last_take {
             if at.elapsed() >= Duration::from_millis(180) {
                 self.last_take = None;

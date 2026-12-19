@@ -74,6 +74,15 @@ pub struct Audio {
     pub selected: usize,
     pub peaks: [[f32; 2]; 3],
 }
+fn feed_for(path: &Path, pos: f64, rate: u32, looping: bool) -> (Receiver<Samples>, Clock) {
+    (
+        sound(path, pos, rate, looping),
+        Clock {
+            samples: Default::default(),
+            rate,
+        },
+    )
+}
 impl Audio {
     pub fn new() -> Self {
         let (tx, rx) = unbounded();
@@ -102,19 +111,11 @@ impl Audio {
     pub fn available(&self) -> bool {
         self._stream.is_some() && !self.shared.fault.load(Relaxed)
     }
-    pub fn route(&self, index: usize, source: Option<(&Path, f64)>) -> Option<Clock> {
+    pub fn route(&self, index: usize, source: Option<(&Path, f64, bool)>) -> Option<Clock> {
         if !self.available() {
             return None;
         }
-        let feed = source.map(|(p, t)| {
-            (
-                sound(p, t, self.rate, false),
-                Clock {
-                    samples: Default::default(),
-                    rate: self.rate,
-                },
-            )
-        });
+        let feed = source.map(|(p, t, looping)| feed_for(p, t, self.rate, looping));
         let clock = feed.as_ref().map(|(_, c)| c.clone());
         self.tx.send((index, feed)).ok()?;
         clock
@@ -255,5 +256,24 @@ mod tests {
             assert_eq!(reader.next(), [0.25, -0.5])
         }
         assert_eq!(reader.next(), [0.; 2]);
+    }
+}
+
+#[test]
+#[ignore = "requires VRUST_FIXTURE with a 3 second tone"]
+fn repeated_clip_pcm() {
+    let file = std::path::PathBuf::from(std::env::var_os("VRUST_FIXTURE").unwrap());
+    let (rx, _) = feed_for(&file, 0., 48000, true);
+    let mut pcm = rx.into_iter().flat_map(|b| b.into_iter());
+    for pass in 0..3 {
+        let audible = pcm
+            .by_ref()
+            .take(3 * 48000)
+            .filter(|v| v[0].abs() > 0.01)
+            .count();
+        assert!(
+            audible > 100000,
+            "pass {pass} has only {audible} audible samples"
+        );
     }
 }

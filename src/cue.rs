@@ -161,6 +161,9 @@ impl crate::Console {
             && let Some(id) = c.source
         {
             self.cue(id);
+            if self.bus.preview == id {
+                self.preview_start(c.end == End::Loop);
+            }
             if self.bus.preview == id && c.page > 0 {
                 self.page_request = Some((id, c.page - 1));
             }
@@ -209,6 +212,7 @@ impl crate::Console {
                 self.note = crate::text::mn_armed(self.prefs.lang, &self.src(id).name);
                 return;
             }
+            self.preview_start(c.end == End::Loop);
             if !self.decks[0].ready()
                 || self.page_request.is_some()
                 || (self.src(id).length > 0. && self.decks[0].pos >= self.src(id).length)

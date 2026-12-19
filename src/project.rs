@@ -778,6 +778,7 @@ impl Console {
                         self.note = crate::text::pj_need_idle(self.prefs.lang).into();
                         continue;
                     }
+                    self.standby_zero = None;
                     self.audio.route(0, None);
                     self.audio.route(1, None);
                     self.audio.levels = show.levels;
@@ -1362,6 +1363,54 @@ mod tests {
             app.seek(i, 1., false);
             assert_eq!(app.decks[i].frame.as_ref().unwrap().id(), tex);
             assert!(!app.decks[i].ready());
+        }
+    }
+
+    #[test]
+    #[ignore = "requires VRUST_FIXTURE"]
+    fn go_from_zero_manual_take_from_preview() {
+        for scripted in [true, false] {
+            let ctx = Context::default();
+            let _ = ctx.run(
+                eframe::egui::RawInput {
+                    max_texture_side: Some(8192),
+                    ..Default::default()
+                },
+                |_| {},
+            );
+            let mut app = Console::new(&ctx);
+            app.enqueue(vec![PathBuf::from(
+                std::env::var_os("VRUST_FIXTURE").unwrap(),
+            )]);
+            let t = Instant::now();
+            while app.jobs.busy > 0 {
+                app.events(&ctx);
+                assert!(t.elapsed().as_secs() < 12);
+                std::thread::sleep(Duration::from_millis(3));
+            }
+            app.sheet.push(crate::cue::Cue {
+                source: Some(5),
+                ..Default::default()
+            });
+            app.prepare_row();
+            for at in [0., 1.5] {
+                if at > 0. {
+                    app.seek(0, at, false);
+                }
+                while !app.decks[0].ready() {
+                    app.tick(&ctx);
+                    assert!(t.elapsed().as_secs() < 15);
+                    std::thread::sleep(Duration::from_millis(3));
+                }
+            }
+            if scripted {
+                app.cue_go();
+            } else {
+                app.take(crate::Fx::Cut);
+            }
+            assert_eq!(app.bus.program, 5);
+            assert_eq!(app.decks[1].pos, if scripted { 0. } else { 1.5 });
+            assert!(app.decks[1].ready());
         }
     }
     #[test]

@@ -356,6 +356,7 @@ impl Console {
                 if self.bus.preview != id {
                     self.cue(id);
                 }
+                self.preview_start(self.controls.repeat.contains(&id));
                 if self.ready() {
                     self.take(fx);
                 } else {
