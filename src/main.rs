@@ -21,6 +21,7 @@ mod mixer;
 mod pages;
 mod project;
 mod slides;
+mod stage;
 mod switcher;
 mod text;
 mod theme;
@@ -80,6 +81,8 @@ struct Console {
     saved: Option<Box<project::Show>>,
     dirty: bool,
     studio: display::Studio,
+    hall: stage::Layout,
+    hall_draft: Option<stage::Layout>,
     controls: controls::Controls,
     sheet: cue::Sheet,
     run: Option<cue::Run>,
@@ -206,6 +209,8 @@ impl Console {
             saved: None,
             dirty: false,
             studio: Default::default(),
+            hall: Default::default(),
+            hall_draft: None,
             controls: Default::default(),
             sheet: cue::Sheet::default(),
             run: None,

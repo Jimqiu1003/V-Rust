@@ -55,7 +55,7 @@ impl Console {
             held.paint(p, r);
             return;
         }
-        let r = self.studio.canvas(r);
+        let r = self.stage_frame().paint(p, self.studio.canvas(r));
         let d = &self.decks[1];
         let title = &self.src(d.id).caption;
         let Some(current) = &d.frame else { return };
@@ -467,6 +467,7 @@ struct Layer {
     corner: Option<usize>,
 }
 pub struct Frozen {
+    stage: crate::stage::Frame,
     aspect: f32,
     layers: Vec<Layer>,
 }
@@ -474,6 +475,8 @@ impl Frozen {
     fn paint(&self, p: &Painter, r: Rect) {
         let width = r.width().min(r.height() * self.aspect);
         let canvas = Rect::from_center_size(r.center(), vec2(width, width / self.aspect));
+        let canvas = self.stage.paint(p, canvas);
+        let width = canvas.width();
         for l in &self.layers {
             let area = if let Some(n) = l.corner {
                 Rect::from_min_size(
@@ -554,6 +557,7 @@ impl Console {
             }
         }
         self.still = Some(Frozen {
+            stage: self.stage_frame(),
             aspect: view.aspect_ratio(),
             layers,
         });

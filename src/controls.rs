@@ -221,6 +221,12 @@ impl Console {
         }
     }
     pub fn remove_block(&self, id: usize) -> Option<&'static str> {
+        if self.hall.split && self.hall.posters.contains(&Some(id)) {
+            return Some(crate::text::tr(
+                "请先解除耳屏海报",
+                "Release the stage poster first",
+            ));
+        }
         use crate::text::tr;
         if self.bus.locked() || self.manual > 0. || self.transition.is_some() {
             return Some(tr(
@@ -280,6 +286,8 @@ impl Console {
         self.remove_block(id).is_none()
     }
     fn remove_input(&mut self, id: usize) {
+        self.hall = self.hall.remap(|n| (n != id).then_some(n));
+        self.hall_draft = self.hall_draft.map(|d| d.remap(|n| (n != id).then_some(n)));
         if let Some(why) = self.remove_block(id) {
             self.note = why.into();
             return;

@@ -401,6 +401,7 @@ impl Console {
                             crate::text::dp_slides_keys(lang),
                             crate::text::tr("性能", "Performance"),
                             crate::text::tr("音频输出", "Audio output"),
+                            crate::text::tr("舞台分区", "Stage layout"),
                         ]
                         .iter()
                         .enumerate()
@@ -698,6 +699,7 @@ impl Console {
                                     }
                                     4 => self.performance_panel(ui),
                                     5 => self.audio_settings(ui),
+                                    6 => self.stage_settings(ui),
                                     _ => {}
                                 }
                             });

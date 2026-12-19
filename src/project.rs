@@ -35,6 +35,8 @@ struct InputOptions {
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub struct Show {
     #[serde(default)]
+    hall: crate::stage::Layout,
+    #[serde(default)]
     inputs: Vec<InputOptions>,
     version: u8,
     entries: Vec<Entry>,
@@ -507,6 +509,7 @@ impl Console {
     }
     pub fn new_show(&mut self, ctx: &Context) {
         let show = Show {
+            hall: Default::default(),
             version: 1,
             inputs: vec![],
             entries: vec![],
@@ -534,6 +537,12 @@ impl Console {
     }
     pub fn snapshot(&self) -> Show {
         Show {
+            hall: self.hall.remap(|id| {
+                self.sources
+                    .iter()
+                    .filter(|s| !s.camera)
+                    .position(|s| s.id == id)
+            }),
             inputs: self
                 .sources
                 .iter()
@@ -857,6 +866,8 @@ impl Console {
                     self.page_request = None;
                     self.sheet_view = false;
                     self.sheet = crate::cue::Sheet::default();
+                    self.hall = show.hall.remap(|i| restored.get(i).copied());
+                    self.hall_draft = None;
                     for c in show.cues {
                         self.sheet.push(crate::cue::Cue {
                             source: c.source.and_then(|i| restored.get(i).copied()),
@@ -1768,6 +1779,7 @@ mod tests {
         assert_eq!(app.sources[0].id, 6);
         assert_eq!(app.bus.program, 5);
         let show = Show {
+            hall: Default::default(),
             version: 1,
             entries: vec![
                 Entry::Title("1".into()),
