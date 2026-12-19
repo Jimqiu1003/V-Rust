@@ -92,6 +92,7 @@ impl Fit {
 }
 #[derive(Default)]
 pub struct Studio {
+    pub find_setting: String,
     pub fit: Fit,
     pub screens: Vec<Screen>,
     pub bench_report: Option<crate::benchmark::BenchmarkReport>,
@@ -382,6 +383,11 @@ impl Console {
                 ui.spacing_mut().item_spacing = vec2(8., 7.);
                 ui.horizontal(|ui| {
                     ui.heading(crate::text::dp_settings(lang));
+                    let search=ui.add(TextEdit::singleline(&mut self.studio.find_setting).desired_width(270.).hint_text(crate::text::tr("搜索设置 · HDMI / 卡顿 / 耳屏","Find · HDMI / lag / posters")));
+                    if search.changed() && let Some(tab)=setting_for(&self.studio.find_setting){
+                        self.studio.tab=tab;self.studio.confirm=false;
+                    }
+                    if !self.studio.find_setting.is_empty() && ui.small_button("×").clicked(){self.studio.find_setting.clear();}
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if ui.button(crate::text::dp_done(lang)).clicked() {
                             self.dialog = Dialog::None;
@@ -818,4 +824,34 @@ pub fn preferred_screen(screens: &[Screen]) -> Option<Screen> {
         .find(|s| !s.primary)
         .or_else(|| screens.first())
         .copied()
+}
+
+fn setting_for(query: &str) -> Option<usize> {
+    let q = query.trim().to_lowercase();
+    if q.is_empty() {
+        return None;
+    }
+    [
+        "屏幕 显示器 分辨率 比例 解码 screen display resolution decode",
+        "相机 摄像机 camera",
+        "推流 录制 直播 record stream",
+        "动画 翻页 幻灯片 快捷键 ppt office keys slides",
+        "性能 卡顿 低配 卡 慢 lag performance fps",
+        "音频 声音 没声音 无声 音响 声卡 输出设备 hdmi wasapi audio speaker usb sound",
+        "舞台 大屏 主屏 耳屏 分区 海报 三屏 led stage poster layout",
+    ]
+    .iter()
+    .position(|keys| keys.contains(&q))
+}
+#[test]
+fn hall_settings_search() {
+    for (keyword, index) in [
+        (" HDMI ", 5),
+        ("耳屏", 6),
+        ("卡顿", 4),
+        ("没声音", 5),
+        ("PPT", 3),
+    ] {
+        assert_eq!(setting_for(keyword), Some(index));
+    }
 }

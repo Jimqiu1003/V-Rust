@@ -693,17 +693,24 @@ impl Console {
         }
         draw(ui, Screen, pos2(x + 19., y + 14.), TITLE, DIM);
         left(ui, rect(x + 34., y, 110., 28.), external, 12., DIM);
-        center(
+        if button(
             ui,
             rect(x + 148., y, 118., 28.),
             if self.audio.available() {
-                "WASAPI"
+                crate::text::tr("音频输出 ↗", "Audio out ↗")
             } else {
                 crate::text::audio_missing(self.prefs.lang)
             },
-            12.,
+            BG,
             if self.audio.available() { DIM } else { RED },
-        );
+            12.,
+        ) && self.dialog == Dialog::None
+            && !self.bus.locked()
+        {
+            self.studio.tab = 5;
+            self.studio.find_setting.clear();
+            self.dialog = Dialog::Settings;
+        }
         center(
             ui,
             rect(x + 269., y, 85., 28.),

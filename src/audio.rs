@@ -303,7 +303,7 @@ fn repeated_clip_pcm() {
     let file = std::path::PathBuf::from(std::env::var_os("VRUST_FIXTURE").unwrap());
     let (rx, _) = feed_for(&file, 0., 48000, true);
     let mut pcm = rx.into_iter().flat_map(|b| b.into_iter());
-    for pass in 0..3 {
+    for pass in 0..100 {
         let audible = pcm
             .by_ref()
             .take(3 * 48000)
@@ -492,4 +492,28 @@ impl crate::Console {
 #[test]
 fn invalid_endpoint_never_uses_default() {
     assert!(resolve(Some("missing-endpoint-for-test")).is_none());
+}
+
+#[test]
+fn cumulative_pcm_clock_tracks_a_hundred_video_wraps() {
+    use crate::deck::{Deck, Tick};
+    let ctx = eframe::egui::Context::default();
+    let mut d = Deck::default();
+    d.repeat = true;
+    d.looped = true;
+    d.playing = true;
+    let samples = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    d.set_clock(Some(Clock {
+        samples: samples.clone(),
+        rate: 48000,
+    }));
+    for n in 0..100 {
+        assert_eq!(d.tick(&ctx, 3.), Tick::Idle);
+        samples.store((n * 3 + 1) * 48000, Relaxed);
+        assert_eq!(d.tick(&ctx, 3.), Tick::Idle);
+        assert_eq!(d.pos, 1.);
+        samples.store((n + 1) * 3 * 48000, Relaxed);
+        assert_eq!(d.tick(&ctx, 3.), Tick::Loop);
+        assert_eq!(d.pos, 0.);
+    }
 }

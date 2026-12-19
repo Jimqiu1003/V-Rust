@@ -98,6 +98,7 @@ pub struct Jobs {
     pub send: Sender<Event>,
     pub recv: Receiver<Event>,
     worker: Sender<(usize, PathBuf)>,
+    documents: Sender<(usize, PathBuf)>,
     pub checking: bool,
     pub busy: usize,
 }
@@ -120,6 +121,7 @@ impl Jobs {
             }
         });
         let (worker, rx) = unbounded::<(usize, PathBuf)>();
+        let (documents, docs_rx) = unbounded::<(usize, PathBuf)>();
         let out = send.clone();
         let wake = ctx.clone();
         // Each job starts an ffprobe and decodes a first frame, so one worker
@@ -131,9 +133,10 @@ impl Jobs {
             CacheKey,
             Probe,
         )>::new()));
-        for _ in 0..crate::hardware::import_workers() {
+        // One serial Office queue keeps large decks from starving clip imports.
+        for i in 0..=crate::hardware::import_workers() {
             let cache = cache.clone();
-            let rx = rx.clone();
+            let rx = if i == 0 { docs_rx.clone() } else { rx.clone() };
             let out = out.clone();
             let wake = wake.clone();
             thread::spawn(move || {
@@ -180,10 +183,22 @@ impl Jobs {
                         }
                         result
                     };
+                    let pages = res.as_ref().ok().and_then(|p| p.pages.clone());
                     if out.send(Event::Ready(id, res)).is_err() {
                         break;
                     }
                     wake.request_repaint();
+                    if let Some(p) = pages
+                        && let Err(e) = p.wait_render()
+                    {
+                        if out.send(Event::Note(format!("{name} · {e}"))).is_err() {
+                            break;
+                        }
+                        wake.request_repaint();
+                        if let Ok(mut entries) = cache.lock() {
+                            entries.retain(|(_, p)| p.path != path);
+                        }
+                    }
                 }
             });
         }
@@ -191,6 +206,7 @@ impl Jobs {
             send,
             recv,
             worker,
+            documents,
             disk,
             recovery_status: String::new(),
             pending: Default::default(),
@@ -208,6 +224,14 @@ impl Jobs {
                 ctx.request_repaint();
             }
         });
+    }
+    fn submit(&self, id: usize, path: &Path) -> bool {
+        let docs = crate::slides::is_presentation(path)
+            || path
+                .extension()
+                .is_some_and(|s| s.eq_ignore_ascii_case("pdf"));
+        let jobs = if docs { &self.documents } else { &self.worker };
+        jobs.send((id, path.to_owned())).is_ok()
     }
     pub fn pick(&self, ctx: &Context) {
         self.run(ctx, || {
@@ -666,7 +690,7 @@ impl Console {
                 self.note = crate::text::pj_too_many(self.prefs.lang).into();
                 break;
             }
-            if self.jobs.worker.send((self.next, p.clone())).is_ok() {
+            if self.jobs.submit(self.next, &p) {
                 self.jobs.pending.insert(self.next, p);
                 self.reserve_input(self.next);
                 self.next += 1;
@@ -749,7 +773,7 @@ impl Console {
                     }
                     if self.jobs.offline.contains(&id)
                         && !self.jobs.pending.contains_key(&id)
-                        && self.jobs.worker.send((id, path.clone())).is_ok()
+                        && self.jobs.submit(id, &path)
                     {
                         self.jobs.pending.insert(id, path);
                         self.jobs.busy += 1;

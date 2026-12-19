@@ -77,7 +77,7 @@ pub fn hardware_decode() -> bool {
     ACCELERATOR.load(Ordering::Relaxed) != 2
 }
 
-/// Ask FFmpeg which accelerators it was built with. Runs off the paint thread:
+/// Initialize the actual D3D device; individual codecs can still fall back. Runs off the paint thread:
 /// starting the process costs a few hundred milliseconds, which would land on
 /// the first frame as a visible stall.
 pub fn probe() {
@@ -86,9 +86,22 @@ pub fn probe() {
     }
     thread::spawn(|| {
         let listed = crate::media::command("ffmpeg")
-            .args(["-hide_banner", "-hwaccels"])
+            .args([
+                "-hide_banner",
+                "-init_hw_device",
+                "d3d11va=stage",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=size=32x32",
+                "-frames:v",
+                "1",
+                "-f",
+                "null",
+                "-",
+            ])
             .output()
-            .map(|out| String::from_utf8_lossy(&out.stdout).contains("d3d11va"))
+            .map(|out| out.status.success())
             // A missing FFmpeg is not a hardware verdict; keep the retry path.
             .unwrap_or(true);
         ACCELERATOR.store(if listed { 1 } else { 2 }, Ordering::Relaxed);
@@ -98,7 +111,7 @@ pub fn probe() {
 /// What the settings panel shows, so the operator can see what was chosen.
 pub fn summary() -> String {
     let accel = match ACCELERATOR.load(Ordering::Relaxed) {
-        1 => tr("硬件解码", "GPU decode"),
+        1 => tr("D3D11 设备可用", "D3D11 ready"),
         2 => tr("软件解码", "CPU decode"),
         _ => tr("探测中", "probing"),
     };

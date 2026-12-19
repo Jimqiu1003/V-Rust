@@ -49,6 +49,9 @@ impl Steps {
     }
 }
 impl Pages {
+    pub fn wait_render(&self) -> Result<(), String> {
+        self.completion.wait().clone()
+    }
     pub fn read(&self, n: usize) -> Result<ColorImage, String> {
         if n >= self.count {
             return Err(crate::text::pg_read(L).into());

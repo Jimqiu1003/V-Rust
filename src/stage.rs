@@ -239,3 +239,20 @@ fn pixel_mapping_and_invalid_files() {
         Layout::default()
     );
 }
+
+#[test]
+fn poster_layout_survives_id_reassignment() {
+    let original = Layout {
+        split: true,
+        posters: [Some(8), Some(6)],
+        ..Default::default()
+    };
+    let source = [6, 8];
+    let stored = original.remap(|id| source.iter().position(|&n| n == id));
+    let saved = serde_json::to_string(&stored).unwrap();
+    let restored: Layout = serde_json::from_str(&saved).unwrap();
+    assert_eq!(
+        restored.remap(|n| [17, 19].get(n).copied()).posters,
+        [Some(19), Some(17)]
+    );
+}
