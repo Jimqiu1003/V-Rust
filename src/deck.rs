@@ -84,6 +84,25 @@ pub enum Tick {
     End,
     Failed,
 }
+// WASAPI reports the playhead in callback-sized jumps. Advance the video
+// playhead with wall time between updates and ease it toward the audio clock,
+// keeping frame boundaries evenly spaced without letting audio drift far away.
+fn follow_clock(pos: f64, dt: f64, target: f64) -> f64 {
+    pos + dt + ((target - pos) * 0.08).clamp(-0.004, 0.004)
+}
+
+// A brief late tick may leave a few frames queued. Show one per tick so the
+// cadence catches up on the next updates instead of flashing past frames.
+// Only a real backlog (about 100 ms at 30 fps) skips ahead to stay in sync.
+const MAX_BACKLOG: i64 = 3;
+fn frame_target(shown: i64, wanted: i64, live: bool) -> i64 {
+    if live || wanted - shown > MAX_BACKLOG {
+        wanted
+    } else {
+        (shown + 1).min(wanted)
+    }
+}
+
 impl Deck {
     pub fn cue(s: &Source, at: f64, playing: bool, looped: bool) -> Self {
         let requested = Some(Instant::now());
@@ -160,14 +179,14 @@ impl Deck {
         let fps = self.fps.as_f64().max(1.);
         let frame_ms = 1000. / fps;
         let next = self.base + (self.shown + 1) as f64 / fps;
-        // Only accelerate when a full frame behind. Avoid waking repeatedly
-        // between two WASAPI clock updates for the same frame.
-        Some(if next <= self.pos {
-            8
+        // Wake at the next frame boundary. The playhead now moves smoothly
+        // between WASAPI updates, so there is no need to round the wait up to a
+        // whole frame (which could skip a boundary that was about to arrive).
+        let wait = ((next - self.pos) * 1000.).ceil();
+        Some(if wait <= 0. {
+            6
         } else {
-            ((next - self.pos) * 1000.)
-                .ceil()
-                .clamp(frame_ms * 0.93, frame_ms) as u64
+            wait.clamp(2., frame_ms) as u64
         })
     }
     pub fn decoded(&self) -> i64 {
@@ -193,15 +212,26 @@ impl Deck {
             if let Some(last) = self.last.replace(now) {
                 let dt = now.duration_since(last).as_secs_f64();
                 if let Some(c) = &self.clock {
-                    let pos = self.start + c.time();
-                    if pos > self.pos {
-                        self.pos = pos;
+                    let target = self.start + c.time();
+                    let error = target - self.pos;
+                    if error > 0.25 {
+                        // The audio clock ran far ahead (long stall): resync.
+                        self.pos = target;
                         self.wait = None;
-                    } else if self.pos + 0.03 >= length
-                        || self.wait.get_or_insert(now).elapsed().as_secs_f64() > 0.6
-                    {
-                        self.clock = None;
-                        self.pos += dt;
+                    } else {
+                        let mut next = follow_clock(self.pos, dt, target);
+                        if error < -0.02
+                            && (next + 0.03 >= length
+                                || self.wait.get_or_insert(now).elapsed().as_secs_f64() > 0.6)
+                        {
+                            // The audio clock has stopped advancing (underrun or
+                            // end of the clip): continue on wall time.
+                            self.clock = None;
+                            next = self.pos + dt;
+                        } else if error >= -0.02 {
+                            self.wait = None;
+                        }
+                        self.pos = next;
                     }
                 } else {
                     self.pos += dt;
@@ -236,9 +266,14 @@ impl Deck {
             } else {
                 ((self.pos - self.base) * self.fps.as_f64().max(1.)).floor() as i64
             };
+            // A brief late tick may leave one or two due frames queued. Show
+            // them in order on the next ticks instead of dropping everything
+            // but the newest, which made small stalls flash frames. Only a real
+            // backlog (over roughly 100 ms) skips ahead to stay in sync.
+            let target = frame_target(self.shown, wanted, self.live);
             let mut latest = None;
             for _ in 0..4 {
-                if self.shown >= wanted {
+                if self.shown >= target {
                     break;
                 }
                 match rx.try_recv() {
@@ -337,5 +372,41 @@ mod tests {
         clip.size = [1080, 1920];
         let deck = Deck::cue(&clip, 0., false, false);
         assert_eq!(deck.frame_size, [405, 720]);
+    }
+
+    #[test]
+    fn smooth_clock_keeps_frame_cadence_with_block_audio_updates() {
+        for hz in [30, 60] {
+            let dt = 1. / hz as f64;
+            let (mut pos, mut t, mut shown) = (0., 0., 0i64);
+            let mut times = Vec::new();
+            for _ in 0..(5 * hz) {
+                t += dt;
+                // WASAPI advances the reported playhead in 10 ms blocks.
+                let target = (t / 0.01).floor() * 0.01;
+                pos = follow_clock(pos, dt, target);
+                let wanted = (pos * 30.).floor() as i64;
+                let aim = frame_target(shown, wanted, false);
+                while shown < aim {
+                    shown += 1;
+                    times.push(t);
+                }
+            }
+            assert_eq!(shown, 150);
+            for pair in times.windows(2) {
+                let gap = (pair[1] - pair[0]) * 1000.;
+                assert!((32.5..=34.2).contains(&gap), "{hz} Hz tick: {gap:.1} ms");
+            }
+        }
+    }
+
+    #[test]
+    fn brief_lateness_shows_queued_frames_before_skipping() {
+        assert_eq!(frame_target(10, 10, false), 10);
+        assert_eq!(frame_target(10, 11, false), 11);
+        assert_eq!(frame_target(10, 12, false), 11);
+        assert_eq!(frame_target(10, 13, false), 11);
+        assert_eq!(frame_target(10, 14, false), 14);
+        assert_eq!(frame_target(10, 12, true), 12);
     }
 }
