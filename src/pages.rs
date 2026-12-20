@@ -5,6 +5,7 @@ use crate::{
     widgets::*,
 };
 use eframe::egui::*;
+
 use std::{
     os::windows::process::CommandExt,
     path::PathBuf,
@@ -18,13 +19,12 @@ pub struct Pages {
     pub count: usize,
     completion: std::sync::OnceLock<Result<(), String>>,
     pub steps: Steps,
+    pub effects: Vec<Vec<crate::motion::Cue>>,
 }
 
 /// Animation steps per page and the rules for walking them.
 ///
-/// A static export reports exactly one step per page, so stepping behaves like
-/// a page turn. A native slideshow capture can report more without callers
-/// changing.
+/// Static exports have one step. Embedded decks include each click state.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Steps(pub Vec<usize>);
 
@@ -49,14 +49,49 @@ impl Steps {
     }
 }
 impl Pages {
+    pub fn automatic(&self, n: usize, step: usize) -> bool {
+        self.effects
+            .get(n)
+            .and_then(|row| row.get(step))
+            .is_some_and(|c| c.auto)
+    }
+    pub fn clicks(&self, n: usize, step: usize) -> (usize, usize) {
+        let count = |limit: usize| {
+            self.effects.get(n).map_or(0, |row| {
+                row.iter().skip(1).take(limit).filter(|c| !c.auto).count()
+            })
+        };
+        (count(step), count(usize::MAX))
+    }
+    pub(crate) fn cached(dir: tempfile::TempDir, count: usize) -> Self {
+        Self {
+            dir,
+            count,
+            steps: Steps(vec![1; count]),
+            effects: vec![],
+            completion: Ok(()).into(),
+        }
+    }
+    pub(crate) fn page_file(&self, n: usize, step: usize) -> PathBuf {
+        if step > 0 {
+            return self.dir.path().join(format!("{n}-{step}.png"));
+        }
+        self.dir.path().join(format!("{n}.png"))
+    }
+    pub fn partial(&self, n: usize) -> bool {
+        self.dir.path().join(format!("partial-{n}")).is_file()
+    }
     pub fn wait_render(&self) -> Result<(), String> {
         self.completion.wait().clone()
     }
     pub fn read(&self, n: usize) -> Result<ColorImage, String> {
-        if n >= self.count {
+        self.read_step(n, 0)
+    }
+    pub(crate) fn read_step(&self, n: usize, step: usize) -> Result<ColorImage, String> {
+        if n >= self.count || step >= self.steps.of(n) {
             return Err(crate::text::pg_read(L).into());
         }
-        let path = self.dir.path().join(format!("{n}.png"));
+        let path = self.page_file(n, step);
         while !path.is_file() {
             if let Some(done) = self.completion.get() {
                 done.clone()?;
@@ -109,31 +144,140 @@ fn renderer_error(trace: &std::path::Path) -> String {
         message
     }
 }
-pub fn render(path: PathBuf) -> Result<Probe, String> {
+struct Standby {
+    child: Option<std::process::Child>,
+    dir: Option<tempfile::TempDir>,
+}
+impl Drop for Standby {
+    fn drop(&mut self) {
+        if let Some(child) = &mut self.child {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+thread_local! {
+    static STANDBY: std::cell::RefCell<Option<Standby>> = const {std::cell::RefCell::new(None)};
+}
+fn launch(
+    path: Option<&std::path::Path>,
+    embedded: bool,
+) -> Result<(tempfile::TempDir, std::process::Child), String> {
     let dir = tempfile::tempdir().map_err(|_| crate::text::pg_cache(L))?;
-    let shell = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".into());
-    let mut cmd = Command::new(format!(
-        r"{shell}\System32\WindowsPowerShell\v1.0\powershell.exe"
-    ));
-    let normal = path.to_string_lossy();
-    let trace = dir.path().join("renderer.txt");
-    let log = std::fs::File::create(&trace).map_err(|_| crate::text::pg_cache(L))?;
-    let mut child = cmd
-        .creation_flags(0x08000000)
-        .args([
+    let shell = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
+    let mut cmd = if embedded {
+        let exe = dir.path().join("Presentation.exe");
+        std::fs::write(
+            &exe,
+            include_bytes!(concat!(env!("OUT_DIR"), "/Presentation.exe")),
+        )
+        .map_err(|e| e.to_string())?;
+        Command::new(exe)
+    } else {
+        if path
+            .and_then(|p| p.extension())
+            .is_some_and(|e| e.eq_ignore_ascii_case("html") || e.eq_ignore_ascii_case("htm"))
+        {
+            std::fs::write(
+                dir.path().join("slides.html"),
+                include_str!("../scripts/slides.html"),
+            )
+            .map_err(|e| e.to_string())?;
+        }
+        let mut cmd = Command::new(format!(
+            r"{shell}\System32\WindowsPowerShell\v1.0\powershell.exe"
+        ));
+        cmd.args([
             "-NoProfile",
             "-NonInteractive",
             "-STA",
             "-Command",
             include_str!("../scripts/render.ps1"),
-        ])
-        .env("VR_FILE", normal.strip_prefix(r"\\?\").unwrap_or(&normal))
+        ]);
+        cmd
+    };
+    if let Some(path) = path {
+        let normal = path.to_string_lossy();
+        cmd.env_remove("VR_STANDBY")
+            .env("VR_FILE", normal.strip_prefix(r"\\?\").unwrap_or(&normal))
+            .stdin(Stdio::null());
+    } else {
+        cmd.env("VR_STANDBY", "1").stdin(Stdio::piped());
+    }
+    let log = std::fs::File::create(dir.path().join("renderer.txt"))
+        .map_err(|_| crate::text::pg_cache(L))?;
+    let child = cmd
+        .creation_flags(0x08000000)
         .env("VR_DIR", dir.path())
-        .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(log)
         .spawn()
         .map_err(|_| crate::text::pg_engine(L))?;
+    Ok((dir, child))
+}
+/// The serial document worker owns one single-use renderer. Dropping its pipe
+/// also releases the helper if the console exits before the first import.
+pub fn prewarm() {
+    if cfg!(test) && std::env::var_os("VRUST_BATCH_DIR").is_none() {
+        return;
+    }
+    STANDBY.with_borrow_mut(|slot| {
+        if slot.is_none()
+            && let Ok((dir, child)) = launch(None, true)
+        {
+            *slot = Some(Standby {
+                dir: Some(dir),
+                child: Some(child),
+            });
+        }
+    });
+}
+fn prepared(path: &std::path::Path) -> Option<(tempfile::TempDir, std::process::Child)> {
+    use std::io::Write;
+    let mut standby = STANDBY.take()?;
+    let normal = path.to_string_lossy();
+    let mut pipe = standby.child.as_mut()?.stdin.take()?;
+    writeln!(pipe, "{}", normal.strip_prefix(r"\\?\").unwrap_or(&normal)).ok()?;
+    drop(pipe);
+    let dir = standby.dir.take()?;
+    Some((dir, standby.child.take()?))
+}
+pub fn render(path: PathBuf, legacy_office: bool) -> Result<Probe, String> {
+    let ext = path
+        .extension()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .to_ascii_lowercase();
+    let embedded = match ext.as_str() {
+        "pptx" | "ppsx" | "pptm" | "ppsm" | "potx" | "potm" => true,
+        "html" | "htm" | "pdf" | "key" => false,
+        "ppt" | "pps" | "dps" | "dpt" => {
+            use std::io::Read;
+            let mut signature = [0; 4];
+            std::fs::File::open(&path)
+                .and_then(|mut f| f.read_exact(&mut signature))
+                .map_err(|e| e.to_string())?;
+            if signature == [80, 75, 3, 4] {
+                true
+            } else if matches!(ext.as_str(), "dps" | "dpt") {
+                return Err(
+                    "WPS 专有格式请导出 PPTX 或 PDF / Export this WPS file to PPTX or PDF".into(),
+                );
+            } else if legacy_office && signature == [208, 207, 17, 224] {
+                false
+            } else {
+                return Err(
+                    "旧格式不支持内置放映，请另存为 PPTX / Save legacy slides as PPTX".into(),
+                );
+            }
+        }
+        _ => return Err(crate::text::pg_render(L).into()),
+    };
+    let (dir, mut child) = match embedded.then(|| prepared(&path)).flatten() {
+        Some(pair) => pair,
+        None => launch(Some(&path), embedded)?,
+    };
+    let trace = dir.path().join("renderer.txt");
     let start = Instant::now();
     let manifest = dir.path().join("count");
     let (count, finished) = loop {
@@ -156,16 +300,45 @@ pub fn render(path: PathBuf) -> Result<Probe, String> {
             }
             break (count, true);
         }
-        if start.elapsed().as_secs() > 240 {
+        if start.elapsed().as_secs()
+            > if crate::html::supported(&path) {
+                35
+            } else {
+                240
+            }
+        {
             kill_tree(&mut child);
             return Err(crate::text::pg_timeout(L).into());
         }
-        thread::sleep(Duration::from_millis(50));
+        thread::sleep(Duration::from_millis(if embedded { 8 } else { 50 }));
+    };
+    let effects = if embedded {
+        let raw = std::fs::read_to_string(dir.path().join("effects")).unwrap_or_default();
+        let parsed = raw
+            .lines()
+            .map(|line| {
+                line.split(',')
+                    .map(crate::motion::Cue::parse)
+                    .collect::<Option<Vec<_>>>()
+            })
+            .collect::<Option<Vec<_>>>();
+        match parsed {
+            Some(list) if list.len() == count => list,
+            _ => {
+                if !finished {
+                    kill_tree(&mut child);
+                }
+                return Err("Invalid slide timeline".into());
+            }
+        }
+    } else {
+        vec![]
     };
     let pages = Arc::new(Pages {
         dir,
         count,
-        steps: Steps(vec![1; count]),
+        steps: Steps(effects.iter().map(Vec::len).collect()),
+        effects,
         completion: Default::default(),
     });
     if finished {
@@ -207,15 +380,21 @@ pub fn render(path: PathBuf) -> Result<Probe, String> {
 const L: crate::text::Lang = crate::text::Lang::Zh;
 
 /// Page, animation step and the decoded picture for that page.
-pub type Pending = crossbeam_channel::Receiver<(usize, usize, Result<ColorImage, String>)>;
+pub type Pending = crossbeam_channel::Receiver<(
+    usize,
+    usize,
+    Result<ColorImage, String>,
+    Option<(ColorImage, crate::motion::Cue, Option<crate::planes::Scene>)>,
+)>;
 
 impl Console {
     /// Advance one animation step, crossing to the next page when exhausted.
     ///
-    /// A static export reports a single step per page, so this behaves like a
-    /// page turn there. Keeping it separate from [`Self::jump`] means a native
-    /// slideshow capture can report real step counts without changing callers.
+    /// Absolute jumps always reset to the first state of a page.
     pub fn step_forward(&mut self, i: usize, ctx: &Context) {
+        if self.html_command(i, -1) {
+            return;
+        }
         // A live Office show owns its own animations; let it advance them.
         if self.slides_move(self.decks[i].id, true, None) {
             return;
@@ -225,16 +404,19 @@ impl Console {
         };
         let d = &self.decks[i];
         let (at, step) = d.target_page.unwrap_or((d.page, d.step));
-        match pages.steps.next(at, step, pages.count) {
-            Some((page, step)) if page == d.page && d.pending.is_none() => {
-                self.decks[i].step = step
-            }
-            Some((page, step)) => self.jump_to(i, page, step, ctx),
-            None => {}
+        let mut settled = step;
+        while pages.automatic(at, settled + 1) {
+            settled += 1;
+        }
+        if let Some((page, step)) = pages.steps.next(at, settled, pages.count) {
+            self.jump_to(i, page, step, ctx);
         }
     }
     /// Step back one animation step, crossing to the previous page's last step.
     pub fn step_back(&mut self, i: usize, ctx: &Context) {
+        if self.html_command(i, -2) {
+            return;
+        }
         if self.slides_move(self.decks[i].id, false, None) {
             return;
         }
@@ -243,12 +425,12 @@ impl Console {
         };
         let d = &self.decks[i];
         let (at, step) = d.target_page.unwrap_or((d.page, d.step));
-        match pages.steps.back(at, step) {
-            Some((page, step)) if page == d.page && d.pending.is_none() => {
-                self.decks[i].step = step
-            }
-            Some((page, step)) => self.jump_to(i, page, step, ctx),
-            None => {}
+        let mut first = step;
+        while first > 0 && pages.automatic(at, first) {
+            first -= 1;
+        }
+        if let Some((page, step)) = pages.steps.back(at, first) {
+            self.jump_to(i, page, step, ctx);
         }
     }
     /// Go to a page and reset it to its first animation step.
@@ -257,6 +439,9 @@ impl Console {
     }
     /// Go to a page and land on a specific animation step.
     pub fn jump_to(&mut self, i: usize, n: usize, step: usize, ctx: &Context) {
+        if self.html_command(i, n.min(9999) as i32) {
+            return;
+        }
         if i == 1 && self.bus.locked() {
             return;
         }
@@ -273,16 +458,19 @@ impl Console {
             deck.target_page = Some((n, step));
             return;
         }
-        if n == deck.page {
+        if n == deck.page && step == deck.step {
+            deck.office_frame = None;
             deck.step = step;
             return;
         }
-        if deck
-            .previous_page
-            .as_ref()
-            .is_some_and(|(page, _)| *page == n)
+        if pages.effects.is_empty()
+            && deck
+                .previous_page
+                .as_ref()
+                .is_some_and(|(page, _)| *page == n)
         {
             let (_, tex) = deck.previous_page.take().unwrap();
+            deck.office_frame = None;
             deck.size = tex.size();
             deck.previous_page = deck.frame.replace(tex).map(|t| (deck.page, t));
             deck.page = n;
@@ -290,22 +478,63 @@ impl Console {
             return;
         }
         let (tx, rx) = crossbeam_channel::bounded(1);
+        deck.auto_failed = false;
         deck.target_page = Some((n, step));
         deck.pending = Some(rx);
+        let (old_page, old_step) = (deck.page, deck.step);
+        let fx = if (n == old_page && step == old_step + 1) || (n == old_page + 1 && step == 0) {
+            pages
+                .effects
+                .get(n)
+                .and_then(|v| v.get(step))
+                .copied()
+                .unwrap_or_default()
+        } else {
+            crate::motion::Cue::default()
+        };
         let ctx = ctx.clone();
         thread::spawn(move || {
-            let _ = tx.send((n, step, pages.read(n)));
+            let img = pages.read_step(n, step);
+            let scene = if fx.ms > 0 && step > 0 {
+                img.as_ref().ok().and_then(|target| {
+                    crate::planes::Scene::load(
+                        &pages.page_file(n, step).with_extension("fx"),
+                        target.size,
+                    )
+                })
+            } else {
+                None
+            };
+            let prior = if scene.is_some() || fx.effect != crate::motion::Effect::Cut {
+                pages
+                    .read_step(old_page, old_step)
+                    .ok()
+                    .map(|im| (im, fx, scene))
+            } else {
+                None
+            };
+            let _ = tx.send((n, step, img, prior));
             ctx.request_repaint_of(ViewportId::ROOT);
         });
     }
     pub fn poll_pages(&mut self, ctx: &Context) {
         for i in 0..2 {
+            if self.poll_html(i, ctx) {
+                continue;
+            }
             let d = &mut self.decks[i];
-            if let Some((n, step, result)) = d.pending.as_ref().and_then(|rx| rx.try_recv().ok()) {
+            if let Some(m) = &mut d.motion
+                && m.tick(ctx, &mut d.frame)
+            {
+                d.motion = None;
+            }
+            if let Some((n, step, result, prior)) =
+                d.pending.as_ref().and_then(|rx| rx.try_recv().ok())
+            {
                 d.pending = None;
                 let (to, wanted) = d.target_page.take().unwrap_or((n, step));
                 // Coalesce repeats without exposing stale intermediate pages.
-                if to != n {
+                if (to, wanted) != (n, step) {
                     self.jump_to(i, to, wanted, ctx);
                     continue;
                 }
@@ -314,52 +543,143 @@ impl Console {
                 }
                 match result {
                     Ok(img) => {
+                        d.office_frame = None;
                         d.size = img.size;
-                        d.previous_page = d
-                            .frame
-                            .replace(media::texture(ctx, img))
-                            .map(|t| (d.page, t));
+                        d.motion = None;
+                        if let Some((from, fx, scene)) =
+                            prior.filter(|(from, _, _)| from.size == img.size)
+                        {
+                            let mut m = crate::motion::Motion::new(from, img, fx, scene);
+                            m.tick(ctx, &mut d.frame);
+                            d.motion = Some(m);
+                            d.previous_page = None;
+                        } else {
+                            d.previous_page = d
+                                .frame
+                                .replace(media::texture(ctx, img))
+                                .map(|t| (d.page, t));
+                        }
                         d.page = n;
                         d.step = wanted;
                     }
-                    Err(e) => self.note = e,
+                    Err(e) => {
+                        d.auto_failed = true;
+                        self.note = e;
+                    }
                 }
+            }
+            let (id, page, step) = (d.id, d.page, d.step);
+            if d.pending.is_none()
+                && d.motion.is_none()
+                && !d.auto_failed
+                && d.office_frame.is_none()
+                && self.slides_for != Some(id)
+                && !self.bus.locked()
+                && self
+                    .src(id)
+                    .pages
+                    .as_ref()
+                    .is_some_and(|pages| pages.automatic(page, step + 1))
+            {
+                self.jump_to(i, page, step + 1, ctx);
             }
         }
     }
+    /// The input controls track the requested page. The monitor title and
+    /// program texture keep reporting what is actually on screen.
+    pub(crate) fn document_cursor(&self, i: usize) -> usize {
+        let d = &self.decks[i];
+        if self.slides_for == Some(d.id)
+            && let Some(host) = &self.slides
+        {
+            return host.cursor_page().saturating_sub(1);
+        }
+        d.target_page.map_or(d.page, |t| t.0)
+    }
+
     pub fn page_controls(&mut self, ui: &mut Ui, i: usize, r: Rect, count: usize) {
         let d = &self.decks[i];
-        let steps = self
+        let (step, steps) = self
             .src(d.id)
             .pages
             .as_ref()
-            .map_or(1, |p| p.steps.of(d.page));
-        let step = d.step + 1;
-        let mut page = d.target_page.map_or(d.page, |t| t.0) + 1;
+            .map_or((0, 0), |p| p.clicks(d.page, d.step));
+
+        let mut page = self.document_cursor(i) + 1;
         let lang = self.prefs.lang;
-        let width = r.width().min(376.) - 12.;
+        let html = i == 0
+            && self
+                .src(d.id)
+                .path
+                .as_deref()
+                .is_some_and(crate::html::supported);
+        let width = r.width().min(if html { 454. } else { 376. }) - 12.;
         let x = r.center().x - width / 2.;
         let y = r.center().y - 14.;
+        let (width, x) = if html {
+            let label = if d.html.is_some() {
+                crate::text::tr("转静态", "Static")
+            } else {
+                crate::text::tr("动态放映", "Live HTML")
+            };
+            if button(ui, rect(x, y, 76., 28.), label, SOFT, WHITE, BODY) {
+                if self.manual > 0. {
+                    return;
+                }
+                let d = &mut self.decks[0];
+                if let Some(h) = d.html.take() {
+                    d.page = h.original;
+                    let id = d.id;
+                    self.remember_html(id, None);
+                } else {
+                    self.dialog = crate::Dialog::Html(d.id);
+                }
+                return;
+            }
+            (width - 80., x + 80.)
+        } else {
+            (width, x)
+        };
+        let replay = self.decks[i].html.is_some() && page == 1;
         let bw = (width - 116.) / 3.;
+        let compact = bw < 64.;
         if button(
             ui,
             rect(x, y, bw, 28.),
-            crate::text::pg_home(lang),
+            if replay {
+                if compact {
+                    "↻"
+                } else {
+                    crate::text::tr("重播", "Replay")
+                }
+            } else if compact {
+                "1"
+            } else {
+                crate::text::pg_home(lang)
+            },
             SOFT,
             WHITE,
             BODY,
         ) {
-            self.jump(i, 0, ui.ctx());
+            if replay {
+                self.html_command(i, -4);
+            } else {
+                self.jump(i, 0, ui.ctx());
+            }
         }
         if button(
             ui,
             rect(x + bw + 4., y, bw, 28.),
-            crate::text::pg_prev(lang),
+            if compact {
+                "‹"
+            } else {
+                crate::text::pg_prev(lang)
+            },
             WELL,
             WHITE,
             BODY,
         ) {
-            self.jump(i, page.saturating_sub(2), ui.ctx());
+            self.step_back(i, ui.ctx())
         }
         let field = x + 2. * bw + 8.;
         let change = ui.put(
@@ -375,7 +695,7 @@ impl Console {
             BODY,
             DIM,
         );
-        if steps > 1 {
+        if steps > 0 {
             change
                 .clone()
                 .on_hover_text(crate::text::pg_counter(lang, count, step, steps));
@@ -386,19 +706,292 @@ impl Console {
         if button(
             ui,
             rect(x + width - bw, y, bw, 28.),
-            crate::text::pg_next(lang),
+            if compact {
+                "›"
+            } else {
+                crate::text::pg_next(lang)
+            },
             WELL,
             WHITE,
             BODY,
         ) {
-            self.jump(i, page, ui.ctx());
+            self.step_forward(i, ui.ctx())
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::Steps;
+    use super::*;
+
+    #[test]
+    fn document_rail_holds_click_through_pending_frames() {
+        let ctx = Context::default();
+        let mut app = Console::new(&ctx);
+        app.toggle_plates();
+        app.sources.iter_mut().find(|s| s.id == 1).unwrap().pages = Some(Arc::new(Pages {
+            dir: tempfile::tempdir().unwrap(),
+            count: 25,
+            completion: Ok(()).into(),
+            steps: Steps(vec![1; 25]),
+            effects: vec![],
+        }));
+        app.cue(1);
+        app.take(crate::Fx::Cut);
+        app.zoomed = Some(1);
+        app.decks[1].page = 9;
+        let old = app.decks[1].frame.as_ref().unwrap().id();
+        let x = |page: usize| 14. + (page - 1) as f32 * (1340. - 28.) / 24.;
+        let draw = |app: &mut Console, page, button: Option<bool>| {
+            let pos = pos2(x(page), 739.5);
+            let mut events = vec![Event::PointerMoved(pos)];
+            if let Some(pressed) = button {
+                events.push(Event::PointerButton {
+                    pos,
+                    button: PointerButton::Primary,
+                    pressed,
+                    modifiers: Modifiers::NONE,
+                });
+            }
+            let output = ctx.run(
+                RawInput {
+                    screen_rect: Some(rect(0., 0., 1340., 810.)),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| app.draw(ctx),
+            );
+            output
+                .shapes
+                .iter()
+                .find_map(|shape| match &shape.shape {
+                    Shape::Rect(r) if r.rect.size() == vec2(7., 14.) && r.fill == WHITE => {
+                        Some(r.rect.center().x)
+                    }
+                    _ => None,
+                })
+                .expect("document scrubber head")
+        };
+        assert!((draw(&mut app, 12, None) - x(10)).abs() < 1.);
+        for pressed in [true, false] {
+            assert!((draw(&mut app, 12, Some(pressed)) - x(12)).abs() < 1.);
+        }
+        // Delay delivery deterministically, as when a rendered page is still loading.
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        app.decks[1].pending = Some(rx);
+        assert_eq!(app.decks[1].target_page, Some((11, 0)));
+        for _ in 0..3 {
+            app.poll_pages(&ctx);
+            let head = draw(&mut app, 12, None);
+            assert!(
+                (head - x(12)).abs() < 1.,
+                "pending head at {head}, expected {}",
+                x(12)
+            );
+            assert_eq!(app.decks[1].page, 9);
+            assert_eq!(app.decks[1].frame.as_ref().unwrap().id(), old);
+        }
+        tx.send((11, 0, Ok(ColorImage::new([4, 3], WHITE)), None))
+            .unwrap();
+        app.poll_pages(&ctx);
+        assert_eq!(app.decks[1].page, 11);
+        assert!((draw(&mut app, 12, None) - x(12)).abs() < 1.);
+
+        // A newer click supersedes an outstanding read. A failed read must
+        // release the cursor back to the last successfully displayed page.
+        app.jump(1, 19, &ctx);
+        app.jump(1, 4, &ctx);
+        assert!((draw(&mut app, 5, None) - x(5)).abs() < 1.);
+        let start = Instant::now();
+        while app.decks[1].pending.is_some() {
+            app.poll_pages(&ctx);
+            assert!(start.elapsed() < Duration::from_secs(3));
+            thread::yield_now();
+        }
+        assert!((draw(&mut app, 5, None) - x(12)).abs() < 1.);
+    }
+
+    #[test]
+    fn embedded_deck_step_take_back_and_rapid_clicks() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("deck.ppsx");
+        std::fs::write(&path, include_bytes!("../tests/fixtures/clicks.zip")).unwrap();
+        let ctx = Context::default();
+        let mut app = Console::new(&ctx);
+        app.enqueue(vec![path]);
+        let wait = |app: &mut Console| {
+            let start = Instant::now();
+            while app.jobs.busy > 0 || app.decks[..2].iter().any(|d| d.pending.is_some()) {
+                app.events(&ctx);
+                app.poll_pages(&ctx);
+                assert!(start.elapsed() < Duration::from_secs(20), "{}", app.note);
+                thread::sleep(Duration::from_millis(3));
+            }
+        };
+        wait(&mut app);
+        app.cue(5);
+        app.step_forward(0, &ctx);
+        wait(&mut app);
+        assert_eq!(app.decks[0].step, 1);
+        assert!(app.decks[0].motion.is_some());
+        app.take(crate::Fx::Cut);
+        assert_eq!(app.bus.program, 5);
+        app.step_forward(1, &ctx);
+        app.step_forward(1, &ctx);
+        wait(&mut app);
+        assert_eq!((app.decks[1].page, app.decks[1].step), (0, 3));
+        app.step_forward(1, &ctx);
+        wait(&mut app);
+        assert_eq!(app.decks[1].page, 1);
+        app.step_back(1, &ctx);
+        wait(&mut app);
+        assert_eq!((app.decks[1].page, app.decks[1].step), (0, 3));
+        app.jump(1, 0, &ctx);
+        wait(&mut app);
+        assert_eq!(app.decks[1].step, 0);
+    }
+
+    #[test]
+    #[ignore = "requires installed Microsoft Edge"]
+    fn html_static_pages() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("test.html");
+        std::fs::write(&path,r#"<style>.slide{display:none}</style><section class="slide" style="background:red">1</section><section class="slide" style="background:blue">2</section><script>document.body.innerHTML="bad"</script>"#).unwrap();
+        let doc = crate::media::probe(path).unwrap().pages.unwrap();
+        assert_eq!(doc.count, 2);
+        assert_eq!(doc.read(0).unwrap()[(300, 300)], Color32::RED);
+        assert_eq!(doc.read(1).unwrap()[(300, 300)], Color32::BLUE);
+        doc.wait_render().unwrap();
+    }
+
+    #[test]
+    fn degraded_objects_preserve_text_and_following_slide() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("partial.pptx");
+        std::fs::write(&path, include_bytes!("../tests/fixtures/partial.zip")).unwrap();
+        let pages = media::probe(path).unwrap().pages.unwrap();
+        pages.wait_render().unwrap();
+        assert_eq!(pages.count, 2);
+        assert!(pages.partial(0));
+        assert_eq!(pages.steps.of(0), 1);
+        assert!(
+            pages
+                .read(0)
+                .unwrap()
+                .pixels
+                .contains(&Color32::from_rgb(224, 16, 96))
+        );
+        assert_eq!(pages.read(1).unwrap()[(1100, 150)], Color32::RED);
+    }
+
+    #[test]
+    fn strict_autofit_and_manual_breaks() {
+        let dir = tempfile::tempdir().unwrap();
+        for ext in ["pptx", "dps", "potx"] {
+            let path = dir.path().join(format!("fit.{ext}"));
+            std::fs::write(&path, include_bytes!("../tests/fixtures/strict-fit.zip")).unwrap();
+            let pages = media::probe(path).unwrap().pages.unwrap();
+            pages.wait_render().unwrap();
+            assert_eq!(pages.count, 2);
+            let extent = |i| {
+                let page = pages.read(i).unwrap();
+                let mut rows = page
+                    .pixels
+                    .chunks_exact(page.width())
+                    .enumerate()
+                    .filter_map(|(y, p)| p.contains(&Color32::RED).then_some(y));
+                let top = rows.next().unwrap();
+                rows.next_back().unwrap() - top
+            };
+            assert!(extent(0) < 150);
+            assert!(extent(1) > 200);
+        }
+    }
+
+    #[test]
+    fn keynote_pdf_preview_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("show.key");
+        std::fs::write(&path, include_bytes!("../tests/fixtures/key-preview.zip")).unwrap();
+        let pages = media::probe(path.clone()).unwrap().pages.unwrap();
+        pages.wait_render().unwrap();
+        assert_eq!(pages.count, 3);
+        pages.read(2).unwrap();
+        std::fs::write(&path, include_bytes!("../tests/fixtures/layout.zip")).unwrap();
+        assert!(matches!(media::probe(path),Err(e) if e.contains("Keynote")));
+    }
+
+    #[test]
+    fn mixed_runs_crop_flip_and_automatic_timeline() {
+        use crate::motion::Effect;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("independent.pptx");
+        std::fs::write(&path, include_bytes!("../tests/fixtures/layout.zip")).unwrap();
+        let ctx = Context::default();
+        let mut app = Console::new(&ctx);
+        app.enqueue(vec![path]);
+        let wait = |app: &mut Console| {
+            let start = Instant::now();
+            loop {
+                app.events(&ctx);
+                app.poll_pages(&ctx);
+                let d = &app.decks[0];
+                if app.jobs.busy == 0 && d.pending.is_none() && d.motion.is_none() {
+                    break;
+                }
+                assert!(start.elapsed() < Duration::from_secs(15), "{}", app.note);
+                thread::sleep(Duration::from_millis(8));
+            }
+        };
+        wait(&mut app);
+        app.cue(5);
+        wait(&mut app);
+        assert_eq!(app.decks[0].step, 1);
+        let doc = app.src(5).pages.clone().unwrap();
+        assert_eq!(doc.clicks(0, 1), (0, 1));
+        assert_eq!(doc.effects[0][0].spokes, 6);
+        assert_eq!(doc.effects[0][1].effect, Effect::Wipeleft);
+        assert_eq!(doc.effects[0][1].ms, 180);
+        let img = doc.read(0).unwrap();
+        let extent = |rgb: Color32| {
+            let mut ys = img
+                .pixels
+                .iter()
+                .enumerate()
+                .filter(|(_, c)| **c == rgb)
+                .map(|(i, _)| i / img.size[0]);
+            let lo = ys.next().expect("inherited and explicit ink");
+            ys.next_back().unwrap() - lo
+        };
+        let large = extent(Color32::from_rgb(224, 16, 96));
+        let small = extent(Color32::from_rgb(0, 51, 255));
+        assert!(large > small * 3 / 2 && large < small * 5 / 2);
+        assert_eq!(img[(310, 500)], Color32::WHITE);
+        let ready = doc.read_step(0, 1).unwrap();
+        assert_eq!(ready[(310, 500)], Color32::BLUE);
+        assert_eq!(ready[(710, 500)], Color32::GREEN);
+        assert_eq!(ready[(1100, 500)], Color32::BLACK);
+        app.step_forward(0, &ctx);
+        wait(&mut app);
+        assert_eq!(app.decks[0].step, 2);
+        assert_eq!(doc.read_step(0, 2).unwrap()[(310, 500)], Color32::WHITE);
+        app.step_back(0, &ctx);
+        wait(&mut app);
+        assert_eq!(app.decks[0].step, 1);
+    }
+
+    #[test]
+    fn presentations_never_invoke_legacy_by_default() {
+        let dir = tempfile::tempdir().unwrap();
+        let legacy = dir.path().join("old.PPS");
+        std::fs::write(&legacy, [208, 207, 17, 224, 161, 177, 26, 225]).unwrap();
+        assert!(matches!(media::probe(legacy),Err(msg) if msg.contains("PPTX")));
+        let zipped = dir.path().join("renamed.ppt");
+        std::fs::write(&zipped, include_bytes!("../tests/fixtures/layout.zip")).unwrap();
+        let pages = media::probe(zipped).unwrap().pages.unwrap();
+        pages.wait_render().unwrap();
+        assert_eq!(pages.effects[0][0].spokes, 6);
+    }
 
     #[test]
     fn static_export_turns_one_page_per_step() {

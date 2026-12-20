@@ -1,0 +1,59 @@
+<!doctype html>
+<html lang="zh-CN"><meta charset="utf-8"><title>声与光 · V-Rust 试播</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;background:#08132d;color:#f6f7fc;font-family:"Microsoft YaHei",sans-serif;overflow:hidden}
+.slide{position:absolute;inset:0;opacity:0;visibility:hidden;transition:opacity .6s,visibility .6s;background:radial-gradient(ellipse at 80% 58%,#285675,#08132d 78%);isolation:isolate}
+.slide.b{background:radial-gradient(ellipse at 73% 50%,#7a394c,#241433 72%)}
+.slide.c{background:radial-gradient(ellipse at 80% 54%,#2e6266,#082737 76%)}
+.active{opacity:1;visibility:visible}
+header,footer{position:absolute;left:7%;right:7%;display:flex;justify-content:space-between;letter-spacing:.19em;font:500 1.2vw 'Segoe UI',sans-serif;letter-spacing:.22em}
+header{top:10%}footer{bottom:9%;font-size:1.05vw}
+article{position:absolute;top:35%;left:7%}
+h1{font-size:7.5vw;letter-spacing:.05em;margin:0;font-weight:600;line-height:1.25}
+p{font-size:1.6vw;margin:1.5vw 0;letter-spacing:.24em;color:#f6f7fccc}
+.active article{animation:rise .95s cubic-bezier(.2,.8,.2,1) both}
+@keyframes rise{from{opacity:0;transform:translateY(3vw)}}
+i{position:absolute;top:50%;left:72%;width:26vw;height:35vw;transform:translate(-50%,-50%) rotate(42deg);border:1px solid #b5f9ff;border-radius:51% 49% 48% 52%;box-shadow:0 0 1.5vw #75edff25;z-index:-1}
+.b i{border-color:#ffce9b}.c i{border-color:#a3f4cb}
+.active i{animation:turn 12s infinite linear}
+@keyframes turn{to{transform:translate(-50%,-50%) rotate(402deg)}}
+canvas{position:absolute;inset:0;width:100%;height:100%;pointer-events:none}
+</style>
+<body>
+<section class="slide active"><header>V-RUST　 /　 LIVE <span>01　—　03</span></header>
+<article><h1>声与光</h1><p>校园艺术节　开幕式</p></article><i></i><footer>OPENING NIGHT<span>序　幕</span></footer></section>
+<section class="slide b"><header>V-RUST　 /　 LIVE <span>02　—　03</span></header>
+<article><h1>合奏</h1><p>第一乐章　弦乐与钢琴</p></article><i></i><footer>IN CONCERT<span>演　出</span></footer></section>
+<section class="slide c"><header>V-RUST　 /　 LIVE <span>03　—　03</span></header>
+<article><h1>回响</h1><p>感谢每一位登台的你</p></article><i></i><footer>CURTAIN CALL<span>谢　幕</span></footer></section>
+<canvas width="1920" height="1080"></canvas>
+<script>
+const slides=[...document.querySelectorAll('.slide')];
+let current=0;
+slides.forEach(s=>{
+ for(let j=1;j<=24;j++){
+  const ring=document.createElement('i');
+  ring.style.animationDelay=(-j*.14)+'s';
+  ring.style.opacity=1-j/27;
+  ring.style.width=(26-j*.54)+'vw';
+  s.append(ring);
+ }
+});
+document.addEventListener('keydown',e=>{
+ if(!['ArrowRight','ArrowLeft'].includes(e.key))return;
+ current=Math.max(0,Math.min(2,current+(e.key==='ArrowRight'?1:-1)));
+ slides.forEach((s,j)=>s.classList.toggle('active',j===current));
+});
+const ctx=document.querySelector('canvas').getContext('2d');
+ctx.scale(1.5,1.5);
+function paint(t){
+ ctx.clearRect(0,0,1280,720);ctx.fillStyle='white';
+ for(let i=0;i<120;i++){
+  ctx.globalAlpha=.24+.22*Math.sin(i+t/900);
+  ctx.beginPath();ctx.arc((i*379+t/65)%1280,360+320*Math.sin(i*33+t/5400),1+i%3*.35,0,2*Math.PI);ctx.fill()
+ }
+ requestAnimationFrame(paint)
+}
+requestAnimationFrame(paint)
+</script></body></html>

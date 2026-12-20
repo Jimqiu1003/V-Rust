@@ -1,0 +1,271 @@
+//! Object planes are decoded on the page worker, never in the UI tick.
+use crate::motion::{Cue, Effect};
+use eframe::egui::{Color32, ColorImage};
+use std::{io::Read, path::Path};
+
+struct Plane {
+    cue: Option<Cue>,
+    delay: u32,
+    exit: bool,
+    route: Vec<(f32, f32, f32)>,
+    origin: [usize; 2],
+    pixels: ColorImage,
+}
+pub struct Scene {
+    base: ColorImage,
+    planes: Vec<Plane>,
+    pub duration: u32,
+}
+fn number(input: &mut &[u8]) -> Option<u32> {
+    let mut arr = [0; 4];
+    input.read_exact(&mut arr).ok()?;
+    Some(u32::from_le_bytes(arr))
+}
+fn byte(input: &mut &[u8]) -> Option<u8> {
+    let (b, tail) = input.split_first()?;
+    *input = tail;
+    Some(*b)
+}
+impl Scene {
+    pub fn load(path: &Path, size: [usize; 2]) -> Option<Self> {
+        if path.metadata().ok()?.len() > 32 * 1024 * 1024
+            || size.iter().any(|v| *v > 1600 || *v == 0)
+        {
+            return None;
+        }
+        let buf = std::fs::read(path).ok()?;
+        let mut input = buf.as_slice();
+        let mut base = None;
+        let mut planes = vec![];
+        let mut duration = 0;
+        let mut budget = 12_000_000usize;
+        let mut count = 0;
+        while !input.is_empty() {
+            count += 1;
+            if count > 25 {
+                return None;
+            }
+            let len = byte(&mut input)? as usize;
+            let (label, tail) = input.split_at_checked(len)?;
+            input = tail;
+            let label = std::str::from_utf8(label).ok()?;
+            let cue = if label == "static" {
+                None
+            } else {
+                Some(Cue::parse(label)?)
+            };
+            let delay = number(&mut input)?;
+            if delay > 10000 {
+                return None;
+            }
+            let exit = byte(&mut input)? != 0;
+            let points = number(&mut input)?;
+            if points > 2049 {
+                return None;
+            }
+            let mut route: Vec<(f32, f32, f32)> = Vec::new();
+            for _ in 0..points {
+                let x = f32::from_bits(number(&mut input)?);
+                let y = f32::from_bits(number(&mut input)?);
+                if !x.is_finite() || !y.is_finite() || x.abs() > 25600. || y.abs() > 25600. {
+                    return None;
+                }
+                let dist = route
+                    .last()
+                    .map_or(0., |(a, b, d)| d + (x - a).hypot(y - b));
+                route.push((x, y, dist));
+            }
+            let bytes = number(&mut input)? as usize;
+            let (png, tail) = input.split_at_checked(bytes)?;
+            input = tail;
+            let dims =
+                image::ImageReader::with_format(std::io::Cursor::new(png), image::ImageFormat::Png)
+                    .into_dimensions()
+                    .ok()?;
+            if [dims.0 as usize, dims.1 as usize] != size {
+                return None;
+            }
+            let rgba = image::load_from_memory_with_format(png, image::ImageFormat::Png)
+                .ok()?
+                .into_rgba8();
+            if base.is_none() {
+                if cue.is_some() {
+                    return None;
+                }
+                base = Some(ColorImage::from_rgba_unmultiplied(size, &rgba));
+                continue;
+            }
+            if let Some(c) = cue {
+                duration = duration.max(delay + u32::from(c.ms));
+            }
+            let [w, h] = size;
+            let (mut l, mut u, mut r, mut d) = (w, h, 0, 0);
+            for (i, p) in rgba.pixels().enumerate() {
+                if p[3] != 0 {
+                    l = l.min(i % w);
+                    u = u.min(i / w);
+                    r = r.max(i % w + 1);
+                    d = d.max(i / w + 1);
+                }
+            }
+            if r == 0 {
+                continue;
+            }
+            budget = budget.checked_sub((r - l) * (d - u))?;
+            let mut pixels = ColorImage::new([r - l, d - u], Color32::TRANSPARENT);
+            for y in u..d {
+                let row = &rgba.as_raw()[(y * w + l) * 4..(y * w + r) * 4];
+                for (x, p) in row.as_chunks::<4>().0.iter().enumerate() {
+                    pixels[(x, y - u)] = Color32::from_rgba_unmultiplied(p[0], p[1], p[2], p[3]);
+                }
+            }
+            planes.push(Plane {
+                cue,
+                delay,
+                exit,
+                route,
+                origin: [l, u],
+                pixels,
+            });
+        }
+        if duration == 0 {
+            return None;
+        }
+        Some(Self {
+            base: base?,
+            planes,
+            duration,
+        })
+    }
+    pub fn sample(&self, ms: f32) -> ColorImage {
+        let mut out = self.base.clone();
+        for plane in &self.planes {
+            plane.paint(&mut out, ms);
+        }
+        out
+    }
+}
+impl Plane {
+    fn paint(&self, out: &mut ColorImage, ms: f32) {
+        let [x, y] = self.origin;
+        let [w, h] = self.pixels.size;
+        let [ow, oh] = out.size;
+        let mut fx = Effect::Cut;
+        let mut t = 1.;
+        if let Some(c) = self.cue {
+            fx = c.effect;
+            t = ((ms - self.delay as f32) / f32::from(c.ms)).clamp(0., 1.);
+            if fx == Effect::Cut {
+                t = if ms >= self.delay as f32 { 1. } else { 0. };
+            }
+            if self.exit {
+                t = 1. - t;
+            }
+        }
+        let mut offset = (0., 0.);
+        if let Some(&(x, y, d)) = self.route.last() {
+            let distance = d * t;
+            offset = (x, y);
+            for window in self.route.windows(2) {
+                let (a, b, s) = window[0];
+                let (c, e, end) = window[1];
+                if end >= distance && end > s {
+                    let f = (distance - s) / (end - s);
+                    offset = (a + (c - a) * f, b + (e - b) * f);
+                    break;
+                }
+            }
+            t = 1.;
+        }
+        if t <= 0. {
+            return;
+        }
+        if t >= 1. {
+            fx = Effect::Cut;
+        }
+        let dx = match fx {
+            Effect::Left => -((x + w) as f32),
+            Effect::Right => (ow - x) as f32,
+            _ => 0.,
+        };
+        let dy = match fx {
+            Effect::Top => -((y + h) as f32),
+            Effect::Bottom => (oh - y) as f32,
+            _ => 0.,
+        };
+        let left = x as i32 + offset.0.round() as i32 + (dx * (1. - t)).round() as i32;
+        let top = y as i32 + offset.1.round() as i32 + (dy * (1. - t)).round() as i32;
+        let center = (w as f32 * 0.5, h as f32 * 0.5);
+        let rotating = matches!(fx, Effect::Spin | Effect::Zoom);
+        let angle = if fx == Effect::Spin {
+            std::f32::consts::TAU * t
+        } else {
+            0.
+        };
+        let (sin, cos) = angle.sin_cos();
+        let margin = if rotating {
+            (center.0.hypot(center.1) * t).ceil() as i32
+        } else {
+            0
+        };
+        let (x0, x1, y0, y1) = if rotating {
+            let (cx, cy) = (left + w as i32 / 2, top + h as i32 / 2);
+            (cx - margin, cx + margin + 1, cy - margin, cy + margin + 1)
+        } else {
+            (left, left + w as i32, top, top + h as i32)
+        };
+        for py in y0.max(0)..y1.min(oh as i32) {
+            for px in x0.max(0)..x1.min(ow as i32) {
+                let (mut sx, mut sy) = (px - left, py - top);
+                if rotating {
+                    let (a, b) = (sx as f32 - center.0, sy as f32 - center.1);
+                    sx = (center.0 + (a * cos + b * sin) / t).round() as i32;
+                    sy = (center.1 + (b * cos - a * sin) / t).round() as i32;
+                    if sx < 0 || sy < 0 || sx >= w as i32 || sy >= h as i32 {
+                        continue;
+                    }
+                }
+                let (sx, sy) = (sx as usize, sy as usize);
+                let fg = self.pixels[(sx, sy)];
+                if fg.a() == 0 {
+                    continue;
+                }
+                let (u, v) = ((sx as f32 + 0.5) / w as f32, (sy as f32 + 0.5) / h as f32);
+                let threshold = match fx {
+                    Effect::Wipedown => v,
+                    Effect::Wipeup => 1. - v,
+                    Effect::Wiperight => u,
+                    Effect::Wipeleft => 1. - u,
+                    Effect::Barnx => (u * 2. - 1.).abs(),
+                    Effect::Barny => (v * 2. - 1.).abs(),
+                    Effect::Horizontal => (v * 10.).fract(),
+                    Effect::Vertical => (u * 10.).fract(),
+                    Effect::Dissolve => {
+                        (((sx / 4 + sy / 4 * w) as u32).wrapping_mul(2654435761) >> 24) as f32
+                            / 256.
+                    }
+                    Effect::Wheel => (((u - 0.5).atan2(0.5 - v) / std::f32::consts::TAU)
+                        * self.cue.unwrap().spokes as f32)
+                        .rem_euclid(1.),
+                    _ => 0.,
+                };
+                if threshold > t {
+                    continue;
+                }
+                let dst = &mut out[(px as usize, py as usize)];
+                let opacity = if fx == Effect::Fade { t } else { 1. };
+                if fg.a() == 255 && opacity == 1. {
+                    *dst = fg;
+                    continue;
+                }
+                let remain = 1. - fg.a() as f32 * opacity / 255.;
+                let mix = |a: u8, b: u8| (a as f32 * opacity + b as f32 * remain).round() as u8;
+                *dst = Color32::from_rgb(
+                    mix(fg.r(), dst.r()),
+                    mix(fg.g(), dst.g()),
+                    mix(fg.b(), dst.b()),
+                );
+            }
+        }
+    }
+}

@@ -19,13 +19,30 @@ VIAddVersionKey ProductName "V-Rust"
 VIAddVersionKey FileDescription "V-Rust Studio Setup"
 VIAddVersionKey FileVersion "${VERSION}"
 VIAddVersionKey LegalCopyright "V-Rust contributors"
+!define MUI_ICON "..\docs\assets\vrust.ico"
+!define MUI_UNICON "..\docs\assets\vrust.ico"
 !insertmacro MUI_PAGE_WELCOME
+!define MUI_PAGE_CUSTOMFUNCTION_LEAVE CheckFolder
+!insertmacro MUI_PAGE_DIRECTORY
 !insertmacro MUI_PAGE_INSTFILES
+!define MUI_FINISHPAGE_SHOWREADME ""
+!define MUI_FINISHPAGE_SHOWREADME_TEXT "$(DesktopLink)"
+!define MUI_FINISHPAGE_SHOWREADME_FUNCTION DesktopShortcut
 !insertmacro MUI_PAGE_FINISH
 !insertmacro MUI_UNPAGE_CONFIRM
 !insertmacro MUI_UNPAGE_INSTFILES
 !insertmacro MUI_LANGUAGE "SimpChinese"
 !insertmacro MUI_LANGUAGE "English"
+
+LangString DesktopLink ${LANG_SIMPCHINESE} "创建桌面快捷方式"
+LangString DesktopLink ${LANG_ENGLISH} "Create a desktop shortcut"
+LangString Used ${LANG_SIMPCHINESE} "请选择一个新的或空的文件夹。"
+LangString Used ${LANG_ENGLISH} "Choose a new or empty folder."
+
+Function DesktopShortcut
+  SetShellVarContext current
+  CreateShortcut "$DESKTOP\${NAME}.lnk" "$INSTDIR\${APP}" "" "$INSTDIR\${APP}" 0
+FunctionEnd
 
 Function .onInit
   ${IfNot} ${RunningX64}
@@ -33,14 +50,40 @@ Function .onInit
     Abort
   ${EndIf}
   SetRegView 64
-  IfFileExists "$INSTDIR\*.*" 0 +3
-    MessageBox MB_ICONSTOP "V-Rust ${VERSION} 安装目录已存在。请先卸载此版本或保留原目录后重试。" /SD IDOK
+  ReadRegStr $0 HKCU "${ARP}" "InstallLocation"
+  StrCmp $0 "" +4
+  IfFileExists "$0\${APP}" 0 +3
+    MessageBox MB_ICONSTOP "${NAME} → $0\Uninstall.exe" /SD IDOK
     Abort
 FunctionEnd
 
+Function CheckFolder
+  ClearErrors
+  FindFirst $0 $1 "$INSTDIR\*"
+  IfErrors empty
+  loop:
+    StrCmp $1 "" done
+    StrCmp $1 "." next
+    StrCmp $1 ".." next
+    FindClose $0
+    MessageBox MB_ICONSTOP "$(Used)" /SD IDOK
+    Abort
+  next:
+    FindNext $0 $1
+    Goto loop
+  done:
+    FindClose $0
+  empty:
+    ClearErrors
+FunctionEnd
+
 Section
+  Call CheckFolder
   SetShellVarContext current
   SetOutPath "$INSTDIR"
+  IfErrors 0 +3
+    MessageBox MB_ICONSTOP "$INSTDIR" /SD IDOK
+    Abort
   SetOverwrite off
   File "${BIN}\${APP}"
   File "${BIN}\ffmpeg.exe"
@@ -53,6 +96,8 @@ Section
   File "${BIN}\THIRD_PARTY_NOTICES.md"
   File /r "${BIN}\docs"
   File "${BIN}\SHA256SUMS.txt"
+  IfErrors 0 +2
+    Abort
   WriteUninstaller "$INSTDIR\Uninstall.exe"
   CreateShortcut "$SMPROGRAMS\${NAME}.lnk" "$INSTDIR\${APP}"
   WriteRegStr HKCU "${ARP}" "DisplayName" "${NAME}"
@@ -80,7 +125,13 @@ Section "Uninstall"
   Delete "$INSTDIR\LICENSE-MIT"
   Delete "$INSTDIR\LICENSE-APACHE"
   Delete "$INSTDIR\THIRD_PARTY_NOTICES.md"
-  RMDir /r "$INSTDIR\docs"
+  Delete "$INSTDIR\docs\HALL.md"
+  Delete "$INSTDIR\docs\ARCHITECTURE.md"
+  Delete "$INSTDIR\docs\LITE.md"
+  Delete "$INSTDIR\docs\ROADMAP.md"
+  Delete "$INSTDIR\docs\Live-Show.html"
+  RMDir "$INSTDIR\docs"
+  Delete "$DESKTOP\${NAME}.lnk"
   Delete "$INSTDIR\SHA256SUMS.txt"
   Delete "$SMPROGRAMS\${NAME}.lnk"
   DeleteRegKey HKCU "${ARP}"

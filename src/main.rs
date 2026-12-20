@@ -5,6 +5,7 @@ mod art;
 mod audio;
 mod auxiliary;
 mod benchmark;
+mod cache;
 mod console;
 mod controls;
 mod cue;
@@ -13,12 +14,15 @@ mod display;
 mod encoder;
 mod glyph;
 mod hardware;
+mod html;
 mod keys;
 mod layout;
 mod library;
 mod media;
 mod mixer;
+mod motion;
 mod pages;
+mod planes;
 mod project;
 mod slides;
 mod stage;
@@ -64,6 +68,8 @@ enum Dialog {
     Cue,
     Preflight,
     Office,
+    OfficeCapture,
+    Html(usize),
     Restore,
     Exit,
     Open,
@@ -112,6 +118,8 @@ struct Console {
     rows: bool,
     density: f32,
     dialog: Dialog,
+    html_import: Option<(usize, usize)>,
+    html_choices: std::collections::HashMap<usize, html::Choice>,
     title: String,
     exit: bool,
     started: Instant,
@@ -143,7 +151,8 @@ struct Console {
     slides: Option<slides::Slides>,
     /// Input the live slideshow belongs to.
     office_alarm: bool,
-    office_target: Option<[i32; 4]>,
+    output_target: Option<display::Screen>,
+    control_hwnd: isize,
     slides_for: Option<usize>,
     bench_run: Option<benchmark::BenchRun>,
 }
@@ -249,6 +258,8 @@ impl Console {
             rows: false,
             density: 194.,
             dialog: Dialog::None,
+            html_import: None,
+            html_choices: Default::default(),
             title: String::new(),
             exit: false,
             started: Instant::now(),
@@ -267,7 +278,8 @@ impl Console {
             prefs,
             slides: None,
             office_alarm: false,
-            office_target: None,
+            output_target: None,
+            control_hwnd: 0,
             slides_for: None,
             bench_run: None,
         };
@@ -322,6 +334,7 @@ impl Console {
                 .unwrap_or(self.studio.fit);
             self.decks[0].repeat = self.controls.repeat.contains(&id);
             self.bus.preview = id;
+            self.cue_html(id);
         }
     }
     fn step(&mut self, dir: isize) {
@@ -377,10 +390,9 @@ impl Console {
     /// Start or stop Office-native playback of the armed deck.
     ///
     /// Native playback keeps animations, slide transitions, embedded video and
-    /// the real fonts, which a static export cannot. It costs composition: the
-    /// engine hands the stage to Office, so overlays and transitions do not
-    /// apply until playback stops.
-    pub(crate) fn toggle_slides(&mut self) {
+    /// the real fonts. Direct mode bypasses the mixer. Capture mode routes
+    /// only the picture through the preview and program decks.
+    pub(crate) fn toggle_slides(&mut self, capture: bool) {
         if self.bus.locked() || self.slides.is_some() || self.office_alarm {
             return;
         }
@@ -396,27 +408,47 @@ impl Console {
                 return;
             }
         };
-        // Which display Office should run on; 1 based, unset means the default.
-        let screen = if let Ok(n) = std::env::var("VRUST_SLIDES_SCREEN") {
-            let Ok(n) = n.parse::<usize>() else {
-                self.note = text::tr("放映屏编号无效", "Invalid display index").into();
-                return;
-            };
-            Some(n)
-        } else if let Some(bounds) = self.office_target.filter(|_| self.output) {
-            let Some(i) = self.studio.screens.iter().position(|s| s.bounds == bounds) else {
-                self.note = text::tr("请重新选择输出屏", "Reselect output display").into();
-                return;
-            };
-            Some(i + 1)
-        } else {
+        if capture
+            && (self.output
+                || self.studio.session.is_some()
+                || id == self.bus.program
+                || !self.decks[0].ready()
+                || self.manual > 0.
+                || self.transition.is_some())
+        {
+            self.note = text::tr(
+                "请先关闭输出和录制，单独预览就绪的 PPT",
+                "Close output and recording, preview a ready off-air PPT",
+            )
+            .into();
+            return;
+        }
+        let screen = if capture {
             None
+        } else {
+            let list = display::scan_screens();
+            let control = stage_window::control(self.control_hwnd);
+            let chosen = if let Ok(n) = std::env::var("VRUST_SLIDES_SCREEN") {
+                n.parse::<usize>()
+                    .ok()
+                    .and_then(|v| v.checked_sub(1))
+                    .and_then(|i| list.get(i).copied())
+            } else {
+                self.output_target
+                    .or_else(|| display::preferred_screen(&list, control))
+            };
+            let Some(target) = chosen.filter(|t| list.contains(t) && t.external(control)) else {
+                self.note = text::out_missing(self.prefs.lang).into();
+                return;
+            };
+            Some(target)
         };
         match slides::Slides::open(
             &path,
             screen,
             self.decks[0].page + 1,
             self.controls.repeat.contains(&id),
+            capture.then(|| media::fit_within(self.decks[0].size, media::decode_max())),
             self.prefs.lang,
         ) {
             Ok(host) => {
@@ -456,6 +488,17 @@ impl Console {
                 .into()
             } else if let Some(w) = &h.warning {
                 format!("Office · {}", w.chars().take(48).collect::<String>())
+            } else if let Some(c) = &h.capture {
+                if c.ready() && h.total > 0 {
+                    format!(
+                        "{} {}/{}",
+                        tr("Office 合成 · 仅画面", "Office mix · video only"),
+                        h.page,
+                        h.total
+                    )
+                } else {
+                    tr("等待放映画面", "Waiting for slideshow").into()
+                }
             } else if h.pending() > 0 {
                 format!("Office · {} {}", tr("等待执行", "Pending"), h.pending())
             } else if h.total == 0 {
@@ -500,13 +543,26 @@ impl Console {
         })
     }
     pub(crate) fn ready(&self) -> bool {
-        self.available_input(self.bus.preview)
+        !matches!(self.dialog, Dialog::Html(_))
+            && !(self.slides_for == Some(self.bus.preview)
+                && self.slides.as_ref().is_some_and(|h| {
+                    h.capture.as_ref().is_some_and(|c| {
+                        h.total == 0
+                            || !c.ready()
+                            || h.stale()
+                            || h.stopping.is_some()
+                            || self.decks[0].office_frame.is_none()
+                    })
+                }))
+            && self.available_input(self.bus.preview)
             && self.decks[0].ready()
             && (self.src(self.bus.preview).length == 0.
                 || self.decks[0].pos < self.src(self.bus.preview).length)
             && (self.bus.program != self.bus.preview
+                || self.decks[0].html.is_some() != self.decks[1].html.is_some()
                 || (self.src(self.bus.preview).pages.is_some()
-                    && self.decks[0].page != self.decks[1].page))
+                    && (self.decks[0].page, self.decks[0].step)
+                        != (self.decks[1].page, self.decks[1].step)))
             && !self.bus.locked()
             && self.transition.is_none()
     }
@@ -514,6 +570,9 @@ impl Console {
         self.execute(fx, false)
     }
     fn execute(&mut self, fx: Fx, repeat_source: bool) -> TakeResult {
+        if matches!(self.dialog, Dialog::Html(_)) {
+            return TakeResult::Rejected;
+        }
         if !self.decks[0].ready() && !self.decks[0].error && !self.bus.locked() {
             return TakeResult::Pending;
         }
@@ -544,7 +603,7 @@ impl Console {
         self.decks.swap(0, 1);
         if fx != Fx::Cut {
             self.decks[0].pinned = true;
-            self.transition = self.decks[0].frame.clone().map(|old| Transition {
+            self.transition = self.decks[0].picture().cloned().map(|old| Transition {
                 old,
                 fit: self.decks[0].fit,
                 size: self.decks[0].size,
@@ -553,6 +612,9 @@ impl Console {
                 start: Instant::now(),
                 ms: self.duration,
             });
+        }
+        if self.slides_for != Some(self.decks[0].id) {
+            self.decks[0].office_frame = None;
         }
         if self.decks[0].live || self.src(self.bus.preview).pages.is_some() {
             self.decks[0].playing = false;
@@ -767,6 +829,33 @@ impl Console {
             self.note = crate::text::mn_deck_left(self.prefs.lang).into();
         }
         if let Some(host) = &mut self.slides {
+            if let Some(capture) = &mut host.capture {
+                ms = ms.min(16);
+                if let Some(image) = capture.next_frame()
+                    && host.stopping.is_none()
+                    && host.total > 0
+                    && !self.bus.locked()
+                    && let Some(id) = self.slides_for
+                {
+                    // Keep the texture pinned by a freeze or transition immutable.
+                    let [pvw, pgm, _] = &mut self.decks;
+                    let mut matching = [pgm, pvw].into_iter().filter(|d| d.id == id);
+                    if let Some(deck) = matching.next() {
+                        if !deck.pinned
+                            && let Some(t) = &mut deck.office_frame
+                        {
+                            t.set(image, eframe::egui::TextureOptions::LINEAR);
+                        } else {
+                            deck.office_frame = Some(media::texture(ctx, image));
+                        }
+                        deck.pinned = false;
+                        if let Some(other) = matching.next() {
+                            other.office_frame = deck.office_frame.clone();
+                        }
+                    }
+                    ctx.request_repaint();
+                }
+            }
             if host.poll() {
                 ctx.request_repaint();
             }
@@ -783,6 +872,15 @@ impl Console {
                 } else {
                     crate::text::mn_slides_ended(self.prefs.lang, &host.status)
                 };
+                if host.capture.is_some() {
+                    self.decks[0].office_frame = None;
+                    if self.decks[1].office_frame.is_some() {
+                        self.note.push_str(text::tr(
+                            " · 节目保持末帧，切换后释放",
+                            " · Program holds last frame until TAKE",
+                        ));
+                    }
+                }
                 self.slides = None;
                 self.slides_for = None;
             }
@@ -1000,7 +1098,12 @@ impl eframe::App for Console {
         }
     }
 
-    fn update(&mut self, ctx: &Context, _: &mut eframe::Frame) {
+    fn update(&mut self, ctx: &Context, frame: &mut eframe::Frame) {
+        use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+        self.control_hwnd = match frame.window_handle().map(|h| h.as_raw()) {
+            Ok(RawWindowHandle::Win32(win)) => win.hwnd.get(),
+            _ => 0,
+        };
         if ctx.input(|i| i.viewport().close_requested()) && !self.exit {
             ctx.send_viewport_cmd(ViewportCommand::CancelClose);
             self.dialog = Dialog::Exit;

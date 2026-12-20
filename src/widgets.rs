@@ -30,26 +30,13 @@ pub fn style(ctx: &Context) {
     ctx.set_style(style);
 }
 pub fn icon() -> IconData {
-    let mut rgba = Vec::new();
-    for y in 0..64 {
-        for x in 0_i32..64 {
-            let inside = y > 10
-                && y < 54
-                && ((x - y / 2).abs_diff(3_i32) < 6 || (x + y / 2).abs_diff(60_i32) < 6);
-            rgba.extend_from_slice(
-                &if inside {
-                    if x < 32 { WHITE } else { BLUE }
-                } else {
-                    PANEL
-                }
-                .to_array(),
-            );
-        }
-    }
+    let img = image::load_from_memory(include_bytes!("../docs/assets/vrust.png"))
+        .expect("application icon")
+        .into_rgba8();
     IconData {
-        rgba,
-        width: 64,
-        height: 64,
+        width: img.width(),
+        height: img.height(),
+        rgba: img.into_raw(),
     }
 }
 pub fn rect(x: f32, y: f32, w: f32, h: f32) -> Rect {

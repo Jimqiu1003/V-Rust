@@ -11,22 +11,30 @@ impl Console {
         self.monitor_settle = Some(std::time::Instant::now());
     }
 
-    pub fn show_output_on(&mut self, bounds: [i32; 4]) {
+    pub fn open_display(&mut self, requested: Option<crate::display::Screen>) -> bool {
+        let list = crate::display::scan_screens();
+        let control = stage_window::control(self.control_hwnd);
+        let target = requested.or_else(|| crate::display::preferred_screen(&list, control));
+        self.studio.screens = list;
+        let Some(target) =
+            target.filter(|s| self.studio.screens.contains(s) && s.external(control))
+        else {
+            self.note = crate::text::out_missing(self.prefs.lang).into();
+            return false;
+        };
         self.arm_output();
-        self.office_target = Some(bounds);
-        self.studio.destination = Some(bounds);
-        self.output = true;
-    }
-
-    pub fn show_output_here(&mut self) {
-        self.office_target = None;
-        self.arm_output();
+        self.output_target = Some(target);
         self.output = true;
         self.full = true;
+        true
     }
 
     pub fn close_output(&mut self) {
-        self.office_target = None;
+        stage_window::hide();
+        self.output_target = None;
+        if let Some(session) = &mut self.studio.session {
+            session.finish();
+        }
         self.output = false;
         self.full = false;
         self.out_device = None;
@@ -60,20 +68,40 @@ impl Console {
     }
 
     pub fn stage(&mut self, ctx: &Context) {
-        if !self.output {
+        let target = self.output_target.filter(|_| self.output);
+        if self.output && target.is_none() {
+            self.close_output();
+            self.note = crate::text::out_missing(self.prefs.lang).into();
+            return;
+        }
+        if !self.output && self.studio.session.is_none() {
             self.studio.stage_pixels = Vec2::ZERO;
             return;
         }
+        // Invisible until the native guard has verified both the physical
+        // destination and the console. Recording alone never opens a display.
+        let title = format!(
+            "{} [{}-{}]",
+            crate::text::out_title(self.prefs.lang),
+            std::process::id(),
+            target.is_some()
+        );
+        let size = target.map_or([1920., 1080.], |s| [s.width() as f32, s.height() as f32]);
+        let ppp = ctx.pixels_per_point();
         ctx.show_viewport_immediate(
-            ViewportId::from_hash_of("program"),
+            ViewportId::from_hash_of(if target.is_some() {
+                "program"
+            } else {
+                "record-only"
+            }),
             ViewportBuilder::default()
-                .with_title(if self.controls.preview_out {
-                    crate::text::tr("V-Rust · 预监", "V-Rust · Preview")
-                } else {
-                    crate::text::out_title(self.prefs.lang)
-                })
-                .with_inner_size([960., 540.])
-                .with_fullscreen(self.full),
+                .with_title(&title)
+                .with_visible(false)
+                .with_active(false)
+                .with_taskbar(false)
+                .with_decorations(false)
+                .with_minimize_button(false)
+                .with_inner_size([size[0] / ppp, size[1] / ppp]),
             |out, _| {
                 if out.input(|i| i.viewport().close_requested()) {
                     if self.studio.session.is_some() {
@@ -83,24 +111,6 @@ impl Console {
                     } else {
                         self.close_output();
                     }
-                }
-                if let Some([x, y, w, h]) = self.studio.destination.take() {
-                    // Screen bounds come from WinForms in physical pixels and
-                    // may be negative for a display placed left of or above the
-                    // primary one, so move to the exact corner rather than
-                    // guessing a border offset.
-                    let ppp = out.pixels_per_point();
-                    out.send_viewport_cmd(ViewportCommand::OuterPosition(
-                        pos2(x as f32, y as f32) / ppp,
-                    ));
-                    // Fullscreen targets whichever display the window is on, so
-                    // the move must be issued first. Both commands are applied
-                    // in order on the next frame.
-                    out.send_viewport_cmd(ViewportCommand::Fullscreen(true));
-                    self.full = true;
-                    self.arm_output();
-                    // `stage` is in logical points; the bounds are physical.
-                    self.studio.stage = vec2(w as f32, h as f32) / ppp;
                 }
                 if out.input(|i| i.key_pressed(Key::F12))
                     || self.keys.matches(crate::keys::Action::Emergency, out)
@@ -121,16 +131,11 @@ impl Console {
                     })
                 {
                     let index = usize::from(!self.controls.preview_out);
-                    let page = self.decks[index].page;
-                    self.jump(
-                        index,
-                        if forward {
-                            page + 1
-                        } else {
-                            page.saturating_sub(1)
-                        },
-                        out,
-                    );
+                    if forward {
+                        self.step_forward(index, out)
+                    } else {
+                        self.step_back(index, out)
+                    }
                     ctx.request_repaint_of(ViewportId::ROOT);
                 }
                 if self.studio.session.is_none() && out.input(|i| i.key_pressed(Key::Escape)) {
@@ -144,7 +149,9 @@ impl Console {
                         self.studio.stage_pixels = r.size() * out.pixels_per_point();
                         // A changed monitor footprint after an intentional
                         // open/move settles still demands confirmation.
-                        if let Some(size) = out.input(|i| i.viewport().monitor_size) {
+                        if target.is_some()
+                            && let Some(size) = out.input(|i| i.viewport().monitor_size)
+                        {
                             self.observe_output_monitor(
                                 (size.x, size.y),
                                 std::time::Instant::now(),
@@ -196,7 +203,7 @@ impl Console {
                             center(ui, r, crate::text::out_unarmed(self.prefs.lang), 28., RED);
                         } else if self.controls.preview_out {
                             if !self.bus.dark()
-                                && let Some(tex) = &self.decks[0].frame
+                                && let Some(tex) = self.decks[0].picture()
                             {
                                 let d = &self.decks[0];
                                 d.fit.paint(
@@ -231,6 +238,13 @@ impl Console {
                     });
             },
         );
+        if let Some(screen) = target
+            && self.output
+            && !stage_window::present(&title, self.control_hwnd, screen, self.full)
+        {
+            self.close_output();
+            self.note = crate::text::out_missing(self.prefs.lang).into();
+        }
     }
 }
 
@@ -418,9 +432,11 @@ impl Console {
         }
         let mut confirm = false;
         let modal = Modal::new(Id::new("confirm")).show(ctx, |ui| {
-            ui.set_width(if matches!(d,Dialog::Help|Dialog::SlideHelp){520.}else{380.});
+            ui.set_width(if matches!(d,Dialog::Help|Dialog::SlideHelp|Dialog::Html(_)){520.}else{380.});
             ui.add_space(10.);
             ui.heading(match d {
+                Dialog::Html(_) => crate::text::tr("播放 HTML 原生动画？","Play native HTML animations?"),
+                Dialog::OfficeCapture => crate::text::tr("仅捕获画面，声音仍由 Office 播放。启动可能短暂全屏，请先隔离观众屏。核对预览后再 TAKE。继续？","Video only. Office audio plays separately. Launch may briefly fill a screen. Isolate audience displays and check preview before TAKE. Continue?"),
                 Dialog::Office => crate::text::tr("Office 直出不进入节目合成、录制或直播。F12 只能请求退出，需检查大屏和声音。确认启动？","Office bypasses mixing, recording and streaming. F12 requests exit only. Check the stage and audio. Start?"),
                 Dialog::New => crate::text::dlg_new_body(self.prefs.lang),
                 Dialog::Open => crate::text::dlg_open_body(self.prefs.lang),
@@ -435,12 +451,16 @@ impl Console {
                 _ => "",
             });
             ui.add_space(12.);
+            if let Dialog::Html(id)=d && id==self.decks[0].id {
+                if let Some(path)=&self.src(id).path{ui.label(path.display().to_string());}
+                ui.label(crate::text::tr("动态放映会运行本地脚本和配套资源，网页静音。请只信任来源可靠的课件。本次工程中再次选择该素材会沿用此选择。","Live playback runs local scripts and assets with audio muted. Only enable trusted decks. This choice lasts for the current project session."));
+            }
             if d==Dialog::SlideHelp {
                 use crate::text::tr;
                 for (title,body) in [
                     (tr("01    导入与预监","01    Prepare"),crate::text::dp_slides_note(self.prefs.lang)),
                     (tr("02    上屏与翻页","02    Present"),tr("切换到节目后用 Page Up / Page Down 翻页。按住 Shift 只翻预监。点击页码可直接跳转。","Take to program. Page Up / Down changes program, Shift targets preview. Edit the page number to jump.")),
-                    (tr("03    动画与录制","03    Animation and recording"),tr("默认静态放映可录制。原生放映支持动画，但独立窗口不进入录制和推流。","Static slides are recorded. Native animations bypass recording and streaming.")),
+                    (tr("03    动画与录制","03    Animation and recording"),tr("内置 PPT 与动态 HTML 画面可录制。网页声音关闭。Office 独立窗口不进入录制和推流。","Built-in slides and muted Live HTML enter recording. Direct Office playback bypasses recording and streaming.")),
                     (tr("紧急处理","Emergency"),tr("F12 使节目黑场并静音。原生放映时必须核对大屏和声音。","F12 blacks and mutes program. Verify external video and sound during native playback."))] {
                     ui.separator();ui.add_space(4.);ui.strong(title);ui.label(body);ui.add_space(7.);
                 }
@@ -517,12 +537,13 @@ impl Console {
             }
             ui.add_space(12.);
             ui.horizontal(|ui| {
-                if ui.button(crate::text::dlg_close(self.prefs.lang)).clicked() {
+                if ui.button(if matches!(d,Dialog::Html(_)){crate::text::tr("仅静态预览","Static only")}else{crate::text::dlg_close(self.prefs.lang)}).clicked() {
+                    if let Dialog::Html(id)=d{self.remember_html(id,None);}
                     self.dialog = Dialog::None;
                 }
                 if !matches!(d,Dialog::Help|Dialog::SlideHelp)
                     && ui
-                        .button(if d == Dialog::Errors {
+                        .button(if matches!(d,Dialog::Html(_)){crate::text::tr("信任并播放动画","Trust and play")}else if d == Dialog::Errors {
                             crate::text::dlg_clear_log(self.prefs.lang)
                         } else {
                             crate::text::dlg_confirm(self.prefs.lang)
@@ -562,7 +583,10 @@ impl Console {
                 }
                 Dialog::Mute => self.bus.mute(),
                 Dialog::Black => self.bus.black(),
-                Dialog::Office => self.toggle_slides(),
+                Dialog::Html(id) => self.start_html(id, ctx),
+                Dialog::Office | Dialog::OfficeCapture => {
+                    self.toggle_slides(d == Dialog::OfficeCapture)
+                }
                 Dialog::Restore => {
                     if self.slides.is_none() {
                         self.office_alarm = false;

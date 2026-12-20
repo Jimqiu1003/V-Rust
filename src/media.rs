@@ -116,7 +116,7 @@ pub type Frames = Receiver<Rgb>;
 /// worker threads that never see the interface preference.
 const L: crate::text::Lang = crate::text::Lang::Zh;
 
-#[derive(Clone, Copy, PartialEq, Debug)]
+#[derive(Clone, Copy, PartialEq, Debug, serde::Serialize, serde::Deserialize)]
 pub enum Kind {
     Still,
     Clip,
@@ -221,14 +221,18 @@ fn parse_rate(value: &serde_json::Value) -> Option<Fps> {
     (rate.is_finite() && (1.0..=240.0).contains(&rate)).then_some(fps)
 }
 
-// Common small posters avoid two process launches. Leave large images and
-// unfamiliar PNG encodings on FFmpeg's bounded scaling path.
-fn png_poster(path: &std::path::Path) -> Option<Probe> {
-    let (w, h) = image::image_dimensions(path).ok()?;
+// Avoid two process launches for common posters. Decode headers only once.
+fn local_poster(path: &std::path::Path) -> Option<Probe> {
+    use image::ImageDecoder;
+    let mut decoder = image::ImageReader::open(path).ok()?.into_decoder().ok()?;
+    let (w, h) = decoder.dimensions();
     if w == 0 || h == 0 || u64::from(w) * u64::from(h) > 2_100_000 {
         return None;
     }
-    let img = image::open(path).ok()?.into_rgba8();
+    let orientation = decoder.orientation().ok()?;
+    let mut img = image::DynamicImage::from_decoder(decoder).ok()?;
+    img.apply_orientation(orientation);
+    let img = img.into_rgba8();
     let size = [img.width() as usize, img.height() as usize];
     Some(Probe {
         path: path.to_owned(),
@@ -241,7 +245,49 @@ fn png_poster(path: &std::path::Path) -> Option<Probe> {
         poster: Some(ColorImage::from_rgba_unmultiplied(size, &img)),
     })
 }
+// A damaged input must not occupy an import lane indefinitely. Drain the
+// pipe concurrently so a poster larger than the Windows pipe buffer can finish.
+fn import_output(
+    cmd: &mut Command,
+    missing: &str,
+    timeout: std::time::Duration,
+) -> Result<Vec<u8>, String> {
+    let mut child = cmd
+        .stdout(Stdio::piped())
+        .spawn()
+        .map_err(|_| missing.to_owned())?;
+    let pipe = child.stdout.take().expect("piped stdout");
+    let (tx, rx) = bounded(1);
+    let start = std::time::Instant::now();
+    thread::spawn(move || {
+        let mut data = Vec::new();
+        let result = pipe
+            .take(16 * 1024 * 1024)
+            .read_to_end(&mut data)
+            .map(|_| data);
+        let _ = tx.send(result);
+    });
+    if let Ok(Ok(bytes)) = rx.recv_timeout(timeout) {
+        while start.elapsed() < timeout {
+            match child.try_wait() {
+                Ok(Some(_)) => return Ok(bytes),
+                Ok(None) => thread::sleep(std::time::Duration::from_millis(1)),
+                Err(_) => break,
+            }
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    Err("媒体探测超时或中断".into())
+}
+
+const IMPORT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+#[cfg(test)]
 pub fn probe(path: PathBuf) -> Result<Probe, String> {
+    probe_with_legacy(path, false)
+}
+pub fn probe_with_legacy(path: PathBuf, legacy_office: bool) -> Result<Probe, String> {
     let path = path
         .canonicalize()
         .map_err(|_| crate::text::md_missing(L))?;
@@ -253,30 +299,31 @@ pub fn probe(path: PathBuf) -> Result<Probe, String> {
         .unwrap_or_default()
         .to_string_lossy()
         .to_lowercase();
-    if ext == "png"
-        && let Some(p) = png_poster(&path)
+    if matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "bmp")
+        && let Some(p) = local_poster(&path)
     {
         return Ok(p);
     }
     let kind = match ext.as_str() {
-        "ppt" | "pptx" | "pps" | "ppsx" | "pdf" => return crate::pages::render(path),
+        "ppt" | "pptx" | "pps" | "ppsx" | "pptm" | "ppsm" | "dps" | "dpt" | "key" | "potx"
+        | "potm" | "html" | "htm" | "pdf" => {
+            return crate::pages::render(path, legacy_office);
+        }
         "jpg" | "jpeg" | "png" | "bmp" | "webp" => Kind::Still,
         "mp4" | "mkv" | "avi" | "mov" | "webm" | "m4v" | "wmv" | "ts" => Kind::Clip,
         "mp3" | "wav" | "flac" | "m4a" | "aac" | "ogg" | "opus" => Kind::Music,
         _ => return Err(crate::text::md_unsupported(L, &ext)),
     };
-    let info = command("ffprobe")
+    let info = import_output(command("ffprobe")
         .args([
             "-show_entries",
             "stream=codec_type,width,height,avg_frame_rate,r_frame_rate:stream_side_data=rotation:format=duration",
             "-of",
             "json",
         ])
-        .arg(&path)
-        .output()
-        .map_err(|_| crate::text::md_no_ffprobe(L))?;
+        .arg(&path),crate::text::md_no_ffprobe(L),IMPORT_TIMEOUT)?;
     let data: serde_json::Value =
-        serde_json::from_slice(&info.stdout).map_err(|_| crate::text::md_bad_info(L))?;
+        serde_json::from_slice(&info).map_err(|_| crate::text::md_bad_info(L))?;
     let has = |t: &str| {
         data["streams"]
             .as_array()
@@ -336,8 +383,7 @@ pub fn probe(path: PathBuf) -> Result<Probe, String> {
             "1",
             "pipe:1",
         ]);
-        let sample = cmd.output().map_err(|_| crate::text::md_no_ffmpeg(L))?;
-        let bytes = sample.stdout;
+        let bytes = import_output(&mut cmd, crate::text::md_no_ffmpeg(L), IMPORT_TIMEOUT)?;
         if bytes.len() != pw * ph * 3 {
             return Err(crate::text::md_first_frame(L).into());
         }
@@ -348,8 +394,8 @@ pub fn probe(path: PathBuf) -> Result<Probe, String> {
         }
         let mut cmd = input(&path, 0., false, false);
         cmd.args(["-vn", "-t", "0.05", "-f", "f32le", "pipe:1"]);
-        let sample = cmd.output().map_err(|_| crate::text::md_no_ffmpeg(L))?;
-        if sample.stdout.is_empty() {
+        let sample = import_output(&mut cmd, crate::text::md_no_ffmpeg(L), IMPORT_TIMEOUT)?;
+        if sample.is_empty() {
             return Err(crate::text::md_audio_failed(L).into());
         }
         None
@@ -491,6 +537,21 @@ mod tests {
         assert_eq!(fit_within([1080, 1920], [W, H]), [405, 720]);
         assert_eq!(fit_within([0, 0], [W, H]), [W, H]);
     }
+    #[test]
+    fn import_timeout_reaps_slow_child() {
+        let mut cmd = Command::new("powershell.exe");
+        cmd.creation_flags(0x08000000).args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            "Start-Sleep -Seconds 10",
+        ]);
+        let start = std::time::Instant::now();
+        let err =
+            import_output(&mut cmd, "missing", std::time::Duration::from_millis(100)).unwrap_err();
+        assert!(err.contains("超时") && start.elapsed().as_secs() < 5);
+    }
+
     #[test]
     fn low_end_mode_lowers_internal_decode_target() {
         assert_eq!(decode_bounds(false), [W, H]);

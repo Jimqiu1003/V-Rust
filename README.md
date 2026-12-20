@@ -2,14 +2,14 @@
 
 # V-Rust
 
-**Windows x64 离线导播台与舞台播控台。** 用 Rust 原生构建，不依赖 WebView / Electron，面向校园、报告厅和中小型活动的现场切播、节目单、PPT/PDF、混音与录制。
+**Windows x64 离线导播台与舞台播控台。** 控制台用 Rust 原生构建，动态 HTML 按需使用系统 WebView2，面向校园、报告厅和中小型活动的现场切播、节目单、PPT/PDF、混音与录制。
 
 [![License](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-3b82f6.svg)](#许可证)
 [![Rust](https://img.shields.io/badge/Rust-2024-orange.svg)](https://www.rust-lang.org)
 [![Platform](https://img.shields.io/badge/platform-Windows%20x64-0078D4.svg)](#系统要求)
 [![Release](https://img.shields.io/github/v/release/Jimqiu1003/V-Rust?include_prereleases&label=release)](https://github.com/Jimqiu1003/V-Rust/releases)
 
-> **0.8.2 · 开源预览版（彩排候选）**  
+> **0.16.0 · 本地彩排版**
 > 适合功能试用、活动彩排和二次开发。正式活动请保留现有播出方案与硬件备用信号；已知边界见[验证与限制](#验证与限制)。
 
 ![V-Rust 控制台](docs/assets/screenshot.png)
@@ -17,10 +17,10 @@
 ## 为什么是 V-Rust
 
 - **离线可用**：不需要账号、订阅或联网；启动后直接读取本地素材。
-- **原生界面**：Rust 2024 + egui/Glow 自绘控制台，`#![forbid(unsafe_code)]`，没有浏览器内核。
+- **原生界面**：Rust 2024 + egui/Glow 自绘控制台，主程序禁止 unsafe。Win32 输出保护集中在 stage-window。动态网页由独立 WebView2 宿主处理。
 - **双监看工作流**：PVW / PGM 分离，Cut / Fade / Dip / Wipe 与手动推杆，输入就绪才允许 TAKE。
 - **节目单**：重复素材、备注、起始页、手动 / 跟随上条、保持末帧 / 循环 / 回到首帧 / 返回上一输入。
-- **多类型输入**：视频、音乐、图片、字幕、PPT/PPTX/PDF、DirectShow 摄像机；非 16:9 素材保持比例。
+- **多类型输入**：视频、音乐、图片、字幕、PPT/PPTX/PDF/HTML、DirectShow 摄像机；非 16:9 素材保持比例。
 - **三总线音频**：Program、BGM、Master 独立推子与峰值表，支持输入增益、静音、BGM 循环。
 - **录制与直播**：独立节目窗口 + 主混音编码为 H.264 30 fps + AAC；支持本地分段 MP4 与 RTMP/RTMPS。
 - **为现场设计**：应急锁定、黑场、主静音、冻结帧、独立输出窗口、彩排检查、恢复副本、同名归档保护、可改键、中英双语。
@@ -28,6 +28,40 @@
 ## 快速开始
 
 ### 下载
+
+本地 0.16.0 可运行 `V-Rust-0.16.0-Setup-x64.exe`，选择新的或空的可写目录，在完成页选择是否创建桌面快捷方式。也可直接运行解压目录中的 `V-Rust-0.16.0.exe`。
+
+**内置放映（预览版）**
+
+- 拖入 PPTX、PPSX、PPTM 或 PPSM 即走内置引擎，无需 Office，不执行宏。先检查预监，Shift + Page Down 在预监逐次点击，TAKE 后用 Page Down 推进节目，Page Up 回退。输入页码可直接跳到该页开场。
+- 支持按文字片段继承样式、基本表格、图片裁剪与镜像、部分形状和母版。按文件时长近似播放飞入、淡化、溶解、百叶窗、擦除、向外展开、轮辐和旋转缩放。自动步骤不占用手动点击计数。
+- 支持按段落显隐，隐藏段落保留原位置。顶层对象可分别延迟、淡入、飞入和沿直线或三次贝塞尔路径移动。复杂组合、交互触发器、逐字、同一对象同时叠加多个效果和非标准运动路径仍可能偏离原稿。
+- 已支持多栏、首行和悬挂缩进、数字编号、字距、上下标、旋转文本框和部分自动缩放。复杂图表、SmartArt、嵌入音视频、缺失字体和特殊排版仍需逐页预监。
+- 旧二进制 PPT/PPS 请先另存为 PPTX 或 PDF。默认不启动外部 Office。仅需要旧格式兼容时，可在设置的演示文稿页面手动允许本次运行调用外部 Office。
+- WPS、PowerPoint 与 Keynote 导出的 PPTX 走同一内置引擎。兼容 Strict 命名空间、POTX/POTM 模板和内部为 PresentationML 的 DPS/DPT。WPS 专有二进制请导出 PPTX 或 PDF。Keynote 文件仅支持压缩包中自带 QuickLook/Preview.pdf 的静态预览，页数以预览为准。没有 PDF 的 .key 请导出 PPTX 或 PDF。没有安装原字体时可能有字形差异。
+- HTML/HTM 默认由系统 Edge 静态预览。支持 UTF-8、内联样式和 data 图片，文件限 32 MiB。导入和恢复工程不会自动执行课件脚本。脚本生成的页面在静态预览中可能为空。
+- 拖入 [声与光示例](docs/Live-Show.html)，空闲时单独导入会自动选中并询问，点击「信任并播放动画」。批量导入或正在播出时请选中课件，若显示「HTML 静态」，点预监翻页栏的「动态放映」。仅对可信文件启用。使用系统 WebView2 Runtime 在独立临时配置中运行 CSS、Canvas 和 JavaScript，网页静音。预监确认后 TAKE，Page Up / Down 控制节目，Shift 控制预监。动态放映第一页可点「重播」重新加载原稿，重启片头动画。切回预监后可点「转静态」。选择仅在当前工程会话内沿用，重开工程需再次确认。
+- 动态 HTML 渲染尺寸为 1920×1080。低配模式将后台预监取帧目标降到 15 fps，节目和手动转场目标保持 30 fps。实际帧率受硬件、课件复杂度和其他输出任务影响。
+- 推荐自包含 16∶9 课件。动态模式允许本地 assets、images、css、js、fonts、media、dist 或同名 _files 子目录中的常用脚本、样式、字体与媒体，每个资源限 32 MiB。远程 CDN、嵌套网页、下载、弹窗、任意目录访问及直接鼠标交互不支持。可识别 Reveal、.slide、[data-slide]、section、.page。自定义脚本需支持左右方向键。脚本独有的碎片步骤、非标准页码与绝对跳页可能不一致。
+- PPTX 遇到损坏图片、部分不支持的对象或动画超限，会尝试保留可用内容并在监视器标注降级。缺失字体、复杂图表、文件结构损坏等仍需人工预监。
+
+**批量导入**
+
+导入后，素材池会先显示文件名。点击「等待加载」卡片可让它优先进入对应队列，完成后再手动预监。PPT 和 PDF 的第一页就绪后即可预览，其他页面继续生成。正在播出时会减少后台并发，避免大量上传缩略图。
+
+导入缓存默认保存在 `%LOCALAPPDATA%\V-Rust\import-cache`，包括文件路径、媒体信息、预览图和静态文档页面。目标容量 512 MiB，单项超过 128 MiB 时跳过。源文件仍须可访问。公用电脑处理敏感文件时，启动前设置 `VRUST_NO_IMPORT_CACHE=1` 可禁用磁盘缓存读写。关闭软件后可单独清空该目录。
+
+**PPT 捕获合成（实验性）**
+
+1. 先隔离观众屏，关闭 V-Rust 输出与录制。Office 启动可能短暂全屏，建议先在后台电脑彩排。
+2. 导入 PPT，在预监中选好起始页。选择「输出 → PPT 捕获合成 / 停止」，确认后等待「Office 合成 · 仅画面」。保持放映窗口运行，不要最小化或调整尺寸。若焦点仍在 Office，切回 V-Rust。
+3. 用 Shift + PageDown 在预监试下一步。确认画面后再开启输出，手动 CUT 或淡化切到节目。PageDown / PageUp 控制节目动画。节目单 GO 在捕获期间暂停使用。
+4. 同一菜单停止捕获。正在播出的画面会保留最后一帧，切换到其他输入后释放。首次无画面或出现异常请保持备用信号，检查 Office 窗口后再试。
+
+捕获模式只接入画面。Office 嵌入声音仍会独立播放，V-Rust 无法静音或录制这路声音。请提前移除嵌入音频并单独导入。Ctrl + Shift + P 仍为原生直出或停止，直出不受软件黑场控制。
+
+以下为已发布的 0.8.2 文件示例。
+
 
 从 [Releases](https://github.com/Jimqiu1003/V-Rust/releases) 获取最新版本：
 
@@ -61,8 +95,8 @@ Get-FileHash .\V-Rust-0.8.2-win64-lite.zip -Algorithm SHA256
 2. 按 `F9` 直切，`F10` 淡化；`F8` 按当前面板执行 GO。
 3. 在「素材 / 节目单」中编排节目单；双击行编辑备注、起始页、触发与结束方式。
 4. 按 `F11` 冻结节目帧（声音继续），按 `F12` 进入应急黑场静音并锁定切换。
-5. 点击「显示输出」自动投到第一块非主屏并全屏，直接显示节目画面，无需再按 Enter 确认；旁边箭头可选节目/预览/全屏/识别图。
-6. 录制或推流在底栏「录制 / 推流」中确认后启动；录制时保持输出窗口显示且不要改变尺寸。
+5. 「显示输出」只允许独立扩展屏。系统主屏与控制台所在屏都不可选。目标丢失或变成控制屏会关闭输出，请重新选屏。输出保护只作用于节目窗口，Win+Tab、虚拟桌面、锁屏及系统安全界面仍需实机彩排。
+6. 录制或推流在底栏「录制 / 推流」中确认后启动；未开输出时使用隐藏画布。已开外屏时不要改变尺寸，目标丢失会结束录制。
 7. 设置 → 画面与投屏：`输出 / 录制帧率` 默认自动跟随当前节目源，也可手动选择 23.976 / 24 / 25 / 29.97 / 30 / 50 / 59.94 / 60；`录制 / 推流高度` 可选自动、720p、1080p、1440p、2160p（宽度按输出比例自动计算）。
 8. 设置 → 性能：查看当前节目源/输出帧率、解码/提交/跳帧/首帧、硬件软解回退状态。老机器卡顿时可勾选「低配性能模式」，将内部解码降到 960×540（新载入或重新定位的视频生效，输出仍按所选帧率/高度）。
 9. 设置 → 性能 → 性能测试：点击「开始性能测试（10 秒）」，以当前解码策略、低配模式、输出帧率和录制高度运行 1080p H.264/AAC 测试场景（含本地录制编码）。测试在独立进程中进行，不改动当前工程；完成后显示 A/B/C/D 结论与统计。
@@ -77,7 +111,7 @@ Get-FileHash .\V-Rust-0.8.2-win64-lite.zip -Algorithm SHA256
 | **双监看** | PVW/PGM 独立画面与音频状态；点击刻度条定位；静帧隐藏时间轴；转场期间保留旧帧 |
 | **转场与切换** | Cut、Fade、Dip to Black、Wipe；250/500/1000 ms 或自定义 100–3000 ms；手动 T-Bar 拖到末端提交 |
 | **节目单** | 重复素材、备注、起始页、手动/跟随、保持末帧/循环/回到首帧/返回上一输入；仅就绪后执行 |
-| **文档与演示** | PPT/PPTX/PPSX/PDF 静态整页合成；Office 原生直出保留动画与嵌入影音（不进入录制/推流/混音） |
+| **文档与演示** | 内置 PPTX/PPSX 逐步合成，HTML 静态或动态放映，PDF 和旧 PPT 静态翻页；Office 原生直出保留动画与嵌入影音（不进入录制/推流/混音） |
 | **画中画** | 4 路独立视频画中画，静音播放；与节目/PGM 叠加合成 |
 | **音频** | Program / BGM / Master dB 推子、峰值保持、输入增益与静音、BGM 独立播放与循环、独立静音监看 |
 | **输出** | 独立输出窗口、显示器枚举与自动投屏、识别图确认、画幅 16:9/4:3/16:10/21:9/9:16、Fill/Contain/Stretch/Tile/Center |
@@ -108,7 +142,7 @@ Get-FileHash .\V-Rust-0.8.2-win64-lite.zip -Algorithm SHA256
 
 ## 从源码构建
 
-环境：Rust stable（MSVC 工具链，edition 2024）、Windows x64；运行 `check.ps1` 需要 `ffmpeg`/`ffprobe` 在 PATH 中；构建安装包需要 NSIS（`makensis.exe`）。
+环境：Rust stable（MSVC 工具链，edition 2024）、Windows x64；运行 `check.ps1` 需要 `ffmpeg`/`ffprobe` 在 PATH 中；构建内置渲染器需要 Windows .NET Framework 4.x 的 x64 csc.exe，构建安装包需要 NSIS（`makensis.exe`）。
 
 ```powershell
 git clone https://github.com/Jimqiu1003/V-Rust.git
@@ -198,9 +232,9 @@ V-Rust 源码采用 **MIT OR Apache-2.0** 双许可：
 <details>
 <summary><strong>English summary</strong></summary>
 
-**V-Rust** is an offline, native Windows x64 live production console written in Rust 2024 with egui/Glow. It provides PVW/PGM switching, transitions, cue sheets, PPT/PDF and Office playback, DirectShow camera input, a three-bus audio mixer, recording and RTMP streaming — without a WebView, account, subscription or network connection.
+**V-Rust** is an offline, native Windows x64 live production console written in Rust 2024 with egui/Glow. It provides PVW/PGM switching, transitions, cue sheets, PPT/PDF and Office playback, DirectShow camera input, a three-bus audio mixer, recording and RTMP streaming — without an account or subscription. Optional live HTML uses the system WebView2 runtime.
 
-- **Status**: 0.8.2, open-source preview / rehearsal candidate. Not yet validated for full-show production; keep a backup signal path.
+- **Status**: 0.16.0 local build, open-source preview / rehearsal candidate. Not yet validated for full-show production; keep a backup signal path.
 - **Download**: see [Releases](https://github.com/Jimqiu1003/V-Rust/releases). Packages are unsigned; verify SHA-256 before running.
 - **Build**: `cargo build --release --locked --no-default-features`; see [CONTRIBUTING.md](CONTRIBUTING.md).
 - **License**: source is dual-licensed **MIT OR Apache-2.0**. Bundled FFmpeg/FFprobe binaries are GPLv3 (Gyan 9.1 full build) and are invoked as separate processes; see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).

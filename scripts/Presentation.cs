@@ -1,0 +1,519 @@
+// Offline OOXML subset. No COM, macro execution, network or extraction of ZIP paths.
+using System;
+using System.IO;
+using System.IO.Compression;
+using System.Linq;
+using System.Xml;
+using System.Xml.Linq;
+using System.Drawing;
+using System.Drawing.Imaging;
+using System.Drawing.Drawing2D;
+using System.Collections.Generic;
+
+partial class Presentation {
+    static readonly XNamespace P="http://schemas.openxmlformats.org/presentationml/2006/main",
+        A="http://schemas.openxmlformats.org/drawingml/2006/main",
+        R="http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+    static ZipArchive zip;
+    static string dir;
+    static int width,height;
+    static long renderedBytes;
+    static float scale;
+    static Dictionary<string,Color> palette = new Dictionary<string,Color>();
+    static string Attr(XElement e,XName key,string fallback="") {
+        return e==null ? fallback : (string)e.Attribute(key) ?? fallback;
+    }
+    static int Num(XElement e,string key,int fallback=0) {
+        int n;
+        return Int32.TryParse(Attr(e,key),out n) ? n : fallback;
+    }
+    static XElement Child(XElement e,XName key) { return e==null ? null : e.Element(key); }
+    static XElement Xml(string name) {
+        var item=zip.GetEntry(name);
+        if(item==null) return new XElement("missing");
+        if(item.Length>16777216) throw new InvalidDataException("Slide XML too large");
+        using(var stream=item.Open())
+        using(var reader=XmlReader.Create(stream,new XmlReaderSettings {XmlResolver=null,DtdProcessing=DtdProcessing.Prohibit,MaxCharactersInDocument=16777216}))
+        {
+            var root=XElement.Load(reader);
+            // Normalise Strict PresentationML, DrawingML and relationship IDs
+            // before traversing the same master/layout/slide cascade.
+            if(root.Name.NamespaceName.StartsWith("http://purl.oclc.org/ooxml/",StringComparison.Ordinal)){
+                XNamespace strictR="http://purl.oclc.org/ooxml/officeDocument/relationships";
+                foreach(var node in root.DescendantsAndSelf()){
+                    switch(node.Name.NamespaceName){
+                        case "http://purl.oclc.org/ooxml/presentationml/main":node.Name=P+node.Name.LocalName;break;
+                        case "http://purl.oclc.org/ooxml/drawingml/main":node.Name=A+node.Name.LocalName;break;
+                    }
+                    foreach(var attr in node.Attributes().Where(a=>a.Name.Namespace==strictR).ToArray()){
+                        node.SetAttributeValue(R+attr.Name.LocalName,attr.Value);
+                        attr.Remove();
+                    }
+                }
+            }
+            XNamespace mc="http://schemas.openxmlformats.org/markup-compatibility/2006";
+            foreach(var alt in root.Descendants(mc+"AlternateContent").Reverse().ToArray()){
+                var branch=alt.Element(mc+"Fallback");
+                if(branch==null || !branch.HasElements)
+                    branch=alt.Elements(mc+"Choice").FirstOrDefault(x=>x.Elements().Any(IsDrawable));
+                if(branch!=null) alt.ReplaceWith(branch.Nodes().ToArray());
+            }
+            return root;
+        }
+    }
+    static Dictionary<string,string> Links(string name) {
+        var result=new Dictionary<string,string>();
+        int pos=name.LastIndexOf('/')+1;
+        var rel=Xml(name.Insert(pos,"_rels/")+".rels");
+        foreach(var e in rel.Elements()) {
+            if(Attr(e,"TargetMode")=="External") continue;
+            Uri target;
+            if(!Uri.TryCreate(new Uri("https://local/"+name),Attr(e,"Target"),out target) || target.Host!="local") continue;
+            result[Attr(e,"Id")]=Uri.UnescapeDataString(target.AbsolutePath.TrimStart('/'));
+        }
+        return result;
+    }
+    static XElement colorMap;
+    static string themePath;
+    static void SelectTheme(string part){
+        if(part==themePath)return;
+        themePath=part;
+        theme=Xml(part);
+        palette.Clear();
+        foreach(var scheme in theme.Descendants(A+"clrScheme").Take(1))
+            foreach(var e in scheme.Elements()) palette[e.Name.LocalName]=Paint(e,Color.Black);
+    }
+    static Color Paint(XElement fill,Color fallback) {
+        if(fill==null) return fallback;
+        var c=fill.Elements().FirstOrDefault();
+        if(c==null) return fallback;
+        string key=Attr(c,"val");
+        if(c.Name==A+"schemeClr" && key!="") key=Attr(colorMap,key,key);
+        if(key=="tx1") key="dk1";
+        if(key=="tx2") key="dk2";
+        if(key=="bg2") key="lt2";
+        if(key=="bg1") key="lt1";
+        Color col;
+        if(!palette.TryGetValue(key,out col)){
+            if(c.Name==A+"sysClr") key=Attr(c,"lastClr");
+            int v;
+            if(key.Length!=6 || !Int32.TryParse(key,System.Globalization.NumberStyles.HexNumber,null,out v)) return fallback;
+            col=Color.FromArgb(255,Color.FromArgb(v));
+        }
+        foreach(var transform in c.Elements()){
+            double v=Num(transform,"val")/100000.0;
+            if(transform.Name!=A+"shade" && transform.Name!=A+"tint")continue;
+            Func<byte,int> apply=b=>Math.Max(0,Math.Min(255,(int)Math.Round(b*v+(transform.Name==A+"tint"?255*(1-v):0))));
+            col=Color.FromArgb(apply(col.R),apply(col.G),apply(col.B));
+        }
+        return Color.FromArgb(Math.Min(255,Math.Max(0,(int)(Num(c.Element(A+"alpha"),"val",100000)*0.00255+0.5))),col);
+    }
+    // WIC downsamples large assets before handing the raster to GDI+.
+    static Bitmap lastLarge;
+    static string lastPart;
+    static Bitmap Raster(Stream buffer,int maxSide,string part){
+        if(lastLarge!=null && lastPart==part) return (Bitmap)lastLarge.Clone();
+        var decoder=System.Windows.Media.Imaging.BitmapDecoder.Create(buffer,System.Windows.Media.Imaging.BitmapCreateOptions.IgnoreColorProfile,System.Windows.Media.Imaging.BitmapCacheOption.None);
+        var frame=decoder.Frames[0];
+        long area=(long)frame.PixelWidth*frame.PixelHeight;
+        if(area>160000000 || Math.Max(frame.PixelWidth,frame.PixelHeight)>32768) throw new InvalidDataException("Image dimensions exceed decode limit");
+        buffer.Position=0;
+        if(area<=8000000) return new Bitmap(buffer,true);
+        var img=new System.Windows.Media.Imaging.BitmapImage();
+        img.BeginInit();
+        img.StreamSource=buffer;
+        img.CacheOption=System.Windows.Media.Imaging.BitmapCacheOption.OnLoad;
+        if(frame.PixelWidth>frame.PixelHeight) img.DecodePixelWidth=maxSide; else img.DecodePixelHeight=maxSide;
+        img.EndInit();
+        var src=new System.Windows.Media.Imaging.FormatConvertedBitmap(img,System.Windows.Media.PixelFormats.Pbgra32,null,0);
+        var bmp=new Bitmap(src.PixelWidth,src.PixelHeight,PixelFormat.Format32bppPArgb);
+        var data=bmp.LockBits(new Rectangle(0,0,bmp.Width,bmp.Height),ImageLockMode.WriteOnly,bmp.PixelFormat);
+        try{src.CopyPixels(System.Windows.Int32Rect.Empty,data.Scan0,data.Stride*bmp.Height,data.Stride);}
+        finally{bmp.UnlockBits(data);}
+        if(lastLarge!=null) lastLarge.Dispose();
+        lastPart=part;
+        lastLarge=bmp;
+        return (Bitmap)bmp.Clone();
+    }
+    static int currentPage;
+    static readonly HashSet<int> warned=new HashSet<int>();
+    static void Warn(){
+        if(!warned.Add(currentPage))return;
+        File.WriteAllText(Path.Combine(dir,"partial-"+currentPage),"1");
+    }
+    static void Picture(Graphics g,XElement shape,Dictionary<string,string> links,RectangleF box) {
+        try { PictureCore(g,shape,links,box); }
+        catch(Exception) { Warn(); }
+    }
+    static void PictureCore(Graphics g,XElement shape,Dictionary<string,string> links,RectangleF box) {
+            string part;
+            if(links.TryGetValue(Attr(shape.Descendants(A+"blip").FirstOrDefault(),R+"embed"),out part)){
+                var item=zip.GetEntry(part);
+                if(item!=null && item.Length>=67108864) throw new InvalidDataException("Embedded image exceeds 64 MiB");
+                if(item==null) { Warn(); return; }
+                {
+                    using(var stream=item.Open())
+                    using(var buffer=new MemoryStream()){
+                        stream.CopyTo(buffer);
+                        buffer.Position=0;
+                        using(var img=Raster(buffer,2400,part))
+                        using(var attrs=new ImageAttributes()) {
+                        attrs.SetWrapMode(WrapMode.TileFlipXY);
+                        var change=shape.Descendants(A+"clrChange").FirstOrDefault();
+                        if(change!=null){
+                            var from=Paint(change.Element(A+"clrFrom"),Color.White);
+                            var to=Paint(change.Element(A+"clrTo"),Color.Transparent);
+                            attrs.SetRemapTable(new[]{new ColorMap{OldColor=from,NewColor=to}});
+                        }
+                        var alpha=shape.Descendants(A+"alphaModFix").FirstOrDefault();
+                        if(alpha!=null) attrs.SetColorMatrix(new ColorMatrix{Matrix33=Num(alpha,"amt",100000)/100000f});
+
+                        var crop=shape.Descendants(A+"srcRect").FirstOrDefault();
+                        float l=Num(crop,"l")/100000f, t=Num(crop,"t")/100000f;
+                        float w=1-l-Num(crop,"r")/100000f,h=1-t-Num(crop,"b")/100000f;
+                        if(w>0 && h>0){
+                            float x0=Math.Max(0,l),y0=Math.Max(0,t),x1=Math.Min(1,l+w),y1=Math.Min(1,t+h);
+                            if(x1>x0 && y1>y0){
+                                var dest=new RectangleF(box.X+(x0-l)*box.Width/w,box.Y+(y0-t)*box.Height/h,(x1-x0)*box.Width/w,(y1-y0)*box.Height/h);
+                                var points=new[]{dest.Location,new PointF(dest.Right,dest.Top),new PointF(dest.Left,dest.Bottom)};
+                                g.DrawImage(img,points,new RectangleF(x0*img.Width,y0*img.Height,(x1-x0)*img.Width,(y1-y0)*img.Height),GraphicsUnit.Pixel,attrs);
+                            }
+                        }
+                    }}
+                }
+            }
+    }
+
+    // Use package relationships for both template art and picture backgrounds.
+    class Template {
+        public XElement xml;
+        public Dictionary<string,string> links;
+        public Template(string path) {
+            xml=path==null?new XElement("empty"):Xml(path);
+            links=path==null?new Dictionary<string,string>():Links(path);
+        }
+        public void Decorate(Graphics g) {
+            var tree=xml.Descendants(P+"spTree").FirstOrDefault();
+            if(tree==null) return;
+            var visible=new Dictionary<string,int>();
+            foreach(var s in tree.Elements().Where(n=>IsDrawable(n))){
+                if(!s.Descendants(P+"ph").Any()) Draw(g,s,links,xml,visible,0,0);
+            }
+        }
+    }
+    static Dictionary<string,Template> templates=new Dictionary<string,Template>();
+    static Template Parent(Dictionary<string,string> links,string folder) {
+        var key=links.Values.FirstOrDefault(n=>n.StartsWith(folder))??"";
+        Template value;
+        if(!templates.TryGetValue(key,out value)){
+            value=new Template(key==""?null:key);
+            templates[key]=value;
+        }
+        return value;
+    }
+    static GraphicsPath Outline(XElement props,RectangleF box){
+        var path=new GraphicsPath();
+        var geom=Attr(Child(props,A+"prstGeom"),"prst");
+        float x=box.X,y=box.Y,r=box.Right,b=box.Bottom,cx=x+box.Width/2,cy=y+box.Height/2;
+        if(geom=="ellipse") path.AddEllipse(box);
+        else if(geom=="triangle") path.AddPolygon(new[]{new PointF(cx,y),new PointF(r,b),new PointF(x,b)});
+        else if(geom=="diamond") path.AddPolygon(new[]{new PointF(cx,y),new PointF(r,cy),new PointF(cx,b),new PointF(x,cy)});
+        else if(geom=="roundRect"){
+            float size=Math.Min(box.Width,box.Height)/3;
+            path.AddArc(x,y,size,size,180,90); path.AddArc(r-size,y,size,size,270,90);
+            path.AddArc(r-size,b-size,size,size,0,90); path.AddArc(x,b-size,size,size,90,90);
+            path.CloseFigure();
+        }else path.AddRectangle(box);
+        return path;
+    }
+    static Brush FillBrush(XElement props,RectangleF area,Color fallback) {
+        var gradient=Child(props,A+"gradFill");
+        if(gradient!=null && area.Width>0 && area.Height>0){
+            var stops=gradient.Descendants(A+"gs").OrderBy(s=>Num(s,"pos")).ToArray();
+            if(stops.Length>=2){
+                var angle=Num(gradient.Element(A+"lin"),"ang")/60000f;
+                var brush=new LinearGradientBrush(area,Paint(stops.First(),fallback),Paint(stops.Last(),fallback),angle);
+                var positions=stops.Select(s=>Num(s,"pos")/100000f).ToArray();
+                if(positions[0]==0 && positions.Last()==1 && positions.Skip(1).Select((v,i)=>v>positions[i]).All(ok=>ok)){
+                    brush.InterpolationColors=new ColorBlend {Colors=stops.Select(s=>Paint(s,fallback)).ToArray(),Positions=positions};
+                }
+                return brush;
+            }
+        }
+        return new SolidBrush(Paint(Child(props,A+"solidFill"),fallback));
+    }
+    static bool IsDrawable(XElement n){
+        return n.Name==P+"sp"||n.Name==P+"pic"||n.Name==P+"grpSp"||n.Name==P+"cxnSp"||n.Name==P+"graphicFrame";
+    }
+    static XElement masterSlide;
+    static string PlaceholderKind(XElement ph){
+        string kind=Attr(ph,"type","obj");
+        return kind=="ctrTitle"?"title":kind=="obj"||kind=="subTitle"?"body":kind;
+    }
+    static XElement Placeholder(XElement tree,XElement ph,bool master){
+        if(tree==null || ph==null) return null;
+        var all=tree.Descendants(P+"ph").Where(t=>t.Ancestors(P+"sp").Any());
+        var match=master ? all.Where(t=>PlaceholderKind(t)==PlaceholderKind(ph)) :
+            all.Where(t=>Attr(t,"idx","0")==Attr(ph,"idx","0"));
+        var found=match.OrderByDescending(t=>PlaceholderKind(t)==PlaceholderKind(ph)).FirstOrDefault();
+        return found==null?null:found.Ancestors(P+"sp").First();
+    }
+    // Inherit only unset fields, never example text or picture references.
+    static XElement Cascade(XElement local,XElement parent){
+        if(local==null || parent==null) return local??parent;
+        var merged=new XElement(local);
+        foreach(var attr in parent.Attributes())
+            if(merged.Attribute(attr.Name)==null)merged.SetAttributeValue(attr.Name,attr.Value);
+        foreach(var e in parent.Elements()){
+            var current=merged.Element(e.Name);
+            if(current==null)merged.Add(new XElement(e));
+            else if(e.Name==A+"defRPr" || e.Name.LocalName.EndsWith("pPr") || e.Name==A+"defPPr")
+                current.ReplaceWith(Cascade(current,e));
+        }
+        return merged;
+    }
+    static void Draw(Graphics g,XElement shape,Dictionary<string,string> links,XElement layout,Dictionary<string,int> show,int step,int depth,int onlyFirst=-1,int onlyLast=-1) {
+        var state=g.Save();
+        try { DrawCore(g,shape,links,layout,show,step,depth,onlyFirst,onlyLast); }
+        catch(Exception) { Warn(); }
+        finally { g.Restore(state); }
+    }
+    static void DrawCore(Graphics g,XElement shape,Dictionary<string,string> links,XElement layout,Dictionary<string,int> show,int step,int depth,int onlyFirst=-1,int onlyLast=-1) {
+        if(depth>16) { Warn(); return; }
+        var id=Attr(shape.Descendants(P+"cNvPr").FirstOrDefault(),"id");
+        int start;
+        if(show.TryGetValue(id,out start) && start!=0) return;
+        if(Num(shape.Descendants(P+"cNvPr").FirstOrDefault(),"hidden")==1)return;
+        var props=shape.Element(P+"spPr") ?? shape.Element(P+"grpSpPr");
+        var xf=Child(props,A+"xfrm")??shape.Element(P+"xfrm");
+        var ph=shape.Elements().Where(e=>e.Name.LocalName.StartsWith("nv")).Descendants(P+"ph").FirstOrDefault();
+        XElement inherited=null;
+        if(ph!=null) {
+            var template=Placeholder(layout,ph,false);
+            if(template!=null)ph=Cascade(ph,template.Descendants(P+"ph").FirstOrDefault());
+            var master=Placeholder(masterSlide,ph,true);
+            xf=Cascade(xf,Cascade(Child(Child(template,P+"spPr"),A+"xfrm"),Child(Child(master,P+"spPr"),A+"xfrm")));
+            var tb=Child(template,P+"txBody");var mb=Child(master,P+"txBody");
+            inherited=new XElement(P+"txBody",Cascade(Child(tb,A+"bodyPr"),Child(mb,A+"bodyPr")),
+                Cascade(Child(tb,A+"lstStyle"),Child(mb,A+"lstStyle")));
+        }
+        if(xf==null && ph!=null) {
+            bool title=Attr(ph,"type").ToLowerInvariant().Contains("title");
+            xf=new XElement(A+"xfrm",
+                new XElement(A+"off",new XAttribute("x",(int)(width*0.05/scale)),new XAttribute("y",(int)(height*(title?0.04:0.23)/scale))),
+                new XElement(A+"ext",new XAttribute("cx",(int)(width*0.9/scale)),new XAttribute("cy",(int)(height*(title?0.17:0.7)/scale))));
+        }
+        if(xf==null) return;
+        var off=xf.Element(A+"off"); var ext=xf.Element(A+"ext");
+        var box=new RectangleF(Num(off,"x")*scale,Num(off,"y")*scale,Num(ext,"cx")*scale,Num(ext,"cy")*scale);
+
+        int dx,dy;
+        if(show.TryGetValue(id+":x",out dx)&&show.TryGetValue(id+":y",out dy)) g.TranslateTransform(dx,dy);
+        bool flipH=Attr(xf,"flipH")=="true"||Num(xf,"flipH")==1;
+        bool flipV=Attr(xf,"flipV")=="true"||Num(xf,"flipV")==1;
+        if(Num(xf,"rot")!=0 || flipH || flipV){
+            float x=box.X+box.Width/2,y=box.Y+box.Height/2;
+            g.TranslateTransform(x,y);
+            g.RotateTransform(Num(xf,"rot")/60000f);
+            g.ScaleTransform(flipH?-1:1,flipV?-1:1);
+            g.TranslateTransform(-x,-y);
+        }
+        if(shape.Name==P+"grpSp") {
+            var origin=xf.Element(A+"chOff"); var span=xf.Element(A+"chExt");
+            g.TranslateTransform(box.X,box.Y);
+            g.ScaleTransform(Num(ext,"cx")/(float)Math.Max(1,Num(span,"cx")),Num(ext,"cy")/(float)Math.Max(1,Num(span,"cy")));
+            g.TranslateTransform(-Num(origin,"x")*scale,-Num(origin,"y")*scale);
+            foreach(var node in shape.Elements().Where(n=>IsDrawable(n)))
+                Draw(g,node,links,layout,show,step,depth+1);
+        } else if(shape.Name==P+"graphicFrame"){
+            var table=shape.Descendants(A+"tbl").FirstOrDefault();
+            if(table!=null) Table(g,table,box);
+            else {
+                // Embedded OLE objects may supply a portable preview, never activate them.
+                var preview=shape.Descendants(P+"pic").FirstOrDefault();
+                if(preview!=null) Picture(g,preview,links,box);
+                else Warn();
+            }
+        } else if(shape.Name==P+"cxnSp"){
+            var line=Child(props,A+"ln");
+            using(var pen=new Pen(Paint(Child(line,A+"solidFill"),Color.Black),Math.Max(1,Num(line,"w")*scale))) g.DrawLine(pen,box.Left,box.Top,box.Right,box.Bottom);
+        } else if(shape.Name==P+"pic") {
+            if(box.Width>0 && box.Height>0){
+                using(var outline=Outline(props,box)) g.SetClip(outline,CombineMode.Intersect);
+                Picture(g,shape,links,box);
+            }
+        } else if(shape.Name==P+"sp" && props!=null) {
+
+            var style=shape.Element(P+"style");
+            var fallback=props.Element(A+"noFill")==null ? Paint(Child(style,A+"fillRef"),Color.Transparent) : Color.Transparent;
+
+            var ln=props.Element(A+"ln");
+            if(onlyFirst<0 && box.Width>0 && box.Height>0)
+            using(var outline=Outline(props,box))
+            using(var b=FillBrush(props,box,fallback))
+            using(var pen=new Pen(Paint(Child(ln,A+"solidFill"),Color.Transparent),Math.Max(1,Num(ln,"w")*scale))){
+                if(props.Element(A+"blipFill")!=null){
+                    var state=g.Save();
+                    g.SetClip(outline,CombineMode.Intersect);
+                    Picture(g,props,links,box);
+                    g.Restore(state);
+                }else g.FillPath(b,outline);
+                g.DrawPath(pen,outline);
+            }
+            var body=shape.Element(P+"txBody");
+            if(body!=null) Text(g,body,box,Attr(ph,"type").ToLowerInvariant().Contains("title"),inherited,null,i=>onlyFirst>=0?(i>=onlyFirst && i<=onlyLast):(!show.ContainsKey(id+":"+i)||show[id+":"+i]==0));
+        }
+
+    }
+    partial class Page {
+        public string path;
+        public List<string> effects=new List<string>();
+        // Keep the visibility timeline independent of page and click numbers.
+
+        readonly List<Change> changes=new List<Change>();
+        readonly Dictionary<string,int> initial=new Dictionary<string,int>();
+        static string Cue(string effect,int ms,bool automatic,int spokes=1){
+            return String.Join(":",effect,Math.Min(10000,Math.Max(16,ms)),automatic?1:0,Math.Min(32,Math.Max(1,spokes)));
+        }
+        public void Flatten() {
+            changes.Clear();
+            initial.Clear();
+            effects.Clear();
+            effects.Add(Cue("cut",16,false));
+            Warn();
+        }
+        public Page(string name,int index) {
+            currentPage=index;
+            path=name;
+            var slide=Xml(path);
+            var transition=slide.Descendants(P+"transition").FirstOrDefault();
+            var kind=transition==null ? null : transition.Elements().FirstOrDefault();
+            var duration=transition==null ? null : transition.Attributes().FirstOrDefault(a=>a.Name.LocalName=="dur");
+            int ms;
+            if(!Int32.TryParse((string)duration,out ms)) ms=Attr(transition,"spd")=="slow"?1000:Attr(transition,"spd")=="med"?750:450;
+            effects.Add(Cue(kind==null?"cut":Effect(kind.Name.LocalName,Attr(kind,"dir",Attr(kind,"orient"))),ms,false,Num(kind,"spokes",1)));
+            foreach(var n in slide.Descendants(P+"cTn").Where(t=>Attr(t,"presetClass")=="entr"||Attr(t,"presetClass")=="exit"||Attr(t,"presetClass")=="path")){
+                try { AddEffect(n); }
+                catch(InvalidDataException) { Flatten(); break; }
+                if(effects.Count>256) { Flatten(); break; }
+            }
+
+        }
+        static string Effect(string kind,string dir) {
+            string key=kind.ToLowerInvariant();
+            if(key.StartsWith("blinds")) return dir=="vert"||key.Contains("vertical")?"vertical":"horizontal";
+            if(key.StartsWith("barn")||key=="split") return dir=="horz"||key.Contains("horizontal")?"barny":"barnx";
+            if(key.StartsWith("wipe")) return dir=="u"||key.Contains("up")?"wipeup":dir=="l"||key.Contains("left")?"wipeleft":dir=="r"||key.Contains("right")?"wiperight":"wipedown";
+            if(key.StartsWith("wheel"))return "wheel";
+            if(key=="newsflash")return "spin";
+            if(key=="dissolve") return "dissolve";
+            if(key=="push" || key=="cover") return dir=="r"?"left":dir=="u"?"bottom":dir=="d"?"top":"right";
+            return key=="fade"?"fade":"cut";
+        }
+        public void Render(int index) {
+            currentPage=index;
+            var slide=Xml(path);
+            var links=Links(path);
+            var layout=Parent(links,"ppt/slideLayouts/");
+            var master=Parent(layout.links,"ppt/slideMasters/");
+            colorMap=slide.Descendants(A+"overrideClrMapping").FirstOrDefault()??layout.xml.Descendants(A+"overrideClrMapping").FirstOrDefault()??master.xml.Element(P+"clrMap");
+            SelectTheme(master.links.Values.FirstOrDefault(s=>s.StartsWith("ppt/theme/theme"))??"ppt/theme/theme1.xml");
+            masterSlide=master.xml;
+            masterStyles=master.xml.Element(P+"txStyles");
+            var tree=slide.Descendants(P+"spTree").First();
+            var backgroundLinks=links;
+            var bg=slide.Descendants(P+"bgPr").FirstOrDefault();
+            if(bg==null){bg=layout.xml.Descendants(P+"bgPr").FirstOrDefault();backgroundLinks=layout.links;}
+            if(bg==null){bg=master.xml.Descendants(P+"bgPr").FirstOrDefault();backgroundLinks=master.links;}
+            using(var bitmap=new Bitmap(width,height,PixelFormat.Format24bppRgb))
+            using(var g=Graphics.FromImage(bitmap)){
+                Quality(g);
+                var show=new Dictionary<string,int>(initial);
+                for(int step=0;step<effects.Count;step++){
+                    foreach(var change in changes.Where(c=>c.step==step))
+                        foreach(string key in change.Keys()) show[key]=change.visible?0:1;
+                    g.Clear(Paint(Child(bg,A+"solidFill"),Color.White));
+                    try { if(Child(bg,A+"gradFill")!=null){
+                        var canvas=new RectangleF(0,0,width,height);
+                        using(var brush=FillBrush(bg,canvas,Color.White)) g.FillRectangle(brush,canvas);
+                    }
+                    } catch(ArgumentException) { Warn(); }
+                    if(Child(bg,A+"blipFill")!=null) Picture(g,bg,backgroundLinks,new RectangleF(0,0,width,height));
+                    if(Attr(slide,"showMasterSp")!="0"){
+                        if(Attr(layout.xml,"showMasterSp")!="0") master.Decorate(g);
+                        layout.Decorate(g);
+                    }
+                    var file=Path.Combine(dir,index+(step==0?"":"-"+step)+".png");
+                    if(step>0) {
+                        try { Layers(file,step,tree,links,layout.xml,show,bitmap); }
+                        catch(Exception) { Warn(); }
+                    }
+                    foreach(var move in changes.Where(c=>c.step==step && c.route!=null)){
+                        var end=move.route.Last();
+                        int dx,dy;
+                        show.TryGetValue(move.id+":x",out dx);
+                        show.TryGetValue(move.id+":y",out dy);
+                        show[move.id+":x"]=dx+(int)Math.Round(end.X);
+                        show[move.id+":y"]=dy+(int)Math.Round(end.Y);
+                    }
+                    foreach(var shape in tree.Elements().Where(IsDrawable))
+                        Draw(g,shape,links,layout.xml,show,step,0);
+                    bitmap.Save(file+".tmp",ImageFormat.Png);
+                    File.Move(file+".tmp",file);
+                    renderedBytes+=new FileInfo(file).Length;
+                    if(renderedBytes>2147483648L) throw new InvalidDataException("Rendered slides exceed 2 GiB");
+                    if(index==0 && step==0) File.Move(Path.Combine(dir,"count.tmp"),Path.Combine(dir,"count"));
+                }
+            }
+        }
+    }
+    // Load framework dependencies while the operator selects a file.
+    // No presentation is opened until the parent sends its UTF-8 path.
+    static void WarmUp() {
+        using(var image=new Bitmap(8,8))
+        using(var g=Graphics.FromImage(image)){
+            Text(g,XElement.Parse("<body xmlns:a='"+A+"'><a:p><a:r><a:t>A</a:t></a:r></a:p></body>"),new RectangleF(0,0,8,8),false);
+        }
+        var flags=System.Reflection.BindingFlags.NonPublic|System.Reflection.BindingFlags.Public|System.Reflection.BindingFlags.Static|System.Reflection.BindingFlags.Instance|System.Reflection.BindingFlags.DeclaredOnly;
+        foreach(var type in new[]{typeof(Presentation),typeof(Page),typeof(Template)})
+            foreach(var method in type.GetMethods(flags))
+                if(!method.ContainsGenericParameters) System.Runtime.CompilerServices.RuntimeHelpers.PrepareMethod(method.MethodHandle);
+    }
+    static int Main() {
+        try{
+            dir=Environment.GetEnvironmentVariable("VR_DIR");
+            string path=Environment.GetEnvironmentVariable("VR_FILE");
+            if(Environment.GetEnvironmentVariable("VR_STANDBY")=="1"){
+                WarmUp();
+                using(var input=new StreamReader(Console.OpenStandardInput(),System.Text.Encoding.UTF8)) path=input.ReadLine();
+                if(String.IsNullOrEmpty(path)) return 0;
+            }
+            using(var source=new FileStream(path,FileMode.Open,FileAccess.Read,FileShare.ReadWrite|FileShare.Delete))
+            using(zip=new ZipArchive(source,ZipArchiveMode.Read)){
+                if(zip.GetEntry("ppt/presentation.xml")==null)
+                    throw new InvalidDataException("Unsupported presentation package. Export to PPTX or PDF.");
+                var pres=Xml("ppt/presentation.xml");
+                var sz=pres.Element(P+"sldSz");
+                int w=Num(sz,"cx"),h=Num(sz,"cy");
+                if(w<100000 || h<100000) throw new InvalidDataException("Invalid slide dimensions");
+                scale=1600f/Math.Max(w,h);
+                width=(int)Math.Round(w*scale);height=(int)Math.Round(h*scale);
+                defaults=pres.Element(P+"defaultTextStyle");
+                var links=Links("ppt/presentation.xml");
+                var slides=pres.Element(P+"sldIdLst").Elements(P+"sldId").Select(s=>links[Attr(s,R+"id")]).ToArray();
+                if(slides.Length==0 || slides.Length>10000) throw new InvalidDataException("Invalid slide count");
+                int remaining=10000-slides.Length;
+                var pages=slides.Select((s,i)=>{
+                    var page=new Page(s,i);
+                    if(page.effects.Count-1>remaining)page.Flatten();
+                    remaining-=page.effects.Count-1;
+                    return page;
+                }).ToArray();
+                File.WriteAllLines(Path.Combine(dir,"effects"),pages.Select(p=>String.Join(",",p.effects)));
+                File.WriteAllText(Path.Combine(dir,"count.tmp"),pages.Length.ToString());
+                for(int i=0;i<pages.Length;i++) pages[i].Render(i);
+            }
+            return 0;
+        }catch(Exception ex){Console.Error.WriteLine(ex.Message);return 1;}
+    }
+}

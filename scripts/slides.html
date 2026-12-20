@@ -1,0 +1,50 @@
+<!doctype html><meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; base-uri 'none'; form-action 'none'; img-src data:; font-src data:; style-src 'unsafe-inline'; script-src 'nonce-__NONCE__'">
+<script nonce="__NONCE__">
+addEventListener('DOMContentLoaded', () => {
+  // Parse inside an inert template. Never navigate to the supplied document.
+  const template = document.createElement('template');
+  template.innerHTML = new TextDecoder().decode(Uint8Array.from(atob('__DATA__'), c => c.charCodeAt(0)));
+  const root = template.content;
+  root.querySelectorAll('meta,base,script,object,embed,iframe,frame,link,form,audio,video,foreignObject,animate,set').forEach(e=>e.remove());
+  for (const e of root.querySelectorAll('*')) {
+    for (const a of [...e.attributes]) {
+      if (/^on|^(srcset|action|formaction|ping)$/i.test(a.name) ||
+          (/^(src|href|xlink:href)$/i.test(a.name) && !/^(data:image\/|#)/i.test(a.value))) e.removeAttribute(a.name);
+    }
+  }
+  root.querySelectorAll('style').forEach(s=>document.head.append(s));
+  const css=document.createElement('style');
+  css.textContent=`
+    @page { size: 1280px 720px; margin:0 }
+    html,body { margin:0!important;padding:0!important;width:1280px!important;height:auto!important;overflow:visible!important;display:block!important;transform:none!important }
+    * { animation:none!important;transition:none!important;print-color-adjust:exact!important;-webkit-print-color-adjust:exact!important }
+    [data-vrust-frame] {display:block!important; position:relative!important; inset:auto!important; width:1280px!important;height:720px!important;overflow:hidden!important;break-inside:avoid!important;break-after:page!important}
+    [data-vrust-frame]:last-child {break-after:auto!important}
+    [data-vrust-slide] {box-sizing:border-box!important;position:relative!important;inset:auto!important;transform:none!important;opacity:1!important;visibility:visible!important;width:1280px!important;height:720px!important;min-height:0!important;margin:0!important;break-after:auto!important}
+    .fragment,.reveal {opacity:1!important;visibility:visible!important}
+  `;
+  document.head.append(css);
+  let pages=[];
+  for (const selector of ['.reveal .slides section','.slide','[data-slide]','section','.page']) {
+    pages=[...root.querySelectorAll(selector)].filter(e=>!e.querySelector(selector));
+    if (pages.length) break;
+  }
+  if (!pages.length) {
+    const single=document.createElement('div');
+    single.append(root);
+    pages=[single];
+  }
+  for (const slide of pages) {
+    const frame=document.createElement('div');
+    frame.setAttribute('data-vrust-frame','');
+    slide.setAttribute('data-vrust-slide','');
+    slide.hidden=false;
+    slide.classList.add('active','present');
+    slide.classList.remove('past','future','hidden');
+    frame.append(slide);
+    document.body.append(frame);
+    if (getComputedStyle(slide).display==='none') slide.style.setProperty('display','block','important');
+  }
+});
+</script><body></body>

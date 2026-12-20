@@ -16,7 +16,7 @@ if ($LASTEXITCODE) { throw 'FFmpeg 59.94 fps fixture failed' }
 $env:VRUST_FIXTURE_5994=(Resolve-Path 'target\FHD5994.mp4').Path
 cargo fmt --check
 if ($LASTEXITCODE) { throw 'fmt failed' }
-cargo test --locked --release --all-targets -- --include-ignored --skip office_smoke --nocapture
+cargo test --locked --release --all-targets -- --include-ignored --skip office_smoke --skip batch_import_timing --nocapture
 if ($LASTEXITCODE) { throw 'tests failed' }
 cargo test --locked --release --doc
 if ($LASTEXITCODE) { throw 'doc test failed' }

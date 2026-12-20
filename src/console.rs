@@ -58,7 +58,7 @@ impl Console {
         let r = self.stage_frame().paint(p, self.studio.canvas(r));
         let d = &self.decks[1];
         let title = &self.src(d.id).caption;
-        let Some(current) = &d.frame else { return };
+        let Some(current) = d.picture() else { return };
         if let Some(t) = &self.transition {
             let progress = t.start.elapsed().as_secs_f32() * 1000. / t.ms as f32;
             let (a, b, c) = v_rust::layers(t.fx, progress);
@@ -71,7 +71,7 @@ impl Console {
             d.fit
                 .paint(p, r, current, title, 1., self.studio.relative(d.size));
             if self.manual > 0.
-                && let Some(f) = &self.decks[0].frame
+                && let Some(f) = self.decks[0].picture()
             {
                 self.decks[0].fit.paint(
                     p,
@@ -150,13 +150,55 @@ impl Console {
         {
             // Office owns the real position, including animation steps.
             format!(
-                "{} / {} {}",
+                "{} / {} {}{}",
                 host.page,
                 host.total.max(1),
-                crate::text::cn_native(self.prefs.lang)
+                crate::text::cn_native(self.prefs.lang),
+                host.clicks
+                    .map_or_else(String::new, |(step, count)| format!(
+                        " · {} {step}/{count}",
+                        crate::text::tr("点击", "Click")
+                    ))
             )
+        } else if let Some(h) = &d.html {
+            let status = if h.failed {
+                crate::text::tr("已停止", "Stopped")
+            } else if h.texture.is_none() {
+                crate::text::tr("启动中", "Starting")
+            } else {
+                crate::text::tr("动态 1080p", "Live 1080p")
+            };
+            format!("HTML · {status}  {} / {}", d.page + 1, h.count)
+        } else if d.office_frame.is_some() {
+            crate::text::tr("放映已停 · 保持末帧", "Office stopped · held").into()
         } else if let Some(pages) = &s.pages {
-            format!("{} / {}", d.page + 1, pages.count)
+            let (click, steps) = pages.clicks(d.page, d.step);
+            let mut label = format!("{} / {}", d.page + 1, pages.count);
+            if s.path
+                .as_ref()
+                .and_then(|p| p.extension())
+                .is_some_and(|e| e.eq_ignore_ascii_case("key"))
+            {
+                label.push_str(crate::text::tr(
+                    " · Keynote 静态预览",
+                    " · Keynote PDF preview",
+                ));
+            } else if s.path.as_deref().is_some_and(crate::html::supported) {
+                label.push_str(crate::text::tr(" · HTML 静态", " · Static HTML"));
+            } else if !pages.effects.is_empty() && pages.partial(d.page) {
+                label.push_str(crate::text::tr(" · 部分内容已降级", " · Partial rendering"));
+            } else if !pages.effects.is_empty() {
+                label.push_str(crate::text::tr(" · 内置预览版", " · Built-in beta"));
+            }
+            if steps > 0 {
+                label.push_str(&format!(
+                    " · {} {}/{}",
+                    crate::text::tr("点击", "Click"),
+                    click,
+                    steps
+                ));
+            }
+            label
         } else if s.camera {
             crate::text::tr("摄像机", "CAM").into()
         } else if empty {
@@ -194,7 +236,7 @@ impl Console {
         let video = self.studio.canvas(screen.shrink(9.));
         if i == 1 {
             self.program(ui.painter(), video);
-        } else if let Some(tex) = &d.frame {
+        } else if let Some(tex) = d.picture() {
             fill(ui, video, 0, BLACK);
             d.fit.paint(
                 ui.painter(),
@@ -211,13 +253,20 @@ impl Console {
         if empty {
             return;
         }
-        let pages = s.pages.as_ref().map(|p| p.count);
+        let pages = s
+            .pages
+            .as_ref()
+            .map(|p| d.html.as_ref().map_or(p.count, |h| h.count));
         let label = s.label(self.prefs.lang);
         // Anything with a duration gets a rail: clips, music and audio all
         // scrub, and the preview side seeks deck 0 the same way program does.
         if s.length > 0. || pages.is_some() {
             let total = pages.map_or(len, |n| n.saturating_sub(1) as f64);
-            let current = if pages.is_some() { d.page as f64 } else { pos };
+            let current = if pages.is_some() {
+                self.document_cursor(i) as f64
+            } else {
+                pos
+            };
             let rail = rect(x + 14., y + 10., w - 28., 3.);
             let enabled = total > 0. && (i == 0 || !self.bus.locked());
             if let Some(to) = scrub(
@@ -528,10 +577,10 @@ impl Console {
             });
         }
         let mut pin = |d: &mut crate::Deck, alpha, clip, corner: Option<usize>| {
-            if let Some(tex) = &d.frame {
+            if let Some(tex) = d.picture().cloned() {
                 d.pinned = true;
                 layers.push(Layer {
-                    tex: tex.clone(),
+                    tex,
                     caption: self
                         .sources
                         .iter()
@@ -561,5 +610,125 @@ impl Console {
             aspect: view.aspect_ratio(),
             layers,
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn painted(ctx: &Context, app: &Console) -> Vec<(TextureId, Rect)> {
+        let out = ctx.run(RawInput::default(), |ctx| {
+            app.program(
+                &ctx.layer_painter(LayerId::background()),
+                Rect::from_min_size(Pos2::ZERO, vec2(960., 540.)),
+            );
+        });
+        out.shapes
+            .into_iter()
+            .filter_map(|s| match s.shape {
+                Shape::Mesh(m) => Some((m.texture_id, s.clip_rect)),
+                _ => None,
+            })
+            .collect()
+    }
+    #[test]
+    #[ignore = "interactive Office import, capture, TAKE and release"]
+    fn office_smoke_program() {
+        use std::time::{Duration, Instant};
+        let ctx = Context::default();
+        let _ = ctx.run(
+            RawInput {
+                max_texture_side: Some(8192),
+                ..Default::default()
+            },
+            |_| {},
+        );
+        let mut app = Console::new(&ctx);
+        app.enqueue(vec![
+            std::env::var("VRUST_ANIMATION_FIXTURE").unwrap().into(),
+        ]);
+        let wait = |app: &mut Console, check: fn(&Console) -> bool| {
+            let start = Instant::now();
+            while !check(app) {
+                app.events(&ctx);
+                app.poll_pages(&ctx);
+                app.tick(&ctx);
+                assert!(
+                    start.elapsed().as_secs() < 24,
+                    "{} {:?}",
+                    app.note,
+                    app.office_label()
+                );
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        };
+        wait(&mut app, |a| a.jobs.busy == 0);
+        assert!(app.is_deck(5), "{}", app.note);
+        app.src(5).pages.as_ref().unwrap().wait_render().unwrap();
+        app.cue(5);
+        app.jump(0, 1, &ctx);
+        wait(&mut app, |a| a.decks[0].page == 1);
+        app.output = true;
+        app.toggle_slides(true);
+        assert!(app.slides.is_none());
+        app.output = false;
+        app.toggle_slides(true);
+        assert!(app.slides.is_some() && !app.ready());
+        wait(&mut app, |a| {
+            a.ready() && a.slides.as_ref().is_some_and(|h| h.clicks == Some((0, 2)))
+        });
+        let capture = app.decks[0].office_frame.as_ref().unwrap().id();
+        app.take(v_rust::Fx::Cut);
+        assert_eq!(app.bus.program, 5);
+        assert!(painted(&ctx, &app).iter().any(|t| t.0 == capture));
+        app.bus.freeze();
+        app.pin_program();
+        app.step_forward(1, &ctx);
+        wait(&mut app, |a| {
+            a.slides.as_ref().is_some_and(|h| h.clicks == Some((1, 2))) && !a.decks[1].pinned
+        });
+        assert!(painted(&ctx, &app).iter().any(|t| t.0 == capture));
+        app.bus.freeze();
+        assert_ne!(app.decks[1].picture().unwrap().id(), capture);
+        app.bus.black();
+        assert!(painted(&ctx, &app).is_empty());
+        app.stop_office();
+        wait(&mut app, |a| a.slides.is_none());
+        assert!(!app.office_alarm && app.decks[1].office_frame.is_some());
+    }
+
+    #[test]
+    fn capture_stage_freeze_black_and_transition() {
+        let ctx = Context::default();
+        let mut app = Console::new(&ctx);
+        app.toggle_plates();
+        app.cue(1);
+        app.hall.split = true;
+        app.hall.posters = [Some(2), Some(3)];
+        let texture =
+            |v| crate::media::texture(&ctx, ColorImage::new([16, 9], Color32::from_gray(v)));
+        let a = texture(100);
+        let b = texture(180);
+        app.decks[0].office_frame = Some(a.clone());
+        app.take(v_rust::Fx::Cut);
+        let layers = painted(&ctx, &app);
+        assert_eq!(layers.len(), 3);
+        let area = layers.iter().find(|(id, _)| *id == a.id()).unwrap().1;
+        assert!((area.width() - 640.).abs() < 1.);
+        app.bus.freeze();
+        app.pin_program();
+        app.decks[1].office_frame = Some(b.clone());
+        assert_eq!(painted(&ctx, &app), layers);
+        app.bus.black();
+        assert!(painted(&ctx, &app).is_empty());
+        app.bus.black();
+        app.bus.freeze();
+        assert!(painted(&ctx, &app).iter().any(|(id, _)| *id == b.id()));
+        app.last_take = None;
+        app.cue(4);
+        app.take(v_rust::Fx::Fade);
+        assert_eq!(app.transition.as_ref().unwrap().old.id(), b.id());
+        app.emergency();
+        assert!(painted(&ctx, &app).is_empty());
     }
 }

@@ -13,10 +13,21 @@
 #
 # Environment:
 #   VR_FILE         absolute path of the .ppt/.pptx/.ppsx
-#   VR_SCREEN       optional 1-based display index to run the show on
+#   VR_SCREEN       optional Windows display device name to run the show on
 $ErrorActionPreference = 'Stop'
 $file = $env:VR_FILE
 if (-not $file -or -not (Test-Path -LiteralPath $file)) { Write-Output 'error missing-file'; exit 1 }
+
+[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+function Get-ClickProgress($view) {
+    # Older Office-compatible hosts may not expose the animation timeline.
+    try {
+        $index = $view.GetClickIndex()
+        $count = $view.GetClickCount()
+        if ($count -gt 0 -and $index -ge 0 -and $index -le $count) { return "$index $count" }
+    } catch {}
+    return ''
+}
 
 $app = $null
 $hosts = @('PowerPoint.Application', 'KWPP.Application', 'WPP.Application')
@@ -43,24 +54,137 @@ try {
     if ($env:VR_SCREEN) {
         Add-Type -AssemblyName System.Windows.Forms
         $screens = [System.Windows.Forms.Screen]::AllScreens
-        $n = [int]$env:VR_SCREEN
-        if ($n -lt 1 -or $n -gt $screens.Length) { throw 'Invalid target display' }
-        $target = $screens[$n - 1]
-        Add-Type -TypeDefinition @'
+        if ($env:VR_CAPTURE) { $target = [System.Windows.Forms.Screen]::PrimaryScreen }
+        else {
+            $target = $screens | Where-Object { !$_.Primary -and $_.DeviceName -eq $env:VR_SCREEN }
+            if (!$target) { throw 'External display unavailable' }
+        }
+        Add-Type -ReferencedAssemblies System.Drawing -TypeDefinition @'
 using System;
 using System.Runtime.InteropServices;
+using System.Drawing;
+using System.Drawing.Imaging;
+using System.Threading;
 public static class StagePlacement {
+    [DllImport("user32.dll")] static extern bool PrintWindow(IntPtr window, IntPtr dc, uint flags);
+    [DllImport("user32.dll")] static extern bool GetClientRect(IntPtr window, out Rect bounds);
+    [DllImport("user32.dll")] static extern bool IsIconic(IntPtr window);
+    static volatile bool stopping;
+    public static void StopCapture() { stopping = true; }
+    public static void Capture(IntPtr window, int width, int height) {
+        uint pid;
+        GetWindowThreadProcessId(window, out pid);
+        Rect r;
+        if (pid == 0 || !GetClientRect(window, out r) || r.right < 64 || r.bottom < 64)
+            throw new Exception("Invalid presentation surface");
+        // Remove topmost priority and place the show behind the operator.
+        if (!SetWindowPos(window, new IntPtr(-2), 0,0,0,0, 19) ||
+            !SetWindowPos(window, new IntPtr(1), 0,0,0,0, 19))
+            throw new Exception("Cannot lower presentation window");
+        var worker = new Thread(delegate() {
+            try {
+                using (var pipe = Console.OpenStandardError())
+                using (var full = new Bitmap(r.right, r.bottom, PixelFormat.Format32bppRgb))
+                using (var frame = new Bitmap(width, height, PixelFormat.Format32bppRgb))
+                using (var src = Graphics.FromImage(full))
+                using (var dst = Graphics.FromImage(frame)) {
+                    double scale = Math.Min((double)r.right/width, (double)r.bottom/height);
+                    int w = (int)Math.Round(width*scale), h = (int)Math.Round(height*scale);
+                    var area = new Rectangle(0,0,width,height);
+                    var crop = new Rectangle((r.right-w)/2,(r.bottom-h)/2,w,h);
+                    var bytes = new byte[4+width*height*4];
+                    bytes[0]=86; bytes[1]=82; bytes[2]=70; bytes[3]=49;
+                    var timer = new System.Diagnostics.Stopwatch();
+                    while (!stopping) {
+                        timer.Restart();
+                        uint current;
+                        Rect now;
+                        GetWindowThreadProcessId(window, out current);
+                        if (current != pid || IsIconic(window) || !IsWindowVisible(window) ||
+                            !GetClientRect(window, out now) || now.right != r.right || now.bottom != r.bottom) return;
+                        IntPtr dc = src.GetHdc();
+                        try { if (!PrintWindow(window, dc, 3)) return; }
+                        finally { src.ReleaseHdc(dc); }
+                        dst.DrawImage(full, area, crop, GraphicsUnit.Pixel);
+                        var data = frame.LockBits(area, ImageLockMode.ReadOnly, PixelFormat.Format32bppRgb);
+                        try { Marshal.Copy(data.Scan0, bytes, 4, bytes.Length-4); }
+                        finally { frame.UnlockBits(data); }
+                        pipe.Write(bytes,0,bytes.Length);
+                        Thread.Sleep(Math.Max(1, 33-(int)timer.ElapsedMilliseconds));
+                    }
+                }
+            } catch (Exception) { /* Rust detects loss of the frame heartbeat. */ }
+        });
+        worker.IsBackground = true;
+        worker.Start();
+    }
+    delegate bool Visitor(IntPtr window, IntPtr data);
+    [DllImport("user32.dll")] static extern bool EnumWindows(Visitor visitor, IntPtr data);
+    [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr window, out uint process);
+    [DllImport("user32.dll", CharSet=CharSet.Unicode)] static extern int GetClassName(IntPtr window, System.Text.StringBuilder name, int size);
+    [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr window);
+    [StructLayout(LayoutKind.Sequential)] struct Rect { public int left, top, right, bottom; }
+    [DllImport("user32.dll")] static extern bool GetWindowRect(IntPtr window, out Rect rect);
+    public static bool FullScreen(IntPtr window, int x, int y, int width, int height) {
+        Rect r;
+        return GetWindowRect(window, out r) && Math.Abs(r.left-x)<=2 && Math.Abs(r.top-y)<=2
+            && Math.Abs(r.right-x-width)<=2 && Math.Abs(r.bottom-y-height)<=2;
+    }
+    public static IntPtr[] Shows(IntPtr owner, int wpp) {
+        uint pid;
+        GetWindowThreadProcessId(owner, out pid);
+        var result = new System.Collections.Generic.List<IntPtr>();
+        EnumWindows(delegate(IntPtr window, IntPtr data) {
+            uint current;
+            GetWindowThreadProcessId(window, out current);
+            if (wpp > 0 && current == wpp && IsWindowVisible(window)) {
+                Rect rect;
+                if (GetWindowRect(window, out rect) && rect.right > rect.left && rect.bottom > rect.top)
+                    result.Add(window);
+            } else if (pid != 0 && current == pid) {
+                var name = new System.Text.StringBuilder(256);
+                GetClassName(window, name, name.Capacity);
+                if (name.ToString() == "screenClass") result.Add(window);
+            }
+            return true;
+        }, IntPtr.Zero);
+        return result.ToArray();
+    }
     [DllImport("user32.dll", SetLastError=true)]
     public static extern bool SetWindowPos(IntPtr hwnd, IntPtr after, int x, int y, int width, int height, uint flags);
 }
 '@
+        $owner = [IntPtr]([long]$app.HWND)
+        $wpp = 0
+        if ($app.Path) {
+            $exe = Join-Path $app.Path 'wpp.exe'
+            $instances = @(Get-Process -Name wpp -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $exe })
+            if ($instances.Count -eq 1) { $wpp = $instances[0].Id }
+        }
+        $existing = [StagePlacement]::Shows($owner, $wpp)
     }
     $settings.Run() | Out-Null
     $window = $pres.SlideShowWindow
     $view = $window.View
     if ($env:VR_SCREEN) {
         $handle = [IntPtr]([long]$window.HWND)
-        if ($handle -eq [IntPtr]::Zero) { throw 'Office did not report a slide show window' }
+        # WPS can register as PowerPoint without exposing either HWND.
+        # Only consider a new, monitor-sized window of the unique matching host.
+        if ($handle -eq [IntPtr]::Zero) {
+            Start-Sleep -Milliseconds 300
+            for ($attempt = 0; $attempt -lt 20; $attempt++) {
+                $newShows = @([StagePlacement]::Shows($owner, $wpp) | Where-Object {
+                    if ($_ -in $existing) { return $false }
+                    if (!$wpp) { return $true }
+                    $bounds = [System.Windows.Forms.Screen]::FromHandle($_).Bounds
+                    return [StagePlacement]::FullScreen($_, $bounds.X, $bounds.Y, $bounds.Width, $bounds.Height)
+                })
+                if ($newShows.Count -gt 1) { throw 'Ambiguous slide show window' }
+                if ($newShows.Count -eq 1) { $handle = $newShows[0]; break }
+                Start-Sleep -Milliseconds 50
+            }
+            if ($handle -eq [IntPtr]::Zero) { throw 'Office did not report a slide show window' }
+        }
         $b = $target.Bounds
         if ([System.Windows.Forms.Screen]::FromHandle($handle).DeviceName -ne $target.DeviceName) {
             if (![StagePlacement]::SetWindowPos($handle,[IntPtr]::Zero,$b.X,$b.Y,$b.Width,$b.Height,4)) {
@@ -75,7 +199,12 @@ public static class StagePlacement {
     $total = $pres.Slides.Count
     $first = [Math]::Max(1,[Math]::Min([int]$total,[int]$env:VR_FIRST))
     if ($first -gt 1) { $view.GotoSlide($first); Start-Sleep -Milliseconds 180 }
-    Write-Output "ready $total $($view.Slide.SlideIndex)"
+    if ($view.Slide.SlideIndex -ne $first) { throw 'Office did not reach the requested slide' }
+    if ($env:VR_CAPTURE) {
+        $dims = $env:VR_CAPTURE.Split('x')
+        [StagePlacement]::Capture($handle,[int]$dims[0],[int]$dims[1])
+    }
+    Write-Output "ready $total $($view.Slide.SlideIndex) $(Get-ClickProgress $view)"
 
     while ($true) {
         $line = [Console]::In.ReadLine()
@@ -93,19 +222,21 @@ public static class StagePlacement {
             }
             $idx = 0
             try { $idx = $view.Slide.SlideIndex } catch { $idx = $view.CurrentShowPosition }
-            Write-Output "page $idx $total"
+            if (!$idx) { throw 'No active slide' }
+            Write-Output "page $idx $total $(Get-ClickProgress $view)"
         }
         catch {
+            if ($null -eq $pres.SlideShowWindow) { $view = $null; break }
             Write-Output "error $($_.Exception.Message)"
         }
     }
 }
 catch { Write-Output "error $($_.Exception.Message)" }
 finally {
-    try {
-        if ($view) { $view.Exit() }
-        if ($pres) { $pres.Close() }
-        Write-Output "stopped"
-    } catch { Write-Output "error exit-unconfirmed" }
+    if ($env:VR_CAPTURE -and ("StagePlacement" -as [type])) { [StagePlacement]::StopCapture() }
+    $closed = $true
+    try { if ($view -and $pres.SlideShowWindow) { $view.Exit() } } catch { $closed = $false }
+    try { if ($pres) { $pres.Close() } } catch { $closed = $false }
+    if ($closed) { Write-Output "stopped" } else { Write-Output "error exit-unconfirmed" }
     # Do not quit an Office instance shared with other presentations.
 }

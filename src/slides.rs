@@ -7,7 +7,7 @@
 //!
 //! This host gives what a static PNG export cannot: real animations, real
 //! transitions, embedded video and audio, and Office's own fonts. The engine
-//! keeps the静态 thumbnail for preview while Office paints the stage.
+//! can also receive the show client area over a separate binary pipe.
 use crossbeam_channel::{Receiver, bounded};
 use std::{
     io::{BufRead, BufReader, Write},
@@ -29,13 +29,71 @@ pub fn is_presentation(path: &Path) -> bool {
     )
 }
 
-/// One live slideshow, owned by the console.
+/// Latest frame with its arrival time, independent of the UI refresh rate.
+pub struct Capture {
+    frames: Receiver<(std::time::Instant, eframe::egui::ColorImage)>,
+    last: Option<std::time::Instant>,
+    waiting_since: Option<std::time::Instant>,
+}
+
+fn read_frame(
+    reader: &mut impl std::io::Read,
+    size: [usize; 2],
+    bytes: &mut [u8],
+) -> Option<eframe::egui::ColorImage> {
+    let mut tag = [0; 4];
+    reader.read_exact(&mut tag).ok()?;
+    if &tag != b"VRF1" {
+        return None;
+    }
+    reader.read_exact(bytes).ok()?;
+    for pixel in bytes.as_chunks_mut::<4>().0 {
+        pixel.swap(0, 2);
+        pixel[3] = 255;
+    }
+    Some(eframe::egui::ColorImage::from_rgba_premultiplied(
+        size, bytes,
+    ))
+}
+
+impl Capture {
+    fn start(mut pipe: std::process::ChildStderr, size: [usize; 2]) -> Self {
+        let (tx, frames) = bounded(1);
+        let discard = frames.clone();
+        thread::spawn(move || {
+            let mut bytes = vec![0; size[0] * size[1] * 4];
+            while let Some(frame) = read_frame(&mut pipe, size, &mut bytes) {
+                // Never queue a backlog behind a slow UI.
+                let _ = discard.try_recv();
+                if tx.send((std::time::Instant::now(), frame)).is_err() {
+                    break;
+                }
+            }
+        });
+        Self {
+            frames,
+            last: None,
+            waiting_since: None,
+        }
+    }
+    pub fn next_frame(&mut self) -> Option<eframe::egui::ColorImage> {
+        let (at, image) = self.frames.try_recv().ok()?;
+        self.last = Some(at);
+        self.ready().then_some(image)
+    }
+    pub fn ready(&self) -> bool {
+        self.last.is_some_and(|t| t.elapsed().as_secs() < 2)
+    }
+}
+
 pub struct Slides {
+    pub capture: Option<Capture>,
     child: Child,
     stdin: ChildStdin,
     lines: Receiver<String>,
     /// Current slide, one based.
     pub page: usize,
+    pub clicks: Option<(usize, usize)>,
     /// Slide count reported at start.
     pub total: usize,
     /// Last error or progress note from the host.
@@ -51,7 +109,14 @@ pub struct Slides {
     last_query: std::time::Instant,
     pipe_closed: bool,
     queue: std::collections::VecDeque<String>,
+    goto_target: Option<usize>,
     pub warning: Option<String>,
+}
+
+fn click_progress(mut fields: std::str::SplitWhitespace<'_>) -> Option<(usize, usize)> {
+    let step: usize = fields.next()?.parse().ok()?;
+    let count: usize = fields.next()?.parse().ok()?;
+    (count > 0 && step <= count).then_some((step, count))
 }
 
 fn powershell() -> String {
@@ -66,9 +131,10 @@ impl Slides {
     /// the caller turns into the static-export fallback.
     pub fn open(
         path: &Path,
-        screen: Option<usize>,
+        screen: Option<crate::display::Screen>,
         first_page: usize,
         repeat: bool,
+        capture_size: Option<[usize; 2]>,
         lang: crate::text::Lang,
     ) -> Result<Self, String> {
         let full = path.to_string_lossy();
@@ -80,6 +146,7 @@ impl Slides {
             "-Command",
             include_str!("../scripts/slides.ps1"),
         ])
+        .env_remove("VR_CAPTURE")
         .env_remove("VR_SCREEN")
         .env_remove("VR_LOOP")
         .env("VR_FIRST", first_page.max(1).to_string())
@@ -88,8 +155,17 @@ impl Slides {
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .creation_flags(0x08000000);
-        if let Some(n) = screen {
-            cmd.env("VR_SCREEN", n.to_string());
+        if let Some([w, h]) = capture_size {
+            cmd.env("VR_CAPTURE", format!("{w}x{h}"))
+                .env("VR_SCREEN", "1")
+                .stderr(Stdio::piped());
+        } else if let Some(n) = screen {
+            let end = n
+                .device
+                .iter()
+                .position(|v| *v == 0)
+                .unwrap_or(n.device.len());
+            cmd.env("VR_SCREEN", String::from_utf16_lossy(&n.device[..end]));
         }
         if repeat {
             cmd.env("VR_LOOP", "1");
@@ -108,10 +184,12 @@ impl Slides {
             }
         });
         Ok(Self {
+            capture: capture_size.map(|size| Capture::start(child.stderr.take().unwrap(), size)),
             child,
             stdin,
             lines,
             page: 1,
+            clicks: None,
             total: 0,
             status: String::new(),
             ended: false,
@@ -123,6 +201,7 @@ impl Slides {
             last_query: std::time::Instant::now(),
             pipe_closed: false,
             queue: Default::default(),
+            goto_target: None,
             warning: None,
         })
     }
@@ -165,9 +244,15 @@ impl Slides {
     }
     pub fn goto(&mut self, slide: usize) {
         self.queue.clear();
-        self.queue(format!("goto {}", slide.max(1)));
+        let target = slide.max(1);
+        self.queue(format!("goto {target}"));
+        self.goto_target = (!self.queue.is_empty()).then_some(target);
+    }
+    pub fn cursor_page(&self) -> usize {
+        self.goto_target.unwrap_or(self.page)
     }
     pub fn stop(&mut self) {
+        self.goto_target = None;
         self.queue.clear();
         if self.stopping.is_none() {
             self.stopping = Some(std::time::Instant::now());
@@ -199,6 +284,10 @@ impl Slides {
                 let mut it = rest.split_whitespace();
                 self.total = it.next().and_then(|v| v.parse().ok()).unwrap_or(0);
                 self.page = it.next().and_then(|v| v.parse().ok()).unwrap_or(1);
+                self.clicks = click_progress(it);
+                if let Some(capture) = &mut self.capture {
+                    capture.waiting_since = Some(std::time::Instant::now());
+                }
                 self.status = crate::text::sl_running(crate::text::Lang::Zh).into();
                 moved = true;
             } else if let Some(rest) = line.strip_prefix("page ") {
@@ -210,19 +299,42 @@ impl Slides {
                 if let Some(t) = it.next().and_then(|v| v.parse().ok()) {
                     self.total = t;
                 }
+                self.clicks = click_progress(it);
                 moved = true;
             } else if let Some(rest) = line.strip_prefix("error ") {
                 self.status = rest.to_owned();
                 self.warning = Some(rest.to_owned());
+                self.goto_target = None;
                 self.probe = None;
                 self.queue.clear();
             }
+        }
+        if let Some(c) = &self.capture
+            && self.total > 0
+            && self.stopping.is_none()
+            && c.last.map_or_else(
+                || c.waiting_since.is_some_and(|t| t.elapsed().as_secs() >= 5),
+                |t| t.elapsed().as_secs() >= 2,
+            )
+        {
+            self.warning = Some(
+                crate::text::tr("捕获中断，请检查节目画面", "Capture lost, check program").into(),
+            );
+            self.stop();
         }
         if self.total == 0 && self.started.elapsed().as_secs() > 20 {
             self.stop();
         }
         if self.stale() {
+            self.goto_target = None;
             self.queue.clear();
+        }
+        // A delayed response to a prior command must not undo a newer seek.
+        if let Some(target) = self.goto_target
+            && !self.queue.front().is_some_and(|c| c.starts_with("goto "))
+            && (self.page == target || self.last_cmd.elapsed().as_secs() >= 2)
+        {
+            self.goto_target = None;
         }
         if self.total > 0
             && !self.pipe_closed
@@ -233,6 +345,9 @@ impl Slides {
         {
             self.last_cmd = std::time::Instant::now();
             self.probe = Some(self.last_cmd);
+            if !line.starts_with("goto ") {
+                self.goto_target = None;
+            }
             self.send(&line);
             moved = true;
         }
@@ -268,6 +383,148 @@ impl Drop for Slides {
 #[cfg(test)]
 mod tests {
     use super::is_presentation;
+    #[test]
+    fn stale_frame_cannot_rearm_capture() {
+        let (tx, frames) = crossbeam_channel::bounded(1);
+        let mut capture = super::Capture {
+            frames,
+            last: None,
+            waiting_since: None,
+        };
+        let stale = std::time::Instant::now() - std::time::Duration::from_secs(3);
+        tx.send((
+            stale,
+            eframe::egui::ColorImage::new([1, 1], eframe::egui::Color32::BLACK),
+        ))
+        .unwrap();
+        assert!(capture.next_frame().is_none() && !capture.ready());
+    }
+
+    #[test]
+    fn frame_pipe_checks_header_length_and_bgra() {
+        let mut buf = [0; 4];
+        let read = |mut input: &[u8], buf: &mut [u8]| super::read_frame(&mut input, [1, 1], buf);
+        assert!(read(b"bad!abcd", &mut buf).is_none());
+        assert!(read(b"VRF1abc", &mut buf).is_none());
+        assert_eq!(
+            read(b"VRF1abcd", &mut buf).unwrap().pixels[0].to_array(),
+            [99, 98, 97, 255]
+        );
+    }
+
+    #[test]
+    #[ignore = "interactive WPS or PowerPoint with animation fixture"]
+    fn office_smoke_capture() {
+        let path = std::env::var("VRUST_ANIMATION_FIXTURE").unwrap();
+        let mut host = super::Slides::open(
+            Path::new(&path),
+            None,
+            2,
+            false,
+            Some([960, 540]),
+            crate::text::Lang::Zh,
+        )
+        .unwrap();
+        wait(&mut host, |h| h.clicks == Some((0, 2)));
+        fn frame(host: &mut super::Slides) -> eframe::egui::ColorImage {
+            let start = std::time::Instant::now();
+            loop {
+                host.poll();
+                assert!(
+                    start.elapsed().as_secs() < 5 && !host.ended,
+                    "{} {:?}",
+                    host.status,
+                    host.warning
+                );
+                if let Some(f) = host.capture.as_mut().unwrap().next_frame()
+                    && start.elapsed().as_millis() > 500
+                {
+                    return f;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+        }
+        let before = frame(&mut host);
+        host.next();
+        wait(&mut host, |h| h.clicks == Some((1, 2)));
+        let after = frame(&mut host);
+        host.next();
+        wait(&mut host, |h| h.clicks == Some((2, 2)));
+        let last = frame(&mut host);
+        host.stop();
+        wait(&mut host, |h| h.ended && h.confirmed);
+        let dark =
+            |img: &eframe::egui::ColorImage| img.pixels.iter().filter(|p| p.r() < 100).count();
+        eprintln!(
+            "dark pixels {} {} {}",
+            dark(&before),
+            dark(&after),
+            dark(&last)
+        );
+        assert!(
+            dark(&before) > 50
+                && dark(&after) > dark(&before) + 50
+                && dark(&last) > dark(&after) + 50
+        );
+    }
+
+    #[test]
+    fn animation_progress_is_optional_and_bounded() {
+        let parse = |s: &str| super::click_progress(s.split_whitespace());
+        assert_eq!(parse("0 2"), Some((0, 2)));
+        assert_eq!(parse("2 2"), Some((2, 2)));
+        for bad in ["", "0 0", "-1 2", "3 2", "1", "x 5"] {
+            assert_eq!(parse(bad), None);
+        }
+    }
+
+    fn wait(h: &mut super::Slides, check: impl Fn(&super::Slides) -> bool) {
+        let start = std::time::Instant::now();
+        while start.elapsed().as_secs() < 15 {
+            h.poll();
+            if h.ended && !check(h) {
+                break;
+            }
+            if check(h) {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        panic!(
+            "office page {} total {} confirmed {} status {}",
+            h.page, h.total, h.confirmed, h.status
+        )
+    }
+
+    #[test]
+    #[ignore = "interactive PowerPoint, slide 2 must have two on-click effects"]
+    fn office_smoke_animation() {
+        let path = std::env::var("VRUST_ANIMATION_FIXTURE").unwrap();
+        let mut host = super::Slides::open(
+            Path::new(&path),
+            Some(
+                crate::display::scan_screens()
+                    .into_iter()
+                    .find(|s| !s.primary)
+                    .expect("external test screen"),
+            ),
+            2,
+            false,
+            None,
+            crate::text::Lang::Zh,
+        )
+        .unwrap();
+        wait(&mut host, |h| h.page == 2 && h.clicks == Some((0, 2)));
+        host.next();
+        host.next();
+        wait(&mut host, |h| h.page == 2 && h.clicks == Some((1, 2)));
+        wait(&mut host, |h| h.page == 2 && h.clicks == Some((2, 2)));
+        host.next();
+        wait(&mut host, |h| h.page == 3 && h.clicks.is_none());
+        host.stop();
+        wait(&mut host, |h| h.ended && h.confirmed);
+    }
+
     // Requires an isolated Office session and a static 3-slide fixture.
     #[test]
     #[ignore = "interactive desktop, set VRUST_OFFICE_FIXTURE explicitly"]
@@ -279,23 +536,10 @@ mod tests {
             None,
             1,
             false,
+            None,
             crate::text::Lang::Zh,
         )
         .unwrap();
-        fn wait(h: &mut super::Slides, check: impl Fn(&super::Slides) -> bool) {
-            let start = std::time::Instant::now();
-            while start.elapsed().as_secs() < 15 {
-                h.poll();
-                if check(h) {
-                    return;
-                }
-                std::thread::sleep(std::time::Duration::from_millis(50));
-            }
-            panic!(
-                "office page {} total {} confirmed {} status {}",
-                h.page, h.total, h.confirmed, h.status
-            )
-        }
         wait(&mut host, |h| h.total == 3);
         std::thread::sleep(std::time::Duration::from_millis(750));
         host.next();
@@ -304,8 +548,11 @@ mod tests {
         host.prev();
         wait(&mut host, |h| h.page == 1);
         std::thread::sleep(std::time::Duration::from_millis(1200));
+        host.goto(2);
         host.goto(3);
+        assert_eq!(host.cursor_page(), 3);
         wait(&mut host, |h| h.page == 3);
+        assert_eq!(host.goto_target, None);
         host.stop();
         wait(&mut host, |h| h.ended && h.confirmed);
     }

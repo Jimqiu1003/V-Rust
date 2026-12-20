@@ -72,7 +72,6 @@ impl Console {
                         serde_json::from_str(r#"{"height":0.53,"mix":0.27,"split":0.42}"#).unwrap();
                     self.input_action(4, crate::controls::Action::Overlay(3));
                 }
-                self.output = true;
                 if std::env::var_os("VRUST_RECORD_CHECK").is_some() {
                     self.start_encoder(Some("check.mp4".into()));
                 } else if std::env::var_os("VRUST_LOCAL_CHECK").is_some() {

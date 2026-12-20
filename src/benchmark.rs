@@ -259,7 +259,6 @@ impl Console {
                             .as_ref()
                             .map(|r| r.cfg.record.clone())
                             .unwrap_or_default();
-                        self.show_output_here();
                         self.start_encoder(Some(record));
                         self.note = crate::text::tr(
                             "性能测试运行中：正在测量当前设置…",

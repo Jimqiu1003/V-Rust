@@ -55,6 +55,7 @@ impl Console {
                                     crate::text::menu_screens(lang),
                                     crate::text::menu_record(lang),
                                     crate::text::menu_show_output(lang),
+                                    crate::text::tr("PPT 捕获合成 / 停止", "PPT capture / stop"),
                                     crate::text::tr("Office 直出 / 停止", "Office direct / stop"),
                                 ],
                                 4 => vec![
@@ -97,15 +98,18 @@ impl Console {
                                         (2, 1) => self.dialog = Dialog::Title,
                                         (3, 2) => {
                                             if !self.output {
-                                                self.arm_output();
+                                                self.open_display(None);
                                             }
-                                            self.output = true;
                                         }
-                                        (3, 3) => {
+                                        (3, 3 | 4) => {
                                             if self.slides.is_some() {
                                                 self.stop_office();
                                             } else if !self.bus.locked() {
-                                                self.dialog = Dialog::Office;
+                                                self.dialog = if j == 3 {
+                                                    Dialog::OfficeCapture
+                                                } else {
+                                                    Dialog::Office
+                                                };
                                             }
                                         }
                                         (4, 4..=6) => self.preset(j - 4),
@@ -300,16 +304,7 @@ impl Console {
             } else if self.output {
                 self.close_output();
             } else {
-                // One press puts the picture on a screen and fills it, the way
-                // vMix's 显示输出 does. Detail lives behind the arrow.
-                match crate::display::preferred_screen(&self.studio.screens) {
-                    Some(screen) => self.show_output_on(screen.bounds),
-                    None => {
-                        // Nothing enumerated yet: go fullscreen on the display
-                        // the window is already on.
-                        self.show_output_here();
-                    }
-                }
+                self.open_display(None);
             }
         }
         let arrow = rect(ox + width - 24., 1., 24., 32.);
@@ -342,8 +337,7 @@ impl Console {
                 {
                     self.controls.preview_out = pv;
                     if !self.output {
-                        self.arm_output();
-                        self.output = true;
+                        self.open_display(None);
                     }
                 }
             }
@@ -360,10 +354,10 @@ impl Console {
                 .clicked()
             {
                 if !self.output {
-                    self.arm_output();
-                    self.output = true;
+                    self.open_display(None);
+                } else {
+                    self.full = !self.full;
                 }
-                self.full = !self.full;
             }
             if ui
                 .add_enabled(free, Button::new(crate::text::out_refresh(self.prefs.lang)))
@@ -377,10 +371,11 @@ impl Console {
                 });
             }
             let mut chosen_screen = None;
+            let control = stage_window::control(self.control_hwnd);
             for (index, screen) in self.studio.screens.iter().enumerate() {
                 if ui
                     .add_enabled(
-                        free,
+                        free && screen.external(control),
                         Button::new(crate::text::display_row(
                             self.prefs.lang,
                             index + 1,
@@ -390,12 +385,11 @@ impl Console {
                     )
                     .clicked()
                 {
-                    chosen_screen = Some(screen.bounds);
+                    chosen_screen = Some(*screen);
                 }
             }
             if let Some(bounds) = chosen_screen {
-                self.full = false;
-                self.show_output_on(bounds);
+                self.open_display(Some(bounds));
             }
             if ui
                 .button(crate::text::out_picture(self.prefs.lang))
@@ -413,7 +407,9 @@ impl Console {
                 .on_hover_text(crate::text::out_identify_hint(self.prefs.lang))
                 .clicked()
             {
-                self.output = true;
+                if !self.output && !self.open_display(None) {
+                    return;
+                }
                 if self.identify {
                     self.identify = false;
                     self.armed = true;
@@ -506,7 +502,7 @@ impl Console {
         if !self.output {
             return crate::text::out_closed(self.prefs.lang).into();
         }
-        if self.office_alarm || self.slides.is_some() {
+        if self.office_alarm || self.slides.as_ref().is_some_and(|h| h.capture.is_none()) {
             return tr("核查 Office", "Check Office").into();
         }
         if stage.x <= 0. {

@@ -364,6 +364,9 @@ impl Console {
                 if self.bus.preview != id {
                     self.cue(id);
                 }
+                if matches!(self.dialog, crate::Dialog::Html(_)) {
+                    return;
+                }
                 self.preview_start(self.controls.repeat.contains(&id));
                 if self.ready() {
                     self.take(fx);
@@ -438,6 +441,7 @@ impl Console {
                 {
                     deck.frame = d.frame.clone();
                     deck.page = d.page;
+                    deck.step = d.step;
                     deck.size = d.size;
                 }
                 deck.repeat = self.controls.repeat.contains(&id);
@@ -528,7 +532,7 @@ impl Console {
                     .frame(Frame::NONE.fill(BLACK))
                     .show(out, |ui| {
                         if !self.bus.locked()
-                            && let Some(tex) = &d.frame
+                            && let Some(tex) = d.picture()
                         {
                             d.fit.paint(
                                 ui.painter(),

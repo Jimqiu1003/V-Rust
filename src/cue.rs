@@ -190,6 +190,14 @@ impl crate::Console {
         };
         let before = self.sheet.armed;
         if let Some(id) = c.source {
+            if self.slides.as_ref().is_some_and(|h| h.capture.is_some()) {
+                self.note = crate::text::tr(
+                    "PPT 合成中，请手动切换或停止捕获后使用节目单",
+                    "Use manual TAKE or stop PPT capture before cue GO",
+                )
+                .into();
+                return;
+            }
             if !self.available_input(id)
                 || self.src(id).kind == crate::Kind::Music
                 || self.slides.is_some()

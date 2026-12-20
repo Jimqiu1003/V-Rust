@@ -210,6 +210,7 @@ impl Console {
         fill(ui, r, 0, WELL);
         fill(ui, rect(x, y, w, 36.), 0, PANEL);
         rule(ui, x, y + 35., w, 1.);
+        self.jobs.visible_pending.clear();
         self.pool_tools(ui, r);
         if self.sheet_view {
             self.sheet_panel(ui, rect(x + 2., y + 40., w - 4., r.height() - 44.));
@@ -240,7 +241,95 @@ impl Console {
                     let short = ch < 145.;
                     let mut n = 0_usize;
                     let start = ui.cursor().min;
-                    for (idx, s) in self.sources.iter().enumerate() {
+                    // Pending entries have no Source and can never be taken to air.
+                    let mut slots: Vec<_> = self.sources.iter().map(|s| (s.id, Some(s))).collect();
+                    if !self.jobs.pending.is_empty() {
+                        let mut ranks = std::collections::HashMap::new();
+                        for (rank, &id) in self.order.iter().enumerate() {
+                            ranks.insert(id, rank);
+                        }
+                        slots.extend(
+                            self.jobs
+                                .pending
+                                .keys()
+                                .filter(|id| !self.jobs.offline.contains(id))
+                                .map(|&id| (id, None)),
+                        );
+                        slots.sort_by_key(|(id, _)| ranks.get(id).copied().unwrap_or(usize::MAX));
+                    }
+                    for (idx, (id, source)) in slots.into_iter().enumerate() {
+                        let Some(s) = source else {
+                            let path = &self.jobs.pending[&id];
+                            let name = path.file_stem().unwrap_or_default().to_string_lossy();
+                            let ext = path
+                                .extension()
+                                .unwrap_or_default()
+                                .to_string_lossy()
+                                .to_ascii_lowercase();
+                            let ty = match ext.as_str() {
+                                "ppt" | "pptx" | "pps" | "ppsx" | "pptm" | "ppsm" | "dps"
+                                | "dpt" | "key" | "potx" | "potm" | "html" | "htm" | "pdf" => 5,
+                                "jpg" | "jpeg" | "png" | "webp" | "bmp" => 2,
+                                "mp3" | "aac" | "m4a" | "flac" | "wav" | "opus" | "ogg" => 3,
+                                _ => 1,
+                            };
+                            if (self.filter != 0 && self.filter != ty)
+                                || !name.to_lowercase().contains(&query)
+                            {
+                                continue;
+                            }
+                            let x = start.x + (n % columns) as f32 * cw;
+                            let y = start.y + (n / columns) as f32 * ch;
+                            n += 1;
+                            let tile = rect(x, y, cw - 4., ch - 1.);
+                            if !ui.is_rect_visible(tile) {
+                                continue;
+                            }
+                            self.jobs.visible_pending.push(id);
+                            let response = ui
+                                .interact(tile, ui.id().with(("load", id)), Sense::click())
+                                .on_hover_cursor(CursorIcon::PointingHand)
+                                .on_hover_text(crate::text::tr(
+                                    "点击优先加载，完成后手动预监",
+                                    "Click to load first, then preview manually",
+                                ));
+                            if response.clicked() {
+                                self.jobs.priority = Some(id);
+                            }
+                            let priority = self.jobs.priority == Some(id);
+                            let status = if !self.jobs.queued(id) {
+                                crate::text::tr("加载中", "Loading")
+                            } else if priority {
+                                crate::text::tr("优先加载", "Prioritized")
+                            } else {
+                                crate::text::tr("等待加载", "Queued")
+                            };
+                            fill(ui, tile, 3, WELL);
+                            edge(
+                                ui,
+                                tile,
+                                3,
+                                if priority || response.hovered() {
+                                    BLUE
+                                } else {
+                                    RULE
+                                },
+                            );
+                            if self.rows {
+                                left(ui, tile.shrink2(vec2(10., 0.)), status, SMALL, BLUE);
+                                left(ui, rect(x + 110., y, cw - 132., ch), name, SMALL, DIM);
+                            } else {
+                                center(ui, tile.translate(vec2(0., -12.)), status, SMALL, BLUE);
+                                center(
+                                    ui,
+                                    tile.shrink(6.).translate(vec2(0., 12.)),
+                                    name,
+                                    SMALL,
+                                    DIM,
+                                );
+                            }
+                            continue;
+                        };
                         if (!query.is_empty() && !s.name.to_lowercase().contains(&query))
                             || !match self.filter {
                                 1 => {
@@ -668,12 +757,11 @@ impl Console {
                     self.cue(id);
                 }
                 if self.decks[i].id == id {
-                    let n = self.decks[i].page;
-                    self.jump(
-                        i,
-                        if forward { n + 1 } else { n.saturating_sub(1) },
-                        ui.ctx(),
-                    );
+                    if forward {
+                        self.step_forward(i, ui.ctx())
+                    } else {
+                        self.step_back(i, ui.ctx())
+                    }
                 }
             } else {
                 self.input_action(id, a);

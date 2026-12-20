@@ -39,6 +39,8 @@ impl Source {
 #[derive(Default)]
 pub struct Deck {
     pub pinned: bool,
+    pub html: Option<crate::html::Live>,
+    pub office_frame: Option<TextureHandle>,
     /// FFmpeg is repeating this source inside its own process.
     pub looped: bool,
     pub id: usize,
@@ -53,6 +55,8 @@ pub struct Deck {
     pub step: usize,
     pub target_page: Option<(usize, usize)>,
     pub previous_page: Option<(usize, TextureHandle)>,
+    pub auto_failed: bool,
+    pub motion: Option<crate::motion::Motion>,
     pub pending: Option<crate::pages::Pending>,
     pub fit: crate::display::Fit,
     pub live: bool,
@@ -129,8 +133,19 @@ impl Deck {
     pub fn streaming(&self) -> bool {
         self.stream.is_some()
     }
+    pub fn picture(&self) -> Option<&TextureHandle> {
+        self.html
+            .as_ref()
+            .and_then(|h| h.texture.as_ref())
+            .or(self.office_frame.as_ref())
+            .or(self.frame.as_ref())
+    }
     pub fn ready(&self) -> bool {
         self.pending.is_none()
+            && self
+                .html
+                .as_ref()
+                .is_none_or(|h| h.texture.is_some() && !h.failed)
             && !self.error
             && self.frame.is_some()
             && (self.stream.is_none() || self.shown >= 0)

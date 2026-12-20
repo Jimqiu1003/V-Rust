@@ -77,6 +77,7 @@ pub enum Event {
     Devices(Vec<String>),
     Record(PathBuf),
     Ready(usize, Result<Probe, String>),
+    ImportFinished(bool),
     Open(Show, String),
     Note(String),
     Saved(String, Box<Show>),
@@ -97,10 +98,15 @@ pub struct Jobs {
     pub offline: std::collections::HashSet<usize>,
     pub send: Sender<Event>,
     pub recv: Receiver<Event>,
-    worker: Sender<(usize, PathBuf)>,
-    documents: Sender<(usize, PathBuf)>,
+    worker: Sender<(usize, PathBuf, bool)>,
+    documents: Sender<(usize, PathBuf, bool)>,
+    pub legacy_office: bool,
     pub checking: bool,
     pub busy: usize,
+    waiting: Vec<(usize, bool)>,
+    active: [usize; 2],
+    pub priority: Option<usize>,
+    pub visible_pending: Vec<usize>,
 }
 impl Jobs {
     pub fn new(ctx: &Context) -> Self {
@@ -120,8 +126,8 @@ impl Jobs {
                 }
             }
         });
-        let (worker, rx) = unbounded::<(usize, PathBuf)>();
-        let (documents, docs_rx) = unbounded::<(usize, PathBuf)>();
+        let (worker, rx) = unbounded::<(usize, PathBuf, bool)>();
+        let (documents, docs_rx) = unbounded::<(usize, PathBuf, bool)>();
         let out = send.clone();
         let wake = ctx.clone();
         // Each job starts an ffprobe and decodes a first frame, so one worker
@@ -134,19 +140,27 @@ impl Jobs {
             Probe,
         )>::new()));
         // One serial Office queue keeps large decks from starving clip imports.
-        for i in 0..=crate::hardware::import_workers() {
+        for i in 0..=crate::hardware::import_workers().max(2) {
             let cache = cache.clone();
             let rx = if i == 0 { docs_rx.clone() } else { rx.clone() };
             let out = out.clone();
             let wake = wake.clone();
             thread::spawn(move || {
-                for (id, path) in rx {
+                let root = data_dir()
+                    .filter(|_| std::env::var_os("VRUST_NO_IMPORT_CACHE").is_none())
+                    .map(|p| p.join("import-cache"));
+                if i == 0 {
+                    crate::pages::prewarm();
+                }
+                for (id, path, legacy_office) in rx {
                     let name = path.file_name().unwrap_or_default().to_string_lossy();
-                    let meta = path
+                    let canonical = path.canonicalize().unwrap_or_else(|_| path.clone());
+                    let meta = canonical
                         .metadata()
                         .ok()
+                        .filter(|m| m.is_file())
                         .and_then(|m| Some((m.modified().ok()?, m.len())));
-                    let key = meta.map(|(time, len)| (path.clone(), time, len));
+                    let key = meta.map(|(time, len)| (canonical.clone(), time, len));
                     let hit = key.as_ref().and_then(|k| {
                         cache
                             .lock()
@@ -155,11 +169,34 @@ impl Jobs {
                             .find(|(stored, _)| stored == k)
                             .map(|(_, p)| p.clone())
                     });
+                    let mut document_save = None;
                     let res = if let Some(probe) = hit {
                         Ok(probe)
                     } else {
-                        let result =
-                            media::probe(path.clone()).map_err(|e| format!("{name} · {e}"));
+                        let disk = root.as_ref().zip(meta).map(|(dir, (time, len))| {
+                            crate::cache::Entry::from_stamp(dir, canonical.clone(), time, len)
+                        });
+                        let result = if let Some(cached) = disk.as_ref().and_then(|d| d.load()) {
+                            Ok(cached)
+                        } else {
+                            let result = media::probe_with_legacy(path.clone(), legacy_office)
+                                .map_err(|e| format!("{name} · {e}"));
+                            if let (Some(entry), Ok(probe)) = (disk, &result) {
+                                if probe.pages.is_some() {
+                                    // Publish the first page before waiting for the renderer.
+                                    document_save = Some((
+                                        entry,
+                                        Probe {
+                                            poster: None,
+                                            ..probe.clone()
+                                        },
+                                    ));
+                                } else {
+                                    let _ = entry.save(probe);
+                                }
+                            }
+                            result
+                        };
                         if let (Some(k), Ok(probe)) = (key, &result)
                             && probe
                                 .poster
@@ -184,10 +221,17 @@ impl Jobs {
                         result
                     };
                     let pages = res.as_ref().ok().and_then(|p| p.pages.clone());
+                    // Free the media slot before the texture budget can end this frame.
+                    if i != 0 && out.send(Event::ImportFinished(false)).is_err() {
+                        break;
+                    }
                     if out.send(Event::Ready(id, res)).is_err() {
                         break;
                     }
                     wake.request_repaint();
+                    if let Some((entry, probe)) = document_save {
+                        let _ = entry.save(&probe);
+                    }
                     if let Some(p) = pages
                         && let Err(e) = p.wait_render()
                     {
@@ -196,8 +240,15 @@ impl Jobs {
                         }
                         wake.request_repaint();
                         if let Ok(mut entries) = cache.lock() {
-                            entries.retain(|(_, p)| p.path != path);
+                            entries.retain(|(_, p)| p.path != canonical);
                         }
+                    }
+                    if i == 0 {
+                        crate::pages::prewarm();
+                        if out.send(Event::ImportFinished(true)).is_err() {
+                            break;
+                        }
+                        wake.request_repaint();
                     }
                 }
             });
@@ -207,12 +258,17 @@ impl Jobs {
             recv,
             worker,
             documents,
+            legacy_office: false,
             disk,
             recovery_status: String::new(),
             pending: Default::default(),
             offline: Default::default(),
             checking: false,
             busy: 0,
+            waiting: vec![],
+            active: [0; 2],
+            priority: None,
+            visible_pending: vec![],
         }
     }
     pub fn run(&self, ctx: &Context, f: impl FnOnce() -> Option<Event> + Send + 'static) {
@@ -225,13 +281,68 @@ impl Jobs {
             }
         });
     }
-    fn submit(&self, id: usize, path: &Path) -> bool {
+    fn submit(&mut self, id: usize, path: &Path) {
         let docs = crate::slides::is_presentation(path)
-            || path
-                .extension()
-                .is_some_and(|s| s.eq_ignore_ascii_case("pdf"));
-        let jobs = if docs { &self.documents } else { &self.worker };
-        jobs.send((id, path.to_owned())).is_ok()
+            || path.extension().is_some_and(|s| {
+                [
+                    "html", "htm", "pdf", "pptm", "ppsm", "key", "dps", "dpt", "potx", "potm",
+                ]
+                .iter()
+                .any(|ext| s.eq_ignore_ascii_case(ext))
+            });
+        self.waiting.push((id, docs));
+        self.pending.insert(id, path.to_owned());
+        self.busy += 1;
+    }
+    pub fn queued(&self, id: usize) -> bool {
+        self.waiting.iter().any(|(n, _)| *n == id)
+    }
+    fn dispatch(&mut self, cues: [Option<usize>; 2], on_air: bool) {
+        if self.waiting.is_empty() {
+            return;
+        }
+        let workers = crate::hardware::import_workers();
+        let media_limit = if on_air {
+            workers.saturating_sub(1).max(1)
+        } else {
+            workers.max(2)
+        };
+        for (lane, limit) in [media_limit, 1].into_iter().enumerate() {
+            while self.active[lane] < limit {
+                let next = self
+                    .waiting
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, (_, doc))| usize::from(*doc) == lane)
+                    .min_by_key(|(_, (id, _))| {
+                        if self.priority == Some(*id) {
+                            0
+                        } else if cues[0] == Some(*id) {
+                            1
+                        } else if cues[1] == Some(*id) {
+                            2
+                        } else if self.visible_pending.contains(id) {
+                            3
+                        } else {
+                            4
+                        }
+                    })
+                    .map(|(index, _)| index);
+                let Some(index) = next else { break };
+                let (id, doc) = self.waiting.remove(index);
+                let jobs = if doc { &self.documents } else { &self.worker };
+                if jobs
+                    .send((id, self.pending[&id].clone(), self.legacy_office))
+                    .is_ok()
+                {
+                    self.active[lane] += 1;
+                } else {
+                    let _ = self
+                        .send
+                        .send(Event::Ready(id, Err("Import worker unavailable".into())));
+                }
+            }
+        }
     }
     pub fn pick(&self, ctx: &Context) {
         self.run(ctx, || {
@@ -239,7 +350,8 @@ impl Jobs {
                 .add_filter(
                     crate::text::pj_media_filter(L),
                     &[
-                        "ppt", "pptx", "ppsx", "pdf", "mp4", "mov", "mkv", "avi", "webm", "m4v",
+                        "ppt", "pptx", "pps", "ppsx", "pptm", "ppsm", "key", "dps", "dpt", "potx",
+                        "potm", "html", "htm", "pdf", "mp4", "mov", "mkv", "avi", "webm", "m4v",
                         "wmv", "ts", "jpg", "jpeg", "bmp", "png", "webp", "mp3", "wav", "aac",
                         "flac", "m4a", "ogg", "opus",
                     ],
@@ -442,13 +554,14 @@ impl Console {
 }
 impl Console {
     fn sort_inputs(&mut self) {
-        let order = &self.order;
-        self.sources.sort_by_key(|s| {
-            order
-                .iter()
-                .position(|&id| id == s.id)
-                .unwrap_or(usize::MAX)
-        });
+        let rank: std::collections::HashMap<_, _> = self
+            .order
+            .iter()
+            .enumerate()
+            .map(|(n, id)| (*id, n))
+            .collect();
+        self.sources
+            .sort_by_key(|s| rank.get(&s.id).copied().unwrap_or(usize::MAX));
     }
     pub fn reorder(&mut self, from: usize, to: usize) {
         if let (Some(a), Some(b)) = (
@@ -685,21 +798,29 @@ impl Console {
         !self.jobs.offline.contains(&id) && self.sources.iter().any(|s| s.id == id)
     }
     pub fn enqueue(&mut self, files: Vec<PathBuf>) {
+        if !files.is_empty() {
+            self.html_import = (files.len() == 1
+                && crate::html::supported(&files[0])
+                && self.sources.len() + self.jobs.busy < 256)
+                .then_some((self.next, self.bus.preview));
+        }
         for p in files {
             if self.sources.len() + self.jobs.busy >= 256 {
                 self.note = crate::text::pj_too_many(self.prefs.lang).into();
                 break;
             }
-            if self.jobs.submit(self.next, &p) {
-                self.jobs.pending.insert(self.next, p);
-                self.reserve_input(self.next);
-                self.next += 1;
-                self.jobs.busy += 1;
-            }
+            self.jobs.submit(self.next, &p);
+            self.reserve_input(self.next);
+            self.next += 1;
         }
     }
     pub fn events(&mut self, ctx: &Context) {
         let started = Instant::now();
+        let on_air = self.output
+            || self.decks.iter().any(|d| d.playing)
+            || self.studio.session.is_some()
+            || self.slides.is_some();
+        let mut uploads = 0;
         while let Ok(event) = self.jobs.recv.try_recv() {
             match event {
                 Event::Screens(s) => {
@@ -771,12 +892,8 @@ impl Console {
                         self.note = crate::text::ctl_release_first(self.prefs.lang).into();
                         continue;
                     }
-                    if self.jobs.offline.contains(&id)
-                        && !self.jobs.pending.contains_key(&id)
-                        && self.jobs.submit(id, &path)
-                    {
-                        self.jobs.pending.insert(id, path);
-                        self.jobs.busy += 1;
+                    if self.jobs.offline.contains(&id) && !self.jobs.pending.contains_key(&id) {
+                        self.jobs.submit(id, &path);
                     }
                 }
                 Event::Archived(copies, errors) => {
@@ -839,6 +956,8 @@ impl Console {
                     self.transition = None;
                     self.manual = 0.;
                     self.jobs.offline.clear();
+                    self.html_choices.clear();
+                    self.html_import = None;
                     self.sources.clear();
                     self.order.clear();
                     self.decks = [
@@ -909,9 +1028,21 @@ impl Console {
                     }
                     self.sort_inputs();
                 }
+                Event::ImportFinished(doc) => self.jobs.active[usize::from(doc)] -= 1,
                 Event::Ready(id, result) => {
+                    if self.jobs.priority == Some(id) {
+                        self.jobs.priority = None;
+                    }
+                    if result.as_ref().is_ok_and(|p| p.poster.is_some()) {
+                        uploads += 1;
+                    }
                     self.jobs.busy -= 1;
                     let original = self.jobs.pending.remove(&id);
+                    let preview_html = self.html_import == Some((id, self.bus.preview));
+                    if self.html_import.is_some_and(|(n, _)| n == id) {
+                        self.html_import = None;
+                    }
+                    self.html_choices.remove(&id);
                     match result {
                         Err(e) => {
                             self.note = e.clone();
@@ -956,6 +1087,19 @@ impl Console {
                                 caption: String::new(),
                             });
                             self.sort_inputs();
+                            if preview_html
+                                && !on_air
+                                && !self.bus.locked()
+                                && self.transition.is_none()
+                                && self.manual == 0.
+                                && self.dialog == crate::Dialog::None
+                                && self.controls.queued.is_none()
+                                && self.run.is_none()
+                                && self.decks[0].html.is_none()
+                                && self.decks[1].html.is_none()
+                            {
+                                self.cue(id);
+                            }
                             if self.errors.is_empty() {
                                 self.note = crate::text::pj_import_done(self.prefs.lang).into();
                             }
@@ -963,11 +1107,22 @@ impl Console {
                     }
                 }
             }
-            if started.elapsed() >= Duration::from_millis(3) && !self.jobs.recv.is_empty() {
+            if (uploads >= if on_air { 1 } else { 3 }
+                || started.elapsed() >= Duration::from_millis(3))
+                && !self.jobs.recv.is_empty()
+            {
                 ctx.request_repaint();
                 break;
             }
         }
+        let cues = [
+            self.sheet.current().and_then(|c| c.source),
+            self.sheet
+                .cues
+                .get(self.sheet.armed.saturating_add(1))
+                .and_then(|c| c.source),
+        ];
+        self.jobs.dispatch(cues, on_air);
     }
 }
 
@@ -1490,11 +1645,32 @@ mod tests {
         assert_eq!(app.decks[1].pos, 0.);
     }
     #[test]
+    fn no_implicit_primary_fallback() {
+        use crate::display::{Screen, preferred_screen};
+        let main = Screen {
+            bounds: [0, 0, 1920, 1080],
+            primary: true,
+            device: [1; 32],
+        };
+        let right = Screen {
+            bounds: [1920, 0, 1920, 1080],
+            primary: false,
+            device: [2; 32],
+        };
+        assert_eq!(preferred_screen(&[], Some(main)), None);
+        assert_eq!(preferred_screen(&[main], Some(main)), None);
+        assert_eq!(preferred_screen(&[main, right], Some(right)), None);
+        assert_eq!(preferred_screen(&[main, right], None), None);
+        assert_eq!(preferred_screen(&[main, right], Some(main)), Some(right));
+    }
+    #[test]
     fn intentional_output_move_skips_identify_card() {
         let ctx = Context::default();
         let mut app = Console::new(&ctx);
-        app.show_output_on([1920, 0, 1920, 1080]);
-        assert!(app.output && app.armed && !app.identify);
+        assert!(!app.open_display(None));
+        assert!(!app.output && app.output_target.is_none());
+        app.arm_output();
+        assert!(app.armed && !app.identify);
         let opened = app.monitor_settle.unwrap();
         app.observe_output_monitor((1920., 1080.), opened + Duration::from_millis(50));
         assert!(app.armed && !app.identify);
@@ -1507,7 +1683,7 @@ mod tests {
         assert!(!app.armed && app.identify);
         app.close_output();
         assert!(!app.output && app.armed && !app.identify);
-        app.show_output_on([0, 0, 1920, 1080]);
+        app.arm_output();
         let reopened = app.monitor_settle.unwrap();
         app.observe_output_monitor((1920., 1080.), reopened + Duration::from_millis(500));
         assert!(app.armed && !app.identify);
@@ -1613,6 +1789,116 @@ mod tests {
         app.remove_selection();
         assert!(!app.available_input(5));
     }
+    #[test]
+    fn prioritize_pending_without_arming_it() {
+        let ctx = Context::default();
+        let mut app = Console::new(&ctx);
+        app.enqueue(
+            (0..10)
+                .map(|i| PathBuf::from(format!("pending-{i}.jpg")))
+                .collect(),
+        );
+        frame(&ctx, &mut app, vec![]);
+        let pool = crate::layout::Layout::new(1340., 810., app.workspace).pool;
+        click(&ctx, &mut app, pool.left() + 50., pool.top() + 72.);
+        assert_eq!(app.jobs.priority, Some(5));
+        assert!(!app.available_input(5));
+        assert_eq!((app.bus.program, app.bus.preview), (0, 0));
+        app.jobs.priority = Some(14);
+        app.jobs.visible_pending = vec![10];
+        let (tx, rx) = unbounded();
+        app.jobs.worker = tx;
+        for id in [14, 13, 12, 10, 5] {
+            app.jobs.active[0] = crate::hardware::import_workers().max(2) - 1;
+            app.jobs.dispatch([Some(13), Some(12)], false);
+            assert_eq!(rx.try_recv().unwrap().0, id);
+        }
+    }
+
+    #[test]
+    #[ignore = "opt-in local import timing"]
+    fn batch_import_timing() {
+        let dir = std::env::var_os("VRUST_BATCH_DIR").expect("set VRUST_BATCH_DIR");
+        let mut files = fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .collect::<Vec<_>>();
+        files.sort();
+        assert!(!files.is_empty());
+        let ctx = Context::default();
+        let mut app = Console::new(&ctx);
+        let playing = std::env::var_os("VRUST_BATCH_PLAYBACK");
+        if let Some(path) = &playing {
+            app.enqueue(vec![PathBuf::from(path)]);
+            let t = Instant::now();
+            while app.jobs.busy > 0 {
+                app.events(&ctx);
+                assert!(t.elapsed().as_secs() < 30);
+                thread::sleep(Duration::from_millis(2));
+            }
+            assert!(app.errors.is_empty());
+            app.sources[0].audio = false;
+            app.controls.repeat.insert(5);
+            app.cue(5);
+            while !app.ready() {
+                app.tick(&ctx);
+                assert!(t.elapsed().as_secs() < 30);
+                thread::sleep(Duration::from_millis(2));
+            }
+            app.take(crate::Fx::Cut);
+            assert_eq!(app.bus.program, 5);
+        }
+        let initial = app.sources.len();
+        if std::env::var_os("VRUST_BENCH_SETTLE").is_some() {
+            thread::sleep(Duration::from_secs(3));
+        }
+        let start = Instant::now();
+        app.enqueue(files.clone());
+        let mut first = None;
+        while app.jobs.busy > 0 {
+            app.events(&ctx);
+            if playing.is_some() {
+                app.tick(&ctx);
+                frame(&ctx, &mut app, vec![]);
+                assert_eq!(app.bus.program, 5);
+                assert!(!app.decks[1].error && app.decks[1].playing);
+            }
+            if app.sources.len() > initial {
+                first.get_or_insert(start.elapsed());
+            }
+            assert!(start.elapsed().as_secs() < 180);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let ready = start.elapsed();
+        while app.jobs.active != [0; 2] {
+            app.events(&ctx);
+            assert!(start.elapsed().as_secs() < 180);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(app.errors.is_empty(), "{:?}", app.errors);
+        assert_eq!(app.sources.len(), files.len() + initial);
+        if playing.is_some() {
+            println!(
+                "program submitted {} dropped {}",
+                app.decks[1].submitted, app.decks[1].dropped
+            );
+        }
+        for source in &app.sources {
+            if let Some(p) = &source.pages {
+                p.wait_render().unwrap();
+                p.read(p.count - 1).unwrap();
+                println!("document pages {}", p.count);
+            }
+        }
+        println!(
+            "batch {} first {:?} ready {:?} complete {:?}",
+            files.len(),
+            first,
+            ready,
+            start.elapsed()
+        );
+    }
+
     #[test]
     fn stage_status_and_direct_controls() {
         let ctx = Context::default();

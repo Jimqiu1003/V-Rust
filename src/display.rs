@@ -97,7 +97,6 @@ pub struct Studio {
     pub screens: Vec<Screen>,
     pub bench_report: Option<crate::benchmark::BenchmarkReport>,
     pub bench_running: bool,
-    pub destination: Option<[i32; 4]>,
     pub stage: Vec2,
     pub stage_pixels: Vec2,
     pub repeated: std::sync::Arc<std::sync::atomic::AtomicU64>,
@@ -257,7 +256,10 @@ impl Console {
         let changed = ui
             .checkbox(
                 &mut self.prefs.low_end,
-                tr("降低内部解码到 960×540", "Lower internal decode to 960×540"),
+                tr(
+                    "视频解码 960×540，动态 HTML 预监 15 fps",
+                    "Video 960×540, live HTML preview 15 fps",
+                ),
             )
             .changed();
         if changed {
@@ -265,8 +267,8 @@ impl Console {
             self.prefs.save();
         }
         ui.small(tr(
-            "减少缩放、RGB 转换与纹理上传开销；新载入或重新定位的视频生效，输出仍按所选帧率与高度。",
-            "Reduces scaling, RGB conversion and texture upload cost; applies to newly loaded or sought videos; output still uses the selected FPS and height.",
+            "视频重新加载或定位后生效。动态 HTML 保持 1080p，节目目标 30 fps。",
+            "Reload or seek video to apply. Live HTML stays at 1080p with a 30 fps program target.",
         ));
         let bounds = crate::media::decode_max();
         ui.small(format!(
@@ -279,8 +281,8 @@ impl Console {
         ui.separator();
         ui.strong(tr("性能测试", "Benchmark"));
         ui.small(tr(
-            "以当前解码策略、低配模式、输出帧率与录制高度，运行 10 秒 1080p 测试场景（含本地录制编码）。运行时另外打开测试窗口与输出窗口；请先停止当前输出/录制。",
-            "Runs a 10 s 1080p scene with the current decode policy, low-end mode, output FPS and recording height, including local recording. Opens separate test and output windows; stop current output/recording first.",
+            "以当前解码策略、低配模式、输出帧率与录制高度，运行 10 秒 1080p 测试场景（含本地录制编码）。运行时使用测试窗口与隐藏画布；请先停止当前输出/录制。",
+            "Runs a 10 s 1080p scene with the current decode policy, low-end mode, output FPS and recording height, including local recording. Uses a test window and hidden canvas; stop current output/recording first.",
         ));
         let can_run = !self.studio.bench_running
             && self.jobs.busy == 0
@@ -677,6 +679,7 @@ impl Console {
                                         ui.strong(crate::text::dp_slides(lang));
                                         ui.label(crate::text::dp_slides_note(lang));
                                         ui.small(crate::text::dp_slides_limits(lang));
+                                        ui.checkbox(&mut self.jobs.legacy_office,crate::text::tr("仅本次运行允许用外部 Office 导入旧 PPT / PPS","Allow external Office for legacy PPT / PPS this session"));
                                         ui.add_space(12.);
                                         use crate::keys::Action;
                                         let bindings = [Action::Take, Action::Cut, Action::Fade]
@@ -766,64 +769,10 @@ fn output_rate_choices_cover_pal_and_ntsc() {
 /// Enumerate displays through WinForms in a short-lived helper process.
 ///
 /// WinForms is used instead of a Win32 call because the crate forbids unsafe.
-/// Bounds are physical pixels and may be negative for a display placed left of
-/// or above the primary one.
-/// One display as Windows reports it.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub struct Screen {
-    /// Physical pixel rectangle; may be negative for a display left of or
-    /// above the primary one.
-    pub bounds: [i32; 4],
-    pub primary: bool,
-}
+pub use stage_window::{Screen, screens as scan_screens};
 
-impl Screen {
-    pub fn width(&self) -> i32 {
-        self.bounds[2]
-    }
-    pub fn height(&self) -> i32 {
-        self.bounds[3]
-    }
-}
-
-/// Enumerate displays through WinForms in a short-lived helper process.
-///
-/// WinForms is used instead of a Win32 call because the crate forbids unsafe.
-pub fn scan_screens() -> Vec<Screen> {
-    use std::os::windows::process::CommandExt;
-    let out = std::process::Command::new("powershell.exe")
-        .creation_flags(0x08000000)
-        .args([
-            "-NoProfile",
-            "-NonInteractive",
-            "-Command",
-            r#"Add-Type -AssemblyName System.Windows.Forms; [System.Windows.Forms.Screen]::AllScreens | ForEach-Object { $_.Bounds.X,$_.Bounds.Y,$_.Bounds.Width,$_.Bounds.Height,[int]$_.Primary -join ',' }"#,
-        ])
-        .output()
-        .ok();
-    out.map(|o| {
-        String::from_utf8_lossy(&o.stdout)
-            .lines()
-            .filter_map(|s| {
-                let v: Vec<i32> = s.split(',').filter_map(|x| x.trim().parse().ok()).collect();
-                (v.len() == 5).then(|| Screen {
-                    bounds: [v[0], v[1], v[2], v[3]],
-                    primary: v[4] != 0,
-                })
-            })
-            .collect()
-    })
-    .unwrap_or_default()
-}
-
-/// The display an output should go to when the operator does not pick one:
-/// the first non-primary screen, else the primary one.
-pub fn preferred_screen(screens: &[Screen]) -> Option<Screen> {
-    screens
-        .iter()
-        .find(|s| !s.primary)
-        .or_else(|| screens.first())
-        .copied()
+pub fn preferred_screen(screens: &[Screen], control: Option<Screen>) -> Option<Screen> {
+    screens.iter().copied().find(|s| s.external(control))
 }
 
 fn setting_for(query: &str) -> Option<usize> {

@@ -79,10 +79,6 @@ impl Console {
         let fps = self.output_fps();
         let out_height = self.studio.out_height;
         self.controls.preview_out = false;
-        if !self.output {
-            self.arm_output();
-        }
-        self.output = true;
         self.studio.result = crate::text::en_starting(self.prefs.lang).into();
         self.studio.repeated = Default::default();
         let repeated = self.studio.repeated.clone();
@@ -112,7 +108,7 @@ impl Console {
         let Some(s) = &mut self.studio.session else {
             return;
         };
-        if !self.output || self.exit {
+        if self.exit {
             s.finish();
         }
         if let Ok(result) = s.result.try_recv() {

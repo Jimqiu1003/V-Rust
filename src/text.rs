@@ -193,6 +193,11 @@ pair!(
 );
 pair!(out_pgm, "节目输出", "Program   PGM");
 pair!(out_pvw, "预监输出", "Preview   PVW");
+pair!(
+    out_missing,
+    "没有可用的独立扩展屏，已阻止向主屏或控制屏输出",
+    "No separate display. Output to primary or control screen blocked."
+);
 pair!(out_exit_full, "退出全屏", "Leave fullscreen");
 pair!(out_full, "全屏显示", "Go fullscreen");
 pair!(out_refresh, "刷新显示器列表", "Refresh display list");
@@ -605,8 +610,8 @@ pair!(
 );
 pair!(
     pg_render,
-    "无法渲染，请检查文件保护或安装 PowerPoint / WPS，亦可先导出 PDF",
-    "Cannot render: check file protection or install PowerPoint/WPS, or export a PDF first"
+    "文档渲染失败，请检查文件格式或保护状态",
+    "Check the document format or protection settings"
 );
 pair!(pg_timeout, "文档转换超时", "Document conversion timed out");
 pair!(
@@ -785,7 +790,7 @@ pair!(en_stop_mux, "停止并完成封装", "Stop and finish the file");
 pair!(en_local_record, "本地录制", "Local recording");
 pair!(
     en_record_hint,
-    "先确定输出窗口尺寸。录制窗口内的节目画面与主混音。",
+    "未开外屏时使用隐藏画布录制节目和主混音。",
     "Fix the output size first. Records the program picture and the master mix."
 );
 pair!(
@@ -1049,13 +1054,13 @@ pair!(
 pair!(dp_slides, "演示文稿", "Presentations");
 pair!(
     dp_slides_note,
-    "拖入 PPT、PPTX 或 PDF，后台转换完成后单击预备。页码框支持输入跳页。",
-    "Drop a PPT, PPTX or PDF; it converts in the background. The page box accepts a jump."
+    "拖入 PPTX、PPSX、PDF 或 HTML。翻页键逐步播放，页码框直接跳页。",
+    "Drop PPTX, PPSX, PDF or HTML. Step with Page Up/Down or enter a page number."
 );
 pair!(
     dp_slides_limits,
-    "PPT 依赖 PowerPoint 或 WPS。静态放映不播放动画和嵌入视频。",
-    "PPT needs PowerPoint or WPS. Static export does not play animations or embedded video."
+    "内置 PPTX 支持部分动画，复杂排版请先预监。旧 PPT 请另存为 PPTX。HTML 默认静态，可信课件可在预监点「动态放映」，需 WebView2。",
+    "Preview PPTX first. Limited effects. Convert legacy PPT to PPTX. HTML starts static. Use Live HTML in Preview for trusted slides with WebView2."
 );
 pair!(dp_pgm_page, "正式输出翻页", "Turn the program page");
 pair!(dp_pvw_page, "预览翻页", "Turn the preview page");

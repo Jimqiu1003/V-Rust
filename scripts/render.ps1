@@ -3,6 +3,53 @@ $ErrorActionPreference='Stop'
 trap { [Console]::Error.WriteLine($_.Exception.GetBaseException().ToString()); exit 1 }
 $file=$env:VR_FILE
 $dir=$env:VR_DIR
+if([IO.Path]::GetExtension($file) -eq '.key'){
+    # Only accept an embedded PDF. A cover JPEG is not a presentation.
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    try {
+        $archive=[IO.Compression.ZipFile]::OpenRead($file)
+        try {
+            $entry=$archive.GetEntry('QuickLook/Preview.pdf')
+            if(!$entry -or $entry.Length -lt 5 -or $entry.Length -gt 128MB){throw 'No preview'}
+            $file=Join-Path $dir 'preview.pdf'
+            $src=$entry.Open()
+            try {
+                $dst=[IO.File]::Create($file)
+                try {
+                    $block=New-Object byte[] 65536
+                    while(($n=$src.Read($block,0,$block.Length)) -gt 0){
+                        if($dst.Position+$n -gt $entry.Length){throw 'Preview exceeds limit'}
+                        $dst.Write($block,0,$n)
+                    }
+                    if($dst.Position -ne $entry.Length){throw 'Truncated preview'}
+                } finally {$dst.Dispose()}
+            } finally {$src.Dispose()}
+        } finally {$archive.Dispose()}
+    } catch {
+        [Console]::Error.WriteLine('Keynote: no usable QuickLook PDF. Export as PPTX or PDF.')
+        exit 1
+    }
+}
+if([IO.Path]::GetExtension($file) -in '.html','.htm'){
+    $edge=@("${env:ProgramFiles(x86)}\Microsoft\Edge\Application\msedge.exe","$env:ProgramFiles\Microsoft\Edge\Application\msedge.exe") | Where-Object {Test-Path -LiteralPath $_} | Select-Object -First 1
+    if(!$edge){throw 'HTML slides require Microsoft Edge'}
+    if((Get-Item -LiteralPath $file).Length -gt 32MB){throw 'HTML exceeds 32 MiB'}
+    $template=[IO.File]::ReadAllText("$dir\slides.html")
+    $encoded=[Convert]::ToBase64String([IO.File]::ReadAllBytes($file))
+    $html=$template.Replace('__NONCE__',[Guid]::NewGuid().ToString('N')).Replace('__DATA__',$encoded)
+    [IO.File]::WriteAllText("$dir\index.html",$html)
+    $file="$dir\slides.pdf"
+    $uri=([uri]"$dir\index.html").AbsoluteUri
+    $start=New-Object System.Diagnostics.ProcessStartInfo
+    $start.FileName=$edge
+    $start.UseShellExecute=$false
+    $start.CreateNoWindow=$true
+    $start.Arguments='--headless=new --no-first-run --no-default-browser-check --disable-extensions --disable-background-networking --disable-sync --no-pdf-header-footer "--user-data-dir={0}\profile" "--print-to-pdf={1}" "{2}"' -f $dir,$file,$uri
+    $process=[Diagnostics.Process]::Start($start)
+    $process.WaitForExit()
+    $process.Dispose()
+    if(!(Test-Path -LiteralPath $file)){throw 'Edge could not render HTML'}
+}
 if($file.EndsWith('.pdf',[StringComparison]::OrdinalIgnoreCase)){
     Add-Type -AssemblyName System.Runtime.WindowsRuntime
     $null=[Windows.Storage.StorageFile,Windows.Storage,ContentType=WindowsRuntime]
@@ -24,9 +71,14 @@ if($file.EndsWith('.pdf',[StringComparison]::OrdinalIgnoreCase)){
         $m=[System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object {$_.Name -eq 'AsTask' -and !$_.IsGenericMethod -and $_.GetParameters().Count -eq 1} | Select-Object -First 1
         $m.Invoke($null,@($page.RenderToStreamAsync($stream,$opt))).Wait()
         $stream.Seek(0)
-        $dest=[IO.File]::Create("$dir\$i.png")
+        $dest=[IO.File]::Create("$dir\page-$i.png")
         try{[IO.WindowsRuntimeStreamExtensions]::AsStreamForRead($stream).CopyTo($dest)}
         finally{$dest.Dispose();$stream.Dispose();$page.Dispose()}
+        [IO.File]::Move("$dir\page-$i.png","$dir\$i.png")
+        if ($i -eq 0) {
+            [IO.File]::WriteAllText("$dir\count.tmp",[string]$pdf.PageCount)
+            [IO.File]::Move("$dir\count.tmp","$dir\count")
+        }
     }
     exit 0
 }

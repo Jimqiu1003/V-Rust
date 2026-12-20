@@ -36,7 +36,7 @@ function Copy-Docs([string]$dest) {
     }
     $docsOut = Join-Path $dest 'docs'
     New-Item -ItemType Directory -Force -Path $docsOut | Out-Null
-    foreach ($doc in 'docs\ARCHITECTURE.md', 'docs\LITE.md', 'docs\ROADMAP.md') {
+    foreach ($doc in 'docs\HALL.md', 'docs\ARCHITECTURE.md', 'docs\LITE.md', 'docs\ROADMAP.md', 'docs\Live-Show.html') {
         if (Test-Path $doc) { Copy-Item $doc (Join-Path $docsOut (Split-Path -Leaf $doc)) }
     }
 }
