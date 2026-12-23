@@ -759,6 +759,7 @@ impl Console {
         let id = self.next;
         self.next += 1;
         let s = Source {
+            matrix: None,
             id,
             name: text.clone(),
             camera: false,
@@ -1060,6 +1061,7 @@ impl Console {
                                     camera: false,
                                     kind: Kind::Still,
                                     fps: crate::media::Fps::default(),
+                                    matrix: None,
                                     pages: None,
                                     poster: None,
                                     length: 0.,
@@ -1080,6 +1082,7 @@ impl Console {
                                 size: p.size,
                                 kind: p.kind,
                                 fps: p.fps,
+                                matrix: p.matrix,
                                 path: Some(p.path),
                                 poster: p.poster.map(|i| media::texture(ctx, i)),
                                 length: p.length,

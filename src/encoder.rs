@@ -128,21 +128,9 @@ impl Console {
         }
     }
     pub fn capture_stage(&mut self, ui: &Ui) {
-        let Some(s) = &mut self.studio.session else {
-            return;
-        };
-        if s.stopping || s.frames.is_full() {
-            return;
-        }
+        if crate::engine::active(){return}
         let size = (ui.max_rect().size() * ui.ctx().pixels_per_point()).round();
-        let size = [size.x as usize, size.y as usize];
-        if s.size.is_some_and(|old| old != size) {
-            s.finish();
-            self.note = crate::text::en_size_changed(self.prefs.lang).into();
-            return;
-        }
-        s.size = Some(size);
-        let tx = s.frames.clone();
+        let Some(tx)=self.capture_sender([size.x as usize,size.y as usize]) else {return};
         ui.painter().add(PaintCallback {
             rect: ui.max_rect(),
             callback: Arc::new(eframe::egui_glow::CallbackFn::new(move |info, painter| {
@@ -151,6 +139,21 @@ impl Console {
                 }
             })),
         });
+    }
+    pub fn capture_sender(&mut self,size:[usize;2])->Option<Sender<Arc<ColorImage>>>{
+        let Some(s) = &mut self.studio.session else {
+            return None;
+        };
+        if s.stopping || s.frames.is_full() {
+            return None;
+        }
+        if s.size.is_some_and(|old| old != size) {
+            s.finish();
+            self.note = crate::text::en_size_changed(self.prefs.lang).into();
+            return None;
+        }
+        s.size = Some(size);
+        Some(s.frames.clone())
     }
     pub fn broadcast_controls(&mut self, ui: &mut Ui) {
         if let Some(s) = &mut self.studio.session {

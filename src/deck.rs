@@ -1,10 +1,11 @@
 //! Each deck owns its playhead and decoder. A take moves the prepared deck.
-use crate::media::{self, Fps, Frames, H, Kind, W};
-use eframe::egui::{ColorImage, Context, TextureHandle, TextureOptions};
+use crate::{engine::{Frame,Stream},media::{self, Fps, H, Kind, W}};
+use eframe::egui::{Context, TextureHandle};
 use std::{path::PathBuf, time::Instant};
 
 #[derive(Clone)]
 pub struct Source {
+    pub matrix:Option<media::Matrix>,
     pub id: usize,
     pub size: [usize; 2],
     pub name: String,
@@ -68,8 +69,9 @@ pub struct Deck {
     pub submitted: u64,
     pub first_ms: Option<u128>,
     pub fallback: bool,
+    pub gpu_video: bool,
     requested: Option<Instant>,
-    stream: Option<Frames>,
+    stream: Option<Stream>,
     base: f64,
     last: Option<Instant>,
     shown: i64,
@@ -106,8 +108,8 @@ fn frame_target(shown: i64, wanted: i64, live: bool) -> i64 {
 impl Deck {
     pub fn cue(s: &Source, at: f64, playing: bool, looped: bool) -> Self {
         let requested = Some(Instant::now());
-        let frame_size = if s.kind == Kind::Clip {
-            media::fit_within(s.size, media::decode_max())
+        let frame_size = if s.kind == Kind::Clip && !s.camera {
+            media::video_size(s.size)
         } else {
             [W, H]
         };
@@ -117,12 +119,12 @@ impl Deck {
             Fps::default()
         };
         let stream = if s.camera {
-            Some(media::camera(&s.name))
+            Some(Stream::Pipe(media::camera(&s.name)))
         } else {
             s.path
                 .as_ref()
                 .filter(|_| s.kind == Kind::Clip)
-                .map(|p| media::video(p, at, looped, frame_size, fps))
+                .map(|p| Stream::open(p,at,looped,frame_size,fps,s.matrix.filter(|_|frame_size==s.size)))
         };
         let frame = if stream.is_none() {
             s.poster.clone()
@@ -299,7 +301,8 @@ impl Deck {
                 }
             }
             if let Some(bytes) = latest {
-                self.fallback = bytes.fallback;
+                self.fallback = matches!(&bytes,Frame::Rgb(rgb) if rgb.fallback);
+                self.gpu_video=matches!(&bytes,Frame::Gpu(_));
                 if let Some(t) = self.requested.take() {
                     self.first_ms = Some(t.elapsed().as_millis());
                 }
@@ -311,15 +314,10 @@ impl Deck {
                 let skip = false;
                 if !skip {
                     self.submitted += 1;
-                    let img = ColorImage::from_rgb(self.frame_size, &bytes);
                     if std::mem::take(&mut self.pinned) {
                         self.frame = None;
                     }
-                    if let Some(f) = &mut self.frame {
-                        f.set(img, TextureOptions::LINEAR);
-                    } else {
-                        self.frame = Some(media::texture(ctx, img));
-                    }
+                    bytes.publish(ctx,&mut self.frame,self.frame_size);
                 }
             }
             if self.live || self.shown < 0 {
@@ -336,6 +334,7 @@ mod tests {
 
     fn music() -> Source {
         Source {
+            matrix: None,
             id: 5,
             size: [W, H],
             name: "bgm".into(),
@@ -367,11 +366,13 @@ mod tests {
         clip.fps = Fps::new(25, 1);
         clip.size = [1440, 1080];
         let deck = Deck::cue(&clip, 0., false, false);
-        assert_eq!(deck.frame_size, [960, 720]);
+        assert_eq!(deck.frame_size, [1440, 1080]);
         assert_eq!(deck.fps, Fps::new(25, 1));
         clip.size = [1080, 1920];
         let deck = Deck::cue(&clip, 0., false, false);
-        assert_eq!(deck.frame_size, [405, 720]);
+        assert_eq!(deck.frame_size, [1080, 1920]);
+        clip.size=[3840,2160];
+        assert_eq!(Deck::cue(&clip,0.,false,false).frame_size,clip.size);
     }
 
     #[test]

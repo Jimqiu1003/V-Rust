@@ -10,6 +10,9 @@ pub fn rule(ui: &Ui, x: f32, y: f32, w: f32, h: f32) {
 }
 pub const BLACK: Color32 = Color32::BLACK;
 pub fn style(ctx: &Context) {
+    // Windows may first report a light theme *after* Console::new. The studio
+    // paints fixed dark panels, so its native egui controls must match them.
+    ctx.set_theme(Theme::Dark);
     let mut fonts = FontDefinitions::default();
     for (name, path) in [
         ("yahei", r"C:\Windows\Fonts\msyh.ttc"),
@@ -28,6 +31,23 @@ pub fn style(ctx: &Context) {
     let mut style = (*ctx.style()).clone();
     crate::theme::apply(&mut style);
     ctx.set_style(style);
+}
+
+#[test]
+fn studio_colors_survive_windows_theme_changes() {
+    let ctx = Context::default();
+    style(&ctx);
+    for system_theme in [Some(Theme::Light), Some(Theme::Dark), None, Some(Theme::Light)] {
+        let _ = ctx.run(RawInput { system_theme, ..Default::default() }, |ctx| {
+            let style = ctx.style();
+            let v = &style.visuals;
+            assert!(v.dark_mode);
+            assert_eq!(v.text_color(), WHITE);
+            assert_eq!(v.extreme_bg_color, BG);
+            assert_eq!(v.widgets.inactive.weak_bg_fill, SOFT);
+            assert_eq!(v.window_fill, PANEL);
+        });
+    }
 }
 pub fn icon() -> IconData {
     let img = image::load_from_memory(include_bytes!("../docs/assets/vrust.png"))

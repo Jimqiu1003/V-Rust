@@ -2545,6 +2545,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6ce2be8dc25455e1f91df71bfa12ad37d7af1092ae736f3a6cd0e37bc7810596"
 
 [[package]]
+name = "stage-gpu"
+version = "0.1.0"
+dependencies = [
+ "bytemuck",
+ "egui",
+ "raw-window-handle",
+ "windows",
+]
+
+[[package]]
 name = "stage-window"
 version = "0.1.0"
 dependencies = [
@@ -2849,13 +2859,14 @@ dependencies = [
 
 [[package]]
 name = "v-rust"
-version = "0.17.1"
+version = "0.18.0"
 dependencies = [
  "bytemuck",
  "cpal",
  "crc32fast",
  "crossbeam-channel",
  "eframe",
+ "egui-winit",
  "image",
  "png",
  "proptest",
@@ -2863,9 +2874,11 @@ dependencies = [
  "rfd",
  "serde",
  "serde_json",
+ "stage-gpu",
  "stage-window",
  "tauri-winres",
  "tempfile",
+ "winit",
  "zune-jpeg",
 ]
 

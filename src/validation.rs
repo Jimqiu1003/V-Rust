@@ -233,6 +233,7 @@ impl Console {
                 .unwrap();
             let d = &self.decks[1];
             let stats = serde_json::json!({
+                "render":self.studio.render,"native_video":d.gpu_video,"decode_size":d.frame_size,
                 "elapsed_ms":self.started.elapsed().as_millis(),"submitted":d.submitted,"first_ms":d.first_ms,"software_retry":d.fallback,"encoder_repeats":self.studio.repeated.load(std::sync::atomic::Ordering::Relaxed),
                 "program_seconds":d.pos,"frames_read":d.decoded(),"skipped_frames":d.dropped,
                 "audio_output":self.audio.available(),"program_id":self.bus.program,

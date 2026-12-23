@@ -10,8 +10,10 @@ mod console;
 mod controls;
 mod cue;
 mod deck;
+mod desktop;
 mod display;
 mod encoder;
+mod engine;
 mod glyph;
 mod hardware;
 mod html;
@@ -185,6 +187,7 @@ impl Console {
             .into_iter()
             .zip(plates)
             .map(|((id, name), plate)| Source {
+                matrix: None,
                 id,
                 name: name.to_owned(),
                 camera: false,
@@ -669,7 +672,9 @@ impl Console {
         next.fit = old.fit;
         if i < 2 {
             next.frame = old.frame.clone();
-            next.pinned = old.pinned;
+            // A seek can keep the old deck alive as standby_zero, or as a
+            // captured transition. Its texture must never be overwritten.
+            next.pinned = old.frame.is_some();
         }
         if i == 0 && pos > 0. && old.pos == 0. && !old.error && old.streaming() {
             let mut first = std::mem::replace(&mut self.decks[0], next);
@@ -1083,6 +1088,10 @@ impl Console {
 }
 impl eframe::App for Console {
     fn raw_input_hook(&mut self, _ctx: &Context, input: &mut RawInput) {
+        #[cfg(feature="smoke")]
+        if self.smoke && std::env::var_os("VRUST_LIGHT_CHECK").is_some(){
+            input.system_theme=Some(Theme::Light);
+        }
         if self.smoke
             && input.viewport_id == ViewportId::ROOT
             && let Some(rect) = input.screen_rect
@@ -1104,6 +1113,11 @@ impl eframe::App for Console {
             Ok(RawWindowHandle::Win32(win)) => win.hwnd.get(),
             _ => 0,
         };
+        self.update_console(ctx);
+    }
+}
+impl Console {
+    fn update_console(&mut self,ctx:&Context) {
         if ctx.input(|i| i.viewport().close_requested()) && !self.exit {
             ctx.send_viewport_cmd(ViewportCommand::CancelClose);
             self.dialog = Dialog::Exit;
@@ -1205,11 +1219,8 @@ fn main() -> eframe::Result {
             .with_icon(widgets::icon()),
         ..Default::default()
     };
-    let result = eframe::run_native(
-        concat!("V-Rust    ", env!("CARGO_PKG_VERSION")),
-        options,
-        Box::new(move |cc| {
-            let mut app = Console::new(&cc.egui_ctx);
+    let create=move |ctx:&Context| {
+            let mut app = Console::new(ctx);
             let mut paths = Vec::new();
             for arg in std::env::args_os().skip(1) {
                 if arg == "--benchmark" {
@@ -1232,11 +1243,17 @@ fn main() -> eframe::Result {
             }
             app.enqueue(paths);
             if let Some(cfg) = bench_cfg {
-                app.init_benchmark(&cc.egui_ctx, cfg);
+                app.init_benchmark(ctx, cfg);
             }
-            Ok(Box::new(app))
-        }),
-    );
+            app
+    };
+    let title=concat!("V-Rust    ", env!("CARGO_PKG_VERSION"));
+    let gpu=if std::env::var_os("VRUST_USE_GLOW").is_some(){None}else{stage_gpu::Renderer::new().ok()};
+    let result = if let Some(renderer)=gpu {
+        desktop::run(renderer,options.viewport.with_title(title),create)
+    }else{
+        eframe::run_native(title,options,Box::new(move |cc|Ok(Box::new(create(&cc.egui_ctx)))))
+    };
     if let Some(clip) = bench_clip {
         let _ = std::fs::remove_file(clip);
     }

@@ -1,5 +1,11 @@
 use std::{env, path::PathBuf, process::Command};
 fn main() {
+    if env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
+        println!("cargo:rustc-link-lib=delayimp");
+        for dll in ["mfplat.dll", "mfreadwrite.dll"] {
+            println!("cargo:rustc-link-arg=/DELAYLOAD:{dll}");
+        }
+    }
     println!("cargo:rerun-if-changed=docs/assets/vrust.ico");
     println!("cargo:rerun-if-changed=scripts/Presentation.cs");
     println!("cargo:rerun-if-changed=scripts/TextLayout.cs");

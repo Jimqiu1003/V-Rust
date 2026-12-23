@@ -238,7 +238,10 @@ impl Console {
                     });
             },
         );
-        if let Some(screen) = target
+        // The native host verifies and presents only after the program draw
+        // has succeeded. Glow renders synchronously inside the call above.
+        if !crate::engine::active()
+            && let Some(screen) = target
             && self.output
             && !stage_window::present(&title, self.control_hwnd, screen, self.full)
         {

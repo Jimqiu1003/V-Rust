@@ -365,6 +365,7 @@ pub fn render(path: PathBuf, legacy_office: bool) -> Result<Probe, String> {
     let poster = pages.read(0)?;
     let size = poster.size;
     Ok(Probe {
+        matrix: None,
         path,
         kind: Kind::Still,
         fps: crate::media::Fps::default(),

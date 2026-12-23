@@ -92,6 +92,7 @@ impl Fit {
 }
 #[derive(Default)]
 pub struct Studio {
+    pub render:crate::desktop::RenderStats,
     pub find_setting: String,
     pub fit: Fit,
     pub screens: Vec<Screen>,
@@ -187,6 +188,16 @@ impl Console {
         use crate::text::tr;
         ui.strong(tr("性能与诊断", "Performance & diagnostics"));
         ui.small(crate::hardware::summary());
+        let stats=&self.studio.render;
+        if stats.adapter.is_empty(){
+            ui.small(tr("兼容渲染 · OpenGL","Compatibility · OpenGL"));
+        }else{
+            ui.small(format!("D3D11 · {}",stats.adapter));
+            ui.small(format!("{} {} · {} {} · {} {}",
+                tr("画布绘制","Stage draws"),stats.stage_draws,
+                tr("复用","Reused"),stats.reused,
+                tr("录制回读","Readbacks"),stats.readbacks));
+        }
         ui.small(format!(
             "{} {} · {} {} · {} {}",
             tr("解码线程/路", "Decoder threads/input"),
@@ -249,6 +260,7 @@ impl Console {
             d.dropped = 0;
             d.submitted = 0;
             d.first_ms = None;
+            self.studio.render.reset();
         }
         ui.add_space(8.);
         ui.separator();
@@ -270,13 +282,11 @@ impl Console {
             "视频重新加载或定位后生效。动态 HTML 保持 1080p，节目目标 30 fps。",
             "Reload or seek video to apply. Live HTML stays at 1080p with a 30 fps program target.",
         ));
-        let bounds = crate::media::decode_max();
-        ui.small(format!(
-            "{}: {}×{}",
-            tr("当前内部解码上限", "Current internal decode limit"),
-            bounds[0],
-            bounds[1]
-        ));
+        if self.decks[1].streaming() {
+            let d=&self.decks[1];
+            let mode=if d.gpu_video {"D3D11 · NV12"} else {"FFmpeg · RGB"};
+            ui.small(format!("{} · {}×{} · {}",tr("当前视频","Current video"),d.frame_size[0],d.frame_size[1],mode));
+        }
         ui.add_space(8.);
         ui.separator();
         ui.strong(tr("性能测试", "Benchmark"));
@@ -654,6 +664,7 @@ impl Console {
                                                     let id = self.next;
                                                     self.next += 1;
                                                     self.sources.push(Source {
+                                                        matrix: None,
                                                         id,
                                                         name,
                                                         camera: true,

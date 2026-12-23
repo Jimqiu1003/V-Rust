@@ -3,7 +3,7 @@ resolver = "3"
 
 [package]
 name = "v-rust"
-version = "0.17.1"
+version = "0.18.0"
 edition = "2024"
 publish = false
 license = "MIT OR Apache-2.0"
@@ -19,6 +19,9 @@ default = ["smoke"]
 smoke = []
 
 [dependencies]
+stage-gpu = { path = "stage-gpu" }
+egui-winit = { version = "0.31.1", default-features = false }
+winit = { version = "0.30.13", default-features = false, features = ["rwh_06"] }
 stage-window = { path = "stage-window" }
 raw-window-handle = "0.6"
 bytemuck = "1"

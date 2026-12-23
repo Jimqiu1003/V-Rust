@@ -28,6 +28,8 @@ struct Key {
 }
 #[derive(Serialize, Deserialize)]
 struct Header {
+    #[serde(default)]
+    matrix: Option<crate::media::Matrix>,
     key: Key,
     size: [usize; 2],
     fps: Fps,
@@ -110,7 +112,7 @@ impl Entry {
         }
         let key = Key {
             fonts,
-            version: VERSION,
+            version: if path.extension().is_some_and(|e|matches!(e.to_string_lossy().to_ascii_lowercase().as_str(),"mp4"|"mov"|"m4v"|"mkv"|"avi"|"webm"|"ts"|"wmv")){VERSION+1}else{VERSION},
             path,
             modified,
             len,
@@ -182,6 +184,7 @@ impl Entry {
             path: h.key.path,
             size: h.size,
             fps: h.fps,
+            matrix: h.matrix,
             kind: h.kind,
             length: h.length,
             audio: h.audio,
@@ -215,6 +218,7 @@ impl Entry {
             },
             size: p.size,
             fps: p.fps,
+            matrix: p.matrix,
             kind: p.kind,
             length: p.length,
             audio: p.audio,
@@ -458,6 +462,7 @@ mod tests {
         }
         let pages = Pages::cached(dir, 3);
         let p = Probe {
+            matrix: None,
             path: path.canonicalize().unwrap(),
             poster: None,
             pages: Some(std::sync::Arc::new(pages)),

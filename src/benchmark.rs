@@ -32,6 +32,8 @@ pub struct BenchConfig {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct BenchmarkReport {
+    #[serde(default)]
+    pub render:crate::desktop::RenderStats,
     pub version: String,
     pub timestamp: u64,
     pub seconds: f64,
@@ -178,6 +180,7 @@ fn write_report(cfg: &BenchConfig, report: &BenchmarkReport) {
 
 pub fn write_error(cfg: &BenchConfig, message: &str) {
     let report = BenchmarkReport {
+        render:Default::default(),
         version: env!("CARGO_PKG_VERSION").into(),
         timestamp: now_secs(),
         seconds: cfg.seconds,
@@ -352,6 +355,7 @@ impl Console {
         };
         let cfg = self.bench_run.as_ref().map(|r| &r.cfg);
         BenchmarkReport {
+            render:self.studio.render.clone(),
             version: env!("CARGO_PKG_VERSION").into(),
             timestamp: now_secs(),
             seconds: cfg.map(|c| c.seconds).unwrap_or(BENCH_SECONDS),
