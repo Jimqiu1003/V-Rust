@@ -14,15 +14,20 @@ partial class Presentation {
         return chain.Select(e=>Child(e,A+tag)).FirstOrDefault(e=>e!=null);
     }
     static int Number(IEnumerable<XElement> chain,string attr,int fallback) {
-        int value;
-        return int.TryParse(First(chain,attr,""),out value)?value:fallback;
+        return DrawingNumber(First(chain,attr,""),fallback);
     }
     static string Face(IEnumerable<XElement> chain,bool east) {
-        string face=Attr(FirstChild(chain,east?"ea":"latin"),"typeface");
+        // Empty script font entries delegate to the next style.
+        string face=First(chain.Select(e=>Child(e,A+(east?"ea":"latin"))),"typeface","");
         if(face.StartsWith("+") && theme!=null) {
             var group=theme.Descendants(A+(face.StartsWith("+mj")?"majorFont":"minorFont")).FirstOrDefault();
             face=Attr(Child(group,A+(face.EndsWith("-ea")?"ea":"latin")),"typeface");
-            if(face=="" && group!=null && east) face=Attr(group.Elements(A+"font").FirstOrDefault(f=>Attr(f,"script")=="Hans"),"typeface");
+            if(face=="" && group!=null && east){
+                var lang=First(chain,"lang","").ToLowerInvariant();
+                string script=lang.StartsWith("ja")?"Jpan":lang.StartsWith("ko")?"Hang":
+                    (lang=="zh-tw" || lang=="zh-hk" || lang=="zh-mo" || lang.StartsWith("zh-hant"))?"Hant":"Hans";
+                face=Attr(group.Elements(A+"font").FirstOrDefault(f=>Attr(f,"script")==script),"typeface");
+            }
         }
         return face=="" || face.StartsWith("+") ? (east?"Microsoft YaHei":"Calibri") : face;
     }

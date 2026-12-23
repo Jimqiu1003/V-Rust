@@ -9,7 +9,7 @@
 [![Platform](https://img.shields.io/badge/platform-Windows%20x64-0078D4.svg)](#系统要求)
 [![Release](https://img.shields.io/github/v/release/Jimqiu1003/V-Rust?include_prereleases&label=release)](https://github.com/Jimqiu1003/V-Rust/releases)
 
-> **0.16.0 · 本地彩排版**
+> **0.17.1 · 本地彩排版**
 > 适合功能试用、活动彩排和二次开发。正式活动请保留现有播出方案与硬件备用信号；已知边界见[验证与限制](#验证与限制)。
 
 ![V-Rust 控制台](docs/assets/screenshot.png)
@@ -29,7 +29,7 @@
 
 ### 下载
 
-本地 0.16.0 可运行 `V-Rust-0.16.0-Setup-x64.exe`，选择新的或空的可写目录，在完成页选择是否创建桌面快捷方式。也可直接运行解压目录中的 `V-Rust-0.16.0.exe`。
+本地 0.17.1 可运行 `V-Rust-0.17.1-Setup-x64.exe`，选择新的或空的可写目录，在完成页选择是否创建桌面快捷方式。也可直接运行解压目录中的 `V-Rust-0.17.1.exe`。
 
 **内置放映（预览版）**
 
@@ -234,7 +234,7 @@ V-Rust 源码采用 **MIT OR Apache-2.0** 双许可：
 
 **V-Rust** is an offline, native Windows x64 live production console written in Rust 2024 with egui/Glow. It provides PVW/PGM switching, transitions, cue sheets, PPT/PDF and Office playback, DirectShow camera input, a three-bus audio mixer, recording and RTMP streaming — without an account or subscription. Optional live HTML uses the system WebView2 runtime.
 
-- **Status**: 0.16.0 local build, open-source preview / rehearsal candidate. Not yet validated for full-show production; keep a backup signal path.
+- **Status**: 0.17.1 local build, open-source preview / rehearsal candidate. Not yet validated for full-show production; keep a backup signal path.
 - **Download**: see [Releases](https://github.com/Jimqiu1003/V-Rust/releases). Packages are unsigned; verify SHA-256 before running.
 - **Build**: `cargo build --release --locked --no-default-features`; see [CONTRIBUTING.md](CONTRIBUTING.md).
 - **License**: source is dual-licensed **MIT OR Apache-2.0**. Bundled FFmpeg/FFprobe binaries are GPLv3 (Gyan 9.1 full build) and are invoked as separate processes; see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).

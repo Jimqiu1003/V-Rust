@@ -212,6 +212,14 @@ public static class StagePlacement {
         $line = $line.Trim()
         if ($line -eq '') { continue }
         if ($line -eq 'stop') { break }
+        # The idle size query also runs during a stationary slide. Abort
+        # outside the recoverable navigation catch so finally closes the show.
+        if ($env:VR_SCREEN -and !$env:VR_CAPTURE) {
+            $current = [System.Windows.Forms.Screen]::FromHandle($handle)
+            if ($current.Primary -or $current.DeviceName -ne $env:VR_SCREEN -or !$current.Bounds.Equals($b)) {
+                throw 'External presentation display changed'
+            }
+        }
         try {
             switch -regex ($line) {
                 '^next$' { $view.Next() }

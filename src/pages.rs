@@ -885,6 +885,22 @@ mod tests {
     }
 
     #[test]
+    fn strict_percent_and_integer_scale_render_identically() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("percent.pptx");
+        std::fs::write(
+            &path,
+            include_bytes!("../tests/fixtures/strict-percent.zip"),
+        )
+        .unwrap();
+        let pages = media::probe(path).unwrap().pages.unwrap();
+        pages.wait_render().unwrap();
+        let a = pages.read(0).unwrap();
+        assert!(a.pixels.contains(&Color32::RED));
+        assert_eq!(a.pixels, pages.read(1).unwrap().pixels);
+    }
+
+    #[test]
     fn strict_autofit_and_manual_breaks() {
         let dir = tempfile::tempdir().unwrap();
         for ext in ["pptx", "dps", "potx"] {

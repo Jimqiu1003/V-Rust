@@ -24,8 +24,20 @@ partial class Presentation {
         return e==null ? fallback : (string)e.Attribute(key) ?? fallback;
     }
     static int Num(XElement e,string key,int fallback=0) {
+        return DrawingNumber(Attr(e,key),fallback);
+    }
+    // Strict OOXML can write 62.5% where other producers use 62500.
+    static int DrawingNumber(string raw,int fallback){
         int n;
-        return Int32.TryParse(Attr(e,key),out n) ? n : fallback;
+        var culture=System.Globalization.CultureInfo.InvariantCulture;
+        if(Int32.TryParse(raw,System.Globalization.NumberStyles.Integer,culture,out n))return n;
+        decimal pct;
+        if(raw.EndsWith("%",StringComparison.Ordinal) &&
+           Decimal.TryParse(raw.Substring(0,raw.Length-1),System.Globalization.NumberStyles.AllowDecimalPoint |
+               System.Globalization.NumberStyles.AllowLeadingSign,culture,out pct) &&
+           pct>=Int32.MinValue/1000m && pct<=Int32.MaxValue/1000m)
+            return (int)Math.Round(pct*1000m,MidpointRounding.AwayFromZero);
+        return fallback;
     }
     static XElement Child(XElement e,XName key) { return e==null ? null : e.Element(key); }
     static XElement Xml(string name) {

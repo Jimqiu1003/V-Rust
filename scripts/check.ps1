@@ -14,7 +14,9 @@ $env:VRUST_FIXTURE_2997=(Resolve-Path 'target\FHD2997.mp4').Path
 ffmpeg -hide_banner -loglevel error -f lavfi -i testsrc2=size=1920x1080:rate=60000/1001 -f lavfi -i sine=frequency=440 -t 3 -c:v libx264 -preset veryfast -pix_fmt yuv420p -c:a aac -shortest -y target\FHD5994.mp4
 if ($LASTEXITCODE) { throw 'FFmpeg 59.94 fps fixture failed' }
 $env:VRUST_FIXTURE_5994=(Resolve-Path 'target\FHD5994.mp4').Path
-cargo fmt --check
+cargo test --locked --release -p stage-window
+if ($LASTEXITCODE) { throw 'stage window tests failed' }
+cargo fmt --all --check
 if ($LASTEXITCODE) { throw 'fmt failed' }
 cargo test --locked --release --all-targets -- --include-ignored --skip office_smoke --skip batch_import_timing --nocapture
 if ($LASTEXITCODE) { throw 'tests failed' }

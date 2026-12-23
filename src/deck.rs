@@ -88,7 +88,7 @@ pub enum Tick {
 // playhead with wall time between updates and ease it toward the audio clock,
 // keeping frame boundaries evenly spaced without letting audio drift far away.
 fn follow_clock(pos: f64, dt: f64, target: f64) -> f64 {
-    pos + dt + ((target - pos) * 0.08).clamp(-0.004, 0.004)
+    pos + (dt + ((target - pos) * 0.08).clamp(-0.004, 0.004)).max(0.)
 }
 
 // A brief late tick may leave a few frames queued. Show one per tick so the
@@ -398,6 +398,11 @@ mod tests {
                 assert!((32.5..=34.2).contains(&gap), "{hz} Hz tick: {gap:.1} ms");
             }
         }
+    }
+
+    #[test]
+    fn rapid_repaints_do_not_reverse_the_playhead() {
+        assert_eq!(follow_clock(1., 0.001, 0.94), 1.);
     }
 
     #[test]

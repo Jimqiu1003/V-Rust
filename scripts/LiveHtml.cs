@@ -130,7 +130,9 @@ sealed class LiveHtml : Form {
             controller=await env.CreateCoreWebView2ControllerAsync(Handle);
             controller.ShouldDetectMonitorScaleChanges=false;
             controller.RasterizationScale=1;
-            controller.Bounds=ClientRectangle;
+            // WinForms clamps top-level windows to the scaled desktop.
+            // The offscreen browser has its own fixed pixel contract.
+            controller.Bounds=new Rectangle(0,0,1920,1080);
             controller.IsVisible=true;
             var web=controller.CoreWebView2;
             web.IsMuted=true;
