@@ -1088,9 +1088,9 @@ impl Console {
 }
 impl eframe::App for Console {
     fn raw_input_hook(&mut self, _ctx: &Context, input: &mut RawInput) {
-        #[cfg(feature="smoke")]
-        if self.smoke && std::env::var_os("VRUST_LIGHT_CHECK").is_some(){
-            input.system_theme=Some(Theme::Light);
+        #[cfg(feature = "smoke")]
+        if self.smoke && std::env::var_os("VRUST_LIGHT_CHECK").is_some() {
+            input.system_theme = Some(Theme::Light);
         }
         if self.smoke
             && input.viewport_id == ViewportId::ROOT
@@ -1117,7 +1117,7 @@ impl eframe::App for Console {
     }
 }
 impl Console {
-    fn update_console(&mut self,ctx:&Context) {
+    fn update_console(&mut self, ctx: &Context) {
         if ctx.input(|i| i.viewport().close_requested()) && !self.exit {
             ctx.send_viewport_cmd(ViewportCommand::CancelClose);
             self.dialog = Dialog::Exit;
@@ -1219,40 +1219,48 @@ fn main() -> eframe::Result {
             .with_icon(widgets::icon()),
         ..Default::default()
     };
-    let create=move |ctx:&Context| {
-            let mut app = Console::new(ctx);
-            let mut paths = Vec::new();
-            for arg in std::env::args_os().skip(1) {
-                if arg == "--benchmark" {
-                    continue;
-                }
-                if cfg!(feature = "smoke") && arg == "--smoke" {
-                    app.smoke = true;
-                    match std::env::var("VRUST_DIALOG_CHECK").as_deref() {
-                        Ok("settings") => app.dialog = Dialog::Settings,
-                        Ok("slides") => app.dialog = Dialog::SlideHelp,
-                        Ok("keys") => app.dialog = Dialog::Help,
-                        _ => {}
-                    }
-                    if std::env::var_os("VRUST_PLATES_CHECK").is_some() {
-                        app.toggle_plates();
-                    }
-                } else {
-                    paths.push(PathBuf::from(arg));
-                }
+    let create = move |ctx: &Context| {
+        let mut app = Console::new(ctx);
+        let mut paths = Vec::new();
+        for arg in std::env::args_os().skip(1) {
+            if arg == "--benchmark" {
+                continue;
             }
-            app.enqueue(paths);
-            if let Some(cfg) = bench_cfg {
-                app.init_benchmark(ctx, cfg);
+            if cfg!(feature = "smoke") && arg == "--smoke" {
+                app.smoke = true;
+                match std::env::var("VRUST_DIALOG_CHECK").as_deref() {
+                    Ok("settings") => app.dialog = Dialog::Settings,
+                    Ok("slides") => app.dialog = Dialog::SlideHelp,
+                    Ok("keys") => app.dialog = Dialog::Help,
+                    _ => {}
+                }
+                if std::env::var_os("VRUST_PLATES_CHECK").is_some() {
+                    app.toggle_plates();
+                }
+            } else {
+                paths.push(PathBuf::from(arg));
             }
-            app
+        }
+        app.enqueue(paths);
+        if let Some(cfg) = bench_cfg {
+            app.init_benchmark(ctx, cfg);
+        }
+        app
     };
-    let title=concat!("V-Rust    ", env!("CARGO_PKG_VERSION"));
-    let gpu=if std::env::var_os("VRUST_USE_GLOW").is_some(){None}else{stage_gpu::Renderer::new().ok()};
-    let result = if let Some(renderer)=gpu {
-        desktop::run(renderer,options.viewport.with_title(title),create)
-    }else{
-        eframe::run_native(title,options,Box::new(move |cc|Ok(Box::new(create(&cc.egui_ctx)))))
+    let title = concat!("V-Rust    ", env!("CARGO_PKG_VERSION"));
+    let gpu = if std::env::var_os("VRUST_USE_GLOW").is_some() {
+        None
+    } else {
+        stage_gpu::Renderer::new().ok()
+    };
+    let result = if let Some(renderer) = gpu {
+        desktop::run(renderer, options.viewport.with_title(title), create)
+    } else {
+        eframe::run_native(
+            title,
+            options,
+            Box::new(move |cc| Ok(Box::new(create(&cc.egui_ctx)))),
+        )
     };
     if let Some(clip) = bench_clip {
         let _ = std::fs::remove_file(clip);

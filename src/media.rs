@@ -29,12 +29,20 @@ pub fn decode_max() -> [usize; 2] {
 }
 /// Video playback keeps the source raster. Retain the explicit legacy mode
 /// and bound allocations for oversized/untrusted media.
-pub fn video_size(size:[usize;2])->[usize;2] {
-    if LOW_END.load(Ordering::Relaxed) {return fit_within(size,decode_bounds(true))}
-    if size.contains(&0){return [W,H]}
-    if size[0].max(size[1])>8192 || size[0].saturating_mul(size[1])>8192*4320 {
-        let limit=if size[0]>=size[1]{[8192,4320]}else{[4320,8192]};
-        return fit_within(size,limit);
+pub fn video_size(size: [usize; 2]) -> [usize; 2] {
+    if LOW_END.load(Ordering::Relaxed) {
+        return fit_within(size, decode_bounds(true));
+    }
+    if size.contains(&0) {
+        return [W, H];
+    }
+    if size[0].max(size[1]) > 8192 || size[0].saturating_mul(size[1]) > 8192 * 4320 {
+        let limit = if size[0] >= size[1] {
+            [8192, 4320]
+        } else {
+            [4320, 8192]
+        };
+        return fit_within(size, limit);
     }
     size
 }
@@ -352,7 +360,7 @@ pub fn probe_with_legacy(path: PathBuf, legacy_office: bool) -> Result<Probe, St
     let audio = has("audio") && kind != Kind::Still;
     let mut size = [W, H];
     let mut fps = Fps::default();
-    let mut matrix=None;
+    let mut matrix = None;
     if let Some(v) = data["streams"]
         .as_array()
         .and_then(|a| a.iter().find(|s| s["codec_type"] == "video"))
@@ -368,8 +376,8 @@ pub fn probe_with_legacy(path: PathBuf, legacy_office: bool) -> Result<Probe, St
         if rotation % 180 != 0 {
             size.swap(0, 1);
         }
-        if kind == Kind::Clip && rotation==0 {
-            matrix=video_matrix(v);
+        if kind == Kind::Clip && rotation == 0 {
+            matrix = video_matrix(v);
         }
         fps = parse_rate(&v["avg_frame_rate"])
             .or_else(|| parse_rate(&v["r_frame_rate"]))
@@ -429,26 +437,35 @@ pub fn probe_with_legacy(path: PathBuf, legacy_office: bool) -> Result<Probe, St
         poster,
     })
 }
-#[derive(Clone, Copy,Debug,PartialEq,Eq,serde::Serialize,serde::Deserialize)]
-pub enum Matrix { Bt601, Bt709 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum Matrix {
+    Bt601,
+    Bt709,
+}
 
 // Match libswscale's BT.601 default for untagged SDR. Other transfer
 // functions, variable rates, edit offsets and rotations stay with FFmpeg.
-fn video_matrix(v:&serde_json::Value)->Option<Matrix>{
-    let attr=|name:&str|v[name].as_str().unwrap_or("unknown");
-    if !matches!(attr("codec_name"),"h264"|"hevc") ||
-        attr("pix_fmt")!="yuv420p" ||
-        !matches!(attr("color_range"),"unknown"|"tv") ||
-        !matches!(attr("color_transfer"),"unknown"|"bt709"|"smpte170m"|"bt470bg") ||
-        !matches!(attr("field_order"),"unknown"|"progressive") ||
-        attr("start_time").parse::<f64>().is_ok_and(|s|s.abs()>0.001) ||
-        parse_rate(&v["avg_frame_rate"])?!=parse_rate(&v["r_frame_rate"])? {
+fn video_matrix(v: &serde_json::Value) -> Option<Matrix> {
+    let attr = |name: &str| v[name].as_str().unwrap_or("unknown");
+    if !matches!(attr("codec_name"), "h264" | "hevc")
+        || attr("pix_fmt") != "yuv420p"
+        || !matches!(attr("color_range"), "unknown" | "tv")
+        || !matches!(
+            attr("color_transfer"),
+            "unknown" | "bt709" | "smpte170m" | "bt470bg"
+        )
+        || !matches!(attr("field_order"), "unknown" | "progressive")
+        || attr("start_time")
+            .parse::<f64>()
+            .is_ok_and(|s| s.abs() > 0.001)
+        || parse_rate(&v["avg_frame_rate"])? != parse_rate(&v["r_frame_rate"])?
+    {
         return None;
     }
-    match attr("color_space"){
-        "bt709"=>Some(Matrix::Bt709),
-        "unknown"|"smpte170m"|"bt470bg"=>Some(Matrix::Bt601),
-        _=>None
+    match attr("color_space") {
+        "bt709" => Some(Matrix::Bt709),
+        "unknown" | "smpte170m" | "bt470bg" => Some(Matrix::Bt601),
+        _ => None,
     }
 }
 /// The reader owns the child and reaps it on EOF or consumer cancellation.
@@ -705,6 +722,28 @@ mod tests {
             }
             assert!(frames.contains(&count), "{env}: frames={count}");
         }
+    }
+    #[test]
+    fn native_video_matrix_requires_simple_sdr_cfr() {
+        let base = serde_json::json!({
+            "codec_name":"h264","pix_fmt":"yuv420p","color_range":"tv",
+            "color_transfer":"unknown","field_order":"progressive",
+            "start_time":"0.000000","avg_frame_rate":"30/1","r_frame_rate":"30/1",
+            "color_space":"unknown"
+        });
+        assert_eq!(video_matrix(&base), Some(Matrix::Bt601));
+        let mut tagged = base.clone();
+        tagged["color_space"] = "bt709".into();
+        assert_eq!(video_matrix(&tagged), Some(Matrix::Bt709));
+        let mut ten_bit = base.clone();
+        ten_bit["pix_fmt"] = "yuv420p10le".into();
+        assert_eq!(video_matrix(&ten_bit), None);
+        let mut vfr = base.clone();
+        vfr["avg_frame_rate"] = "2997/100".into();
+        assert_eq!(video_matrix(&vfr), None);
+        let mut bt2020 = base;
+        bt2020["color_space"] = "bt2020nc".into();
+        assert_eq!(video_matrix(&bt2020), None);
     }
 }
 #[cfg(test)]

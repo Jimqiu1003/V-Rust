@@ -1,11 +1,14 @@
 //! Each deck owns its playhead and decoder. A take moves the prepared deck.
-use crate::{engine::{Frame,Stream},media::{self, Fps, H, Kind, W}};
+use crate::{
+    engine::{Frame, Stream},
+    media::{self, Fps, H, Kind, W},
+};
 use eframe::egui::{Context, TextureHandle};
 use std::{path::PathBuf, time::Instant};
 
 #[derive(Clone)]
 pub struct Source {
-    pub matrix:Option<media::Matrix>,
+    pub matrix: Option<media::Matrix>,
     pub id: usize,
     pub size: [usize; 2],
     pub name: String,
@@ -121,10 +124,16 @@ impl Deck {
         let stream = if s.camera {
             Some(Stream::Pipe(media::camera(&s.name)))
         } else {
-            s.path
-                .as_ref()
-                .filter(|_| s.kind == Kind::Clip)
-                .map(|p| Stream::open(p,at,looped,frame_size,fps,s.matrix.filter(|_|frame_size==s.size)))
+            s.path.as_ref().filter(|_| s.kind == Kind::Clip).map(|p| {
+                Stream::open(
+                    p,
+                    at,
+                    looped,
+                    frame_size,
+                    fps,
+                    s.matrix.filter(|_| frame_size == s.size),
+                )
+            })
         };
         let frame = if stream.is_none() {
             s.poster.clone()
@@ -302,7 +311,7 @@ impl Deck {
             }
             if let Some(bytes) = latest {
                 self.fallback = matches!(&bytes,Frame::Rgb(rgb) if rgb.fallback);
-                self.gpu_video=matches!(&bytes,Frame::Gpu(_));
+                self.gpu_video = matches!(&bytes, Frame::Gpu(_));
                 if let Some(t) = self.requested.take() {
                     self.first_ms = Some(t.elapsed().as_millis());
                 }
@@ -317,7 +326,7 @@ impl Deck {
                     if std::mem::take(&mut self.pinned) {
                         self.frame = None;
                     }
-                    bytes.publish(ctx,&mut self.frame,self.frame_size);
+                    bytes.publish(ctx, &mut self.frame, self.frame_size);
                 }
             }
             if self.live || self.shown < 0 {
@@ -371,8 +380,8 @@ mod tests {
         clip.size = [1080, 1920];
         let deck = Deck::cue(&clip, 0., false, false);
         assert_eq!(deck.frame_size, [1080, 1920]);
-        clip.size=[3840,2160];
-        assert_eq!(Deck::cue(&clip,0.,false,false).frame_size,clip.size);
+        clip.size = [3840, 2160];
+        assert_eq!(Deck::cue(&clip, 0., false, false).frame_size, clip.size);
     }
 
     #[test]

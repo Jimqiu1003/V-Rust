@@ -112,7 +112,16 @@ impl Entry {
         }
         let key = Key {
             fonts,
-            version: if path.extension().is_some_and(|e|matches!(e.to_string_lossy().to_ascii_lowercase().as_str(),"mp4"|"mov"|"m4v"|"mkv"|"avi"|"webm"|"ts"|"wmv")){VERSION+1}else{VERSION},
+            version: if path.extension().is_some_and(|e| {
+                matches!(
+                    e.to_string_lossy().to_ascii_lowercase().as_str(),
+                    "mp4" | "mov" | "m4v" | "mkv" | "avi" | "webm" | "ts" | "wmv"
+                )
+            }) {
+                VERSION + 1
+            } else {
+                VERSION
+            },
             path,
             modified,
             len,

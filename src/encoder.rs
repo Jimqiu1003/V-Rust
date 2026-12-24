@@ -124,13 +124,20 @@ impl Console {
                 self.request_exit(ctx);
             }
         } else {
-            ctx.request_repaint_after(Duration::from_millis(12));
+            // The record surface resends its cached frame and the encoder
+            // repeats it on its own clock. Only poll for completion; playback
+            // and input events drive repaints while the picture is changing.
+            ctx.request_repaint_after(Duration::from_millis(100));
         }
     }
     pub fn capture_stage(&mut self, ui: &Ui) {
-        if crate::engine::active(){return}
+        if crate::engine::active() {
+            return;
+        }
         let size = (ui.max_rect().size() * ui.ctx().pixels_per_point()).round();
-        let Some(tx)=self.capture_sender([size.x as usize,size.y as usize]) else {return};
+        let Some(tx) = self.capture_sender([size.x as usize, size.y as usize]) else {
+            return;
+        };
         ui.painter().add(PaintCallback {
             rect: ui.max_rect(),
             callback: Arc::new(eframe::egui_glow::CallbackFn::new(move |info, painter| {
@@ -140,7 +147,7 @@ impl Console {
             })),
         });
     }
-    pub fn capture_sender(&mut self,size:[usize;2])->Option<Sender<Arc<ColorImage>>>{
+    pub fn capture_sender(&mut self, size: [usize; 2]) -> Option<Sender<Arc<ColorImage>>> {
         let Some(s) = &mut self.studio.session else {
             return None;
         };
