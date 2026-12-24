@@ -45,6 +45,10 @@ impl Session {
         let t = self.started.elapsed().as_secs();
         format!("{kind}  {:02}:{:02}:{:02}", t / 3600, t / 60 % 60, t % 60)
     }
+    pub fn accepts_capture(&self, size: [usize; 2]) -> bool {
+        !self.stopping && self.size.is_none_or(|old| old == size)
+    }
+
     pub fn finish(&mut self) {
         self.stopping = true;
         let _ = self.stop.try_send(());

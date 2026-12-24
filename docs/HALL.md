@@ -115,14 +115,14 @@
 - 接手 codex 未提交工作：以 `1a8bc76` 保存原始 WIP 快照并建立独立工作树 `engine-018`，修正 `desktop.rs::common_scale` 的 Pos2/Vec2 编译错误后继续。
 - 默认宿主改用 winit + egui-winit + D3D11（`src/desktop.rs`、`src/engine.rs`、`stage-gpu/`）绘制控制台、预监、节目、四路叠加与离屏录制；egui 场景按顶点、裁剪与纹理版本比较，静止或冻结时复用前缓冲和缓存录制帧。D3D11 不可用或 `VRUST_USE_GLOW=1` 时回退原 eframe/Glow 路径。
 - 支持的 H.264/HEVC、yuv420p、CFR、SDR、无旋转/编辑偏移的视频经 Media Foundation 解到 DXGI NV12 纹理，在 GPU 上做 BT.601/BT.709 转换、叠加、裁剪与转场；默认保留源分辨率（低配开关仍降到 960×540）。其他格式、VFR、旋转、10-bit/BT.2020、非零 start_time 或 MF/设备不支持时回退 FFmpeg。设备先请求 `D3D11_CREATE_DEVICE_VIDEO_SUPPORT`，WARP 或无视频支持的设备退回无该标志的创建路径。`video_matrix` 对未标注 SDR 沿用 FFmpeg 的 BT.601 默认，视频缓存版本加一。
-- 录制：无外屏时使用 1920×1080 离屏 D3D11 表面；有外屏时从节目表面回读，分辨率随外屏，不另建窗口；画面变化才回读。冻结/转场继续持有旧纹理。`encode_tick` 改为 100 ms 轮询完成，不再用 12 ms 强推重绘；画面变化由播放和输入事件驱动。性能页与 `smoke.json`/`benchmark.json` 增加节目绘制/复用、控制台绘制、回读次数、提交/回读/控制台耗时与画布更新帧率。
+- 录制：无外屏时使用 1920×1080 离屏 D3D11 表面；有外屏时从节目表面回读，分辨率随外屏，不另建窗口。画面变化才回读，每幅画面最多回读一次；缓存帧在编码队列有空位时重发，不因队列满而清空缓存或强制重绘。冻结/转场继续持有旧纹理。`encode_tick` 改为 100 ms 轮询完成，不再用 12 ms 强推重绘；画面变化由播放和输入事件驱动。性能页与 `smoke.json`/`benchmark.json` 增加节目绘制/复用、控制台绘制、回读次数、提交/回读/控制台耗时与画布更新帧率。
 - UI 异常根因：学校电脑的 Windows 浅色主题会在启动后把 egui 控件切到浅色，而自绘面板固定深色，导致设置页白底输入框和深底黑字。`widgets::style` 启动即设置 `ctx.set_theme(Theme::Dark)`；新增浅/深/无/再浅主题切换回归测试。
 
 验证（2026-12-24，开发机：Windows，Intel UHD Graphics 虚拟显示，4 逻辑核预算；均非礼堂）：
 - `cargo fmt --check`、`cargo clippy --release --locked --all-targets -- -D warnings`、Release 构建通过。测试：`v_rust` 库 7 项、应用 98 项通过（16 项需现场/交互夹具的测试跳过）、文档 1 项；`stage-window` 2 项通过（1 项需双屏跳过）；`stage-gpu` 2 项通过，其中 `hardware_video`（`VRUST_FIXTURE=target/FHD.mp4`）在 Intel UHD 上硬解并绘制 90 帧，seek/回环检查通过。
 - 浅色系统主题回归：`VRUST_LIGHT_CHECK=1` + `--smoke` + 设置页在 `2010×1215` 截图下输入框和文字保持深色主题；`VRUST_USE_GLOW=1` 兼容路径同样通过。
-- 1080p 原生路径录制冒烟（`--smoke target/long.mp4`，静音、录制、冻结、叠加、应急）：`native_video=true`，`frames_read=274`、`submitted=274`、`skipped=0`、首帧 95 ms，编码正常结束；冻结期间复用同一帧纹理（`reused=363`、`stage_draws=202`、回读 150 次）。抽取 `record-02` 成片帧复核：`1920×1080` H.264/AAC、约 29.93 fps，testsrc2 色彩正常，冻结段与黑场段符合预期。
-- 3 次 10 秒 1080p30 录制基准（独立进程）：0.18.0 两次 A（0 跳帧）、一次 B（2 跳帧），首帧 94–102 ms；0.17.1 基线三次均为 A（0 跳帧），首帧 144–216 ms。更早的对照轮次基线出现过 21/2 次跳帧（首帧 681/245 ms），同一虚拟机结果波动较大。**不能据此宣称整体性能已超越 vMix**：本轮未在同一台 GT 1030 上与 vMix 做同场景对照，也未把噪声较大的 Windows GPU 计数器读数作为验收依据。
+- 1080p 原生路径录制冒烟（`--smoke target/long.mp4`，静音、录制、冻结、叠加、应急）：`native_video=true`，`frames_read=273`、`submitted=273`、`skipped=0`、首帧 108 ms，编码正常结束；冻结期间复用同一帧纹理（`reused=270`、`stage_draws=152`、回读 151 次）。抽取早先一轮 `record-02` 成片帧复核：`1920×1080` H.264/AAC、约 29.93 fps，testsrc2 色彩正常，冻结段与黑场段符合预期。
+- 最终缓存方案连续 3 次 10 秒 1080p30 录制基准（独立进程）：三次均 A（0 跳帧），首帧 105–140 ms，`stage_draws` 301–302 对应 `gpu_frames` 301，画布更新约 30 fps，提交 0.05–0.09 ms/帧、回读 5.9–6.5 ms/帧，编码正常结束。同轮次 0.17.1 基线为 C（139 跳帧，首帧 227 ms）、B（2 跳帧，首帧 272 ms）、A（0 跳帧，首帧 199 ms）；但基线在不同时段也曾连续三次 A（首帧 144–216 ms），同一虚拟机波动明显。**不能据此宣称整体性能已超越 vMix**：本轮未在同一台 GT 1030 上与 vMix 做同场景对照，也未把噪声较大的 Windows GPU 计数器读数作为验收依据。
 - 4K 离屏录制（`VRUST_4K_CHECK=1` 测试开关）在该 Intel UHD 虚拟机读到 139 帧、提交 108 帧、跳 31 帧，未达 30 fps 实时；该测试包含 4K 回读与 libx264 编码，不代表 4K 纯输出。4K 录制在 GT 1030/学校 CPU 上是否可用需实测，不把 4K 录制列为已完成指标。
 
 待现场/后续：

@@ -348,15 +348,22 @@ impl Desktop {
             record_size()
         };
         t.surface.resize(size)?;
+        let capture_active = is_program
+            && self
+                .app
+                .studio
+                .session
+                .as_ref()
+                .is_some_and(|s| s.accepts_capture(size.map(|n| n as usize)));
         let tx = if is_program {
             self.app.capture_sender(size.map(|n| n as usize))
         } else {
             None
         };
-        if self.app.studio.session.is_none() {
-            t.capture = None
+        if !capture_active {
+            t.capture = None;
         }
-        force |= tx.is_some() && t.capture.is_none();
+        force |= capture_active && t.capture.is_none();
         let started = Instant::now();
         let jobs = self.ctx.tessellate(out.shapes, out.pixels_per_point);
         let changed = self
@@ -389,15 +396,21 @@ impl Desktop {
         if changed {
             t.capture = None;
         }
-        if let Some(tx) = tx {
-            if t.capture.is_none() {
-                let started = Instant::now();
-                t.capture = Some(Arc::new(t.surface.read()?));
-                let stats = &mut self.app.studio.render;
-                stats.readback_ms = ema(stats.readback_ms, started.elapsed().as_secs_f32() * 1000.);
-                stats.readbacks += 1;
-            }
-            let _ = tx.try_send(t.capture.clone().unwrap());
+        // Read back at most once per changed picture, even if the encoder is
+        // briefly behind; the cached frame is resent whenever queue space is
+        // available so the bounded channel stays fed without forcing redraws.
+        if capture_active && t.capture.is_none() {
+            let started = Instant::now();
+            let image = Arc::new(t.surface.read()?);
+            let stats = &mut self.app.studio.render;
+            stats.readback_ms = ema(stats.readback_ms, started.elapsed().as_secs_f32() * 1000.);
+            stats.readbacks += 1;
+            t.capture = Some(image);
+        }
+        if let Some(tx) = tx
+            && let Some(image) = &t.capture
+        {
+            let _ = tx.try_send(image.clone());
         }
         if let Some(user_data) = shot {
             let image = Arc::new(t.surface.read()?);
