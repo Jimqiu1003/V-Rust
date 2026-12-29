@@ -20,6 +20,7 @@ partial class Presentation {
             public int step,ms,delay,first,last;
             public bool visible;
             public PointF[] route;
+            public int accel,decel;
             public IEnumerable<string> Keys(){
                 if(first<0) yield return id;
                 else for(int i=first;i<=last;i++) yield return id+":"+i;
@@ -85,6 +86,7 @@ partial class Presentation {
             if(parent!=null && Attr(parent,"nodeType")=="")
                 delay+=Num(Child(Child(parent,P+"stCondLst"),P+"cond"),"delay");
             var change=new Change{id=id,fx=fx,visible=move||Attr(n,"presetClass")=="entr",route=route,
+                accel=Num(n,"accel"),decel=Num(n,"decel"),
                 first=first,last=last,delay=Math.Min(10000,Math.Max(0,delay)),
                 ms=fx=="cut"?16:Math.Max(16,Math.Min(10000,time>1?time:450))};
             if(trigger!="withEffect" || effects.Count==1)
@@ -94,7 +96,7 @@ partial class Presentation {
             changes.Add(change);
             if(changes.Count>1024 || initial.Count>8192 || changes.Sum(c=>c.last-c.first+1)>16384) throw new InvalidDataException("Animation limit exceeded");
         }
-        static void WritePlane(BinaryWriter writer,Bitmap layer,Change c){
+        static void WritePlane(BinaryWriter writer,Bitmap layer,Change c,int left=0,int top=0){
             using(var bytes=new MemoryStream()){
                 layer.Save(bytes,ImageFormat.Png);
                 writer.Write(c==null?"static":Cue(c.fx,c.ms,false));
@@ -102,6 +104,10 @@ partial class Presentation {
                 writer.Write(c!=null && !c.visible);
                 var route=c==null?null:c.route;
                 writer.Write(route==null?0:route.Length);
+                if(route!=null){
+                    writer.Write(left);writer.Write(top);
+                    writer.Write(c.accel);writer.Write(c.decel);
+                }
                 if(route!=null) foreach(var point in route){writer.Write(point.X);writer.Write(point.Y);}
                 writer.Write((int)bytes.Length);
                 writer.Write(bytes.GetBuffer(),0,(int)bytes.Length);
@@ -140,6 +146,22 @@ partial class Presentation {
                     foreach(var item in group){
                         g.Clear(Color.Transparent);
                         mask[id]=0;
+                        if(item.route!=null){
+                            // Include everything that can enter the slide along the path.
+                            int left=Math.Max(0,(int)Math.Ceiling(item.route.Max(p=>p.X)));
+                            int top=Math.Max(0,(int)Math.Ceiling(item.route.Max(p=>p.Y)));
+                            int w=width+left+Math.Max(0,(int)Math.Ceiling(-item.route.Min(p=>p.X)));
+                            int h=height+top+Math.Max(0,(int)Math.Ceiling(-item.route.Min(p=>p.Y)));
+                            if(w>4800 || h>4800 || w*h>6000000) throw new InvalidDataException("Motion bounds");
+                            using(var expanded=new Bitmap(w,h,PixelFormat.Format32bppArgb))
+                            using(var canvas=Graphics.FromImage(expanded)){
+                                Quality(canvas);
+                                canvas.TranslateTransform(left,top);
+                                Draw(canvas,shape,links,layout,mask,step,0,item.first,item.last);
+                                WritePlane(writer,expanded,item,left,top);
+                            }
+                            continue;
+                        }
                         Draw(g,shape,links,layout,mask,step,0,item.first,item.last);
                         WritePlane(writer,layer,item);
                     }

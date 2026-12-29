@@ -154,7 +154,9 @@ impl Console {
             && let Some(pages) = &s.pages
             && *index < pages.count
         {
-            if let Some(tex) = frame {
+            if let Some(tex) = frame
+                && !pages.opening(*index, *step)
+            {
                 deck.frame = Some(tex.clone());
                 deck.page_thumb = thumb.clone();
                 deck.size = tex.size();

@@ -413,6 +413,7 @@ partial class Presentation {
         }
         static string Effect(string kind,string dir) {
             string key=kind.ToLowerInvariant();
+            if(key=="strips(downleft)")return "stripsdownleft";
             if(key.StartsWith("blinds")) return dir=="vert"||key.Contains("vertical")?"vertical":"horizontal";
             if(key.StartsWith("barn")||key=="split") return dir=="horz"||key.Contains("horizontal")?"barny":"barnx";
             if(key.StartsWith("wipe")) return dir=="u"||key.Contains("up")?"wipeup":dir=="l"||key.Contains("left")?"wipeleft":dir=="r"||key.Contains("right")?"wiperight":"wipedown";

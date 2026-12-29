@@ -25,6 +25,7 @@ pub enum Effect {
     Spin,
     Zoom,
     Move,
+    Stripsdownleft,
 }
 #[derive(Clone, Copy, Debug, Default, serde::Serialize, serde::Deserialize)]
 pub struct Cue {
@@ -164,6 +165,11 @@ impl Motion {
                 Effect::Wiperight if ((x - l) as f32) < bw * t => i,
                 Effect::Wipeup if (d - y) as f32 <= bh * t => i,
                 Effect::Wipedown if ((y - u) as f32) < bh * t => i,
+                Effect::Stripsdownleft
+                    if strips_down_left((x - l) as f32 / bw, (y - u) as f32 / bh) <= t =>
+                {
+                    i
+                }
                 Effect::Wheel
                     if (((x as f32 - cx).atan2(cy - y as f32) / std::f32::consts::TAU)
                         * self.cue.spokes.max(1) as f32)
@@ -227,6 +233,10 @@ impl Motion {
     }
 }
 
+pub fn strips_down_left(x: f32, y: f32) -> f32 {
+    (1. - x + (y * 16.).floor() / 16.) * 0.5
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -252,6 +262,7 @@ mod tests {
             Effect::Wiperight,
             Effect::Wipeup,
             Effect::Wipedown,
+            Effect::Stripsdownleft,
         ] {
             let m = Motion::new(
                 a.clone(),

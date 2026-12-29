@@ -18,7 +18,10 @@ cargo test --locked --release -p stage-window
 if ($LASTEXITCODE) { throw 'stage window tests failed' }
 cargo fmt --all --check
 if ($LASTEXITCODE) { throw 'fmt failed' }
-cargo test --locked --release --all-targets -- --include-ignored --skip office_smoke --skip batch_import_timing --nocapture
+$fixtureArgs = @()
+# This optional regression uses a specific 12-slide deck supplied by the operator.
+if (!$env:VRUST_PPT) { $fixtureArgs = @('--skip','opening_replay_and_offscreen_group') }
+cargo test --locked --release --all-targets -- --include-ignored --skip office_smoke --skip batch_import_timing @fixtureArgs --nocapture
 if ($LASTEXITCODE) { throw 'tests failed' }
 cargo test --locked --release --doc
 if ($LASTEXITCODE) { throw 'doc test failed' }

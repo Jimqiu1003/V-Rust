@@ -49,6 +49,9 @@ impl Steps {
     }
 }
 impl Pages {
+    pub fn opening(&self, page: usize, step: usize) -> bool {
+        step > 0 && (1..=step).all(|s| self.automatic(page, s))
+    }
     pub fn automatic(&self, n: usize, step: usize) -> bool {
         self.effects
             .get(n)
@@ -389,9 +392,7 @@ pub type Pending = crossbeam_channel::Receiver<(
 )>;
 
 impl Console {
-    /// Advance one animation step, crossing to the next page when exhausted.
-    ///
-    /// Absolute jumps always reset to the first state of a page.
+    /// Resolve a deferred page before applying relative navigation.
     pub(crate) fn apply_page_request(&mut self, ctx: &Context) {
         if !self.bus.locked()
             && let Some((id, page)) = self.page_request.take()
@@ -499,7 +500,10 @@ impl Console {
         deck.target_page = Some((n, step));
         deck.pending = Some(rx);
         let (old_page, old_step) = (deck.page, deck.step);
-        let fx = if (n == old_page && step == old_step + 1) || (n == old_page + 1 && step == 0) {
+        // PVW shows a static composition. Only PGM spends the opening timeline.
+        let fx = if i == 0 && (step == 0 || pages.opening(n, step)) {
+            crate::motion::Cue::default()
+        } else if (n == old_page && step == old_step + 1) || (n == old_page + 1 && step == 0) {
             pages
                 .effects
                 .get(n)
@@ -560,6 +564,11 @@ impl Console {
                 }
                 match result {
                     Ok(img) => {
+                        if n != d.page || wanted == 0 {
+                            d.entry_frame = None;
+                        } else if d.step == 0 {
+                            d.entry_frame = d.frame.clone();
+                        }
                         let old_thumb = d.page_thumb.take();
                         d.page_thumb = Some(crate::resume::thumbnail(ctx, &img));
                         d.office_frame = None;
@@ -592,6 +601,7 @@ impl Console {
             }
             let (id, page, step) = (d.id, d.page, d.step);
             if d.pending.is_none()
+                && (i == 0 || self.transition.is_none())
                 && d.motion.is_none()
                 && !d.auto_failed
                 && d.office_frame.is_none()
@@ -960,6 +970,147 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires VRUST_PPT with automatic blinds and a vertical group path"]
+    fn opening_replay_and_offscreen_group() {
+        let ctx = Context::default();
+        let mut app = Console::new(&ctx);
+        app.prefs.resume = None;
+        app.enqueue(vec![std::env::var_os("VRUST_PPT").unwrap().into()]);
+        let wait = |app: &mut Console| {
+            let start = Instant::now();
+            loop {
+                app.events(&ctx);
+                app.tick(&ctx);
+                app.poll_pages(&ctx);
+                if app.jobs.busy == 0
+                    && app.page_request.is_none()
+                    && app.decks[..2]
+                        .iter()
+                        .all(|d| d.pending.is_none() && d.motion.is_none())
+                {
+                    break;
+                }
+                assert!(start.elapsed() < Duration::from_secs(90), "{}", app.note);
+                thread::sleep(Duration::from_millis(8));
+            }
+        };
+        wait(&mut app);
+        let doc = app.src(5).pages.clone().unwrap();
+        doc.wait_render().unwrap();
+        app.add_title("other".into());
+        app.cue(5);
+        wait(&mut app);
+        for page in [0, 0, 1] {
+            if app.decks[0].page != page {
+                app.jump(0, page, &ctx);
+            }
+            wait(&mut app);
+            assert_eq!(app.decks[0].step, 1);
+            app.last_take = None;
+            app.take(crate::Fx::Cut);
+            assert_eq!(
+                (app.bus.program, app.decks[1].page, app.decks[1].step),
+                (5, page, 0)
+            );
+            let start = Instant::now();
+            while app.decks[1].motion.is_none() {
+                app.poll_pages(&ctx);
+                assert!(start.elapsed() < Duration::from_secs(12));
+                thread::sleep(Duration::from_millis(5));
+            }
+            wait(&mut app);
+            println!(
+                "page {} opening completed in {:?}",
+                page + 1,
+                start.elapsed()
+            );
+            assert_eq!(app.decks[1].step, 1);
+            app.cue(6);
+            app.take(crate::Fx::Cut);
+            assert_eq!(app.bus.program, 6);
+            app.cue(6);
+            app.cue(5);
+            wait(&mut app);
+            assert_eq!(app.decks[0].page, page);
+        }
+        let target = doc.read_step(1, 1).unwrap();
+        app.jump(0, 0, &ctx);
+        wait(&mut app);
+        app.last_take = None;
+        app.take(crate::Fx::Cut);
+        wait(&mut app);
+        app.step_forward(1, &ctx);
+        let started = Instant::now();
+        let mut seen = Vec::new();
+        loop {
+            app.poll_pages(&ctx);
+            let d = &app.decks[1];
+            if d.motion.is_some() && seen.last() != Some(&(d.page, d.step)) {
+                seen.push((d.page, d.step));
+            }
+            if d.page == 1 && d.step == 1 && d.motion.is_none() {
+                break;
+            }
+            assert!(started.elapsed() < Duration::from_secs(20));
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(seen, [(1, 0), (1, 1)]);
+        println!("fade then scroll {:?}", started.elapsed());
+        for page in [5, 8] {
+            app.jump(1, page, &ctx);
+            wait(&mut app);
+            app.step_forward(1, &ctx);
+            let start = Instant::now();
+            while app.decks[1].motion.is_none() {
+                app.poll_pages(&ctx);
+                assert!(start.elapsed() < Duration::from_secs(5));
+                thread::sleep(Duration::from_millis(4));
+            }
+            wait(&mut app);
+            assert_eq!((app.decks[1].page, app.decks[1].step), (page, 1));
+        }
+        let scene =
+            crate::planes::Scene::load(&doc.page_file(1, 1).with_extension("fx"), target.size)
+                .unwrap();
+        assert_eq!(scene.duration, 5000);
+        let start = scene.sample(0.);
+        let mid = scene.sample(2500.);
+        let end = scene.sample(4999.);
+        println!("target dimensions {:?}", target.size);
+        for (page, expected) in [
+            (5, crate::motion::Effect::Stripsdownleft),
+            (8, crate::motion::Effect::Stripsdownleft),
+        ] {
+            assert_eq!(doc.effects[page][1].effect, expected);
+        }
+        let diff = |a: &ColorImage, b: &ColorImage| {
+            a.pixels
+                .iter()
+                .zip(&b.pixels)
+                .filter(|(x, y)| {
+                    x.r().abs_diff(y.r()) > 20
+                        || x.g().abs_diff(y.g()) > 20
+                        || x.b().abs_diff(y.b()) > 20
+                })
+                .count()
+        };
+        println!(
+            "changed pixels first half {}, second half {}, end mismatch {}",
+            diff(&start, &mid),
+            diff(&mid, &end),
+            diff(&end, &target)
+        );
+        assert!(diff(&start, &mid) > 10000 && diff(&mid, &end) > 10000);
+        println!(
+            "start mismatch {}, final mismatch {}",
+            diff(&start, &doc.read(1).unwrap()),
+            diff(&scene.sample(5000.), &target)
+        );
+        assert!(diff(&end, &target) < target.pixels.len() / 50);
+        assert!(diff(&start, &doc.read(1).unwrap()) < target.pixels.len() / 50);
+    }
+
+    #[test]
     fn mixed_runs_crop_flip_and_automatic_timeline() {
         use crate::motion::Effect;
         let dir = tempfile::tempdir().unwrap();
@@ -986,6 +1137,8 @@ mod tests {
         wait(&mut app);
         assert_eq!(app.decks[0].step, 1);
         let doc = app.src(5).pages.clone().unwrap();
+        assert!(app.decks[0].entry_frame.is_some());
+        assert!(app.decks[0].motion.is_none());
         assert_eq!(doc.clicks(0, 1), (0, 1));
         assert_eq!(doc.effects[0][0].spokes, 6);
         assert_eq!(doc.effects[0][1].effect, Effect::Wipeleft);

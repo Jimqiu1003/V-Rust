@@ -16,7 +16,7 @@ use std::{
 
 const LIMIT: u64 = 512 * 1024 * 1024;
 const MAX_ENTRY: u64 = 128 * 1024 * 1024;
-const VERSION: u8 = 7;
+const VERSION: u8 = 10;
 
 #[derive(Serialize, Deserialize, Hash, PartialEq)]
 struct Key {

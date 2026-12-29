@@ -61,6 +61,7 @@ pub struct Deck {
     pub step: usize,
     pub target_page: Option<(usize, usize)>,
     pub page_thumb: Option<TextureHandle>,
+    pub entry_frame: Option<TextureHandle>,
     pub previous_page: Option<(usize, TextureHandle, Option<TextureHandle>)>,
     pub auto_failed: bool,
     pub motion: Option<crate::motion::Motion>,

@@ -616,6 +616,22 @@ impl Console {
         self.standby_zero = None;
         self.remember(1);
         self.decks.swap(0, 1);
+        let incoming = &self.decks[1];
+        if self.slides_for != Some(incoming.id)
+            && incoming.html.is_none()
+            && self
+                .src(incoming.id)
+                .pages
+                .as_ref()
+                .is_some_and(|p| p.opening(incoming.page, incoming.step))
+            && let Some(start) = self.decks[1].entry_frame.take()
+        {
+            let d = &mut self.decks[1];
+            d.frame = Some(start);
+            d.motion = None;
+            d.auto_failed = false;
+            d.step = 0;
+        }
         if fx != Fx::Cut {
             self.decks[0].pinned = true;
             self.transition = self.decks[0].picture().cloned().map(|old| Transition {

@@ -9,6 +9,7 @@ struct Plane {
     exit: bool,
     route: Vec<(f32, f32, f32)>,
     origin: [usize; 2],
+    easing: [f32; 2],
     pixels: ColorImage,
 }
 pub struct Scene {
@@ -63,6 +64,21 @@ impl Scene {
             if points > 2049 {
                 return None;
             }
+            let (left, top, mut easing) = if points > 0 {
+                (
+                    number(&mut input)?,
+                    number(&mut input)?,
+                    [
+                        number(&mut input)? as f32 / 100000.,
+                        number(&mut input)? as f32 / 100000.,
+                    ],
+                )
+            } else {
+                (0, 0, [0., 0.])
+            };
+            if easing[0] + easing[1] > 1. {
+                easing = [0., 0.];
+            }
             let mut route: Vec<(f32, f32, f32)> = Vec::new();
             for _ in 0..points {
                 let x = f32::from_bits(number(&mut input)?);
@@ -82,7 +98,14 @@ impl Scene {
                 image::ImageReader::with_format(std::io::Cursor::new(png), image::ImageFormat::Png)
                     .into_dimensions()
                     .ok()?;
-            if [dims.0 as usize, dims.1 as usize] != size {
+            let [w, h] = [dims.0 as usize, dims.1 as usize];
+            if points == 0 && [w, h] != size
+                || w > 4800
+                || h > 4800
+                || w * h > 6000000
+                || left as usize + size[0] > w
+                || top as usize + size[1] > h
+            {
                 return None;
             }
             let rgba = image::load_from_memory_with_format(png, image::ImageFormat::Png)
@@ -98,7 +121,6 @@ impl Scene {
             if let Some(c) = cue {
                 duration = duration.max(delay + u32::from(c.ms));
             }
-            let [w, h] = size;
             let (mut l, mut u, mut r, mut d) = (w, h, 0, 0);
             for (i, p) in rgba.pixels().enumerate() {
                 if p[3] != 0 {
@@ -116,10 +138,17 @@ impl Scene {
             for y in u..d {
                 let row = &rgba.as_raw()[(y * w + l) * 4..(y * w + r) * 4];
                 for (x, p) in row.as_chunks::<4>().0.iter().enumerate() {
-                    pixels[(x, y - u)] = Color32::from_rgba_unmultiplied(p[0], p[1], p[2], p[3]);
+                    // GDI+ composites in byte space. egui's linear-light premultiply
+                    // would brighten translucent objects during the motion only.
+                    pixels[(x, y - u)] = premultiply(p[0], p[1], p[2], p[3]);
                 }
             }
+            for (x, y, _) in &mut route {
+                *x -= left as f32;
+                *y -= top as f32;
+            }
             planes.push(Plane {
+                easing,
                 cue,
                 delay,
                 exit,
@@ -145,6 +174,11 @@ impl Scene {
         out
     }
 }
+fn premultiply(r: u8, g: u8, b: u8, a: u8) -> Color32 {
+    let scale = |v: u8| ((v as u16 * a as u16 + 127) / 255) as u8;
+    Color32::from_rgba_premultiplied(scale(r), scale(g), scale(b), a)
+}
+
 impl Plane {
     fn paint(&self, out: &mut ColorImage, ms: f32) {
         let [x, y] = self.origin;
@@ -164,7 +198,15 @@ impl Plane {
         }
         let mut offset = (0., 0.);
         if let Some(&(x, y, d)) = self.route.last() {
-            let distance = d * t;
+            let [a, b] = self.easing;
+            let speed = 1. / (1. - (a + b) * 0.5);
+            let distance = d * if t < a {
+                speed * t * t / (2. * a)
+            } else if t > 1. - b {
+                1. - speed * (1. - t) * (1. - t) / (2. * b)
+            } else {
+                speed * (t - a * 0.5)
+            };
             offset = (x, y);
             for window in self.route.windows(2) {
                 let (a, b, s) = window[0];
@@ -185,12 +227,12 @@ impl Plane {
         }
         let dx = match fx {
             Effect::Left => -((x + w) as f32),
-            Effect::Right => (ow - x) as f32,
+            Effect::Right => ow as f32 - x as f32,
             _ => 0.,
         };
         let dy = match fx {
             Effect::Top => -((y + h) as f32),
-            Effect::Bottom => (oh - y) as f32,
+            Effect::Bottom => oh as f32 - y as f32,
             _ => 0.,
         };
         let left = x as i32 + offset.0.round() as i32 + (dx * (1. - t)).round() as i32;
@@ -240,6 +282,7 @@ impl Plane {
                     Effect::Barny => (v * 2. - 1.).abs(),
                     Effect::Horizontal => (v * 10.).fract(),
                     Effect::Vertical => (u * 10.).fract(),
+                    Effect::Stripsdownleft => crate::motion::strips_down_left(u, v),
                     Effect::Dissolve => {
                         (((sx / 4 + sy / 4 * w) as u32).wrapping_mul(2654435761) >> 24) as f32
                             / 256.
@@ -266,6 +309,30 @@ impl Plane {
                     mix(fg.b(), dst.b()),
                 );
             }
+        }
+    }
+}
+
+#[test]
+fn translucent_entrance_and_exit_match_byte_composition() {
+    for exit in [false, true] {
+        let plane = Plane {
+            cue: Some(Cue {
+                effect: Effect::Fade,
+                ms: 500,
+                ..Default::default()
+            }),
+            delay: 0,
+            exit,
+            route: vec![],
+            origin: [0, 0],
+            easing: [0., 0.],
+            pixels: ColorImage::new([1, 1], premultiply(240, 120, 60, 128)),
+        };
+        for (ms, r) in [(0., 0), (250., 60), (500., 120)] {
+            let mut out = ColorImage::new([1, 1], Color32::BLACK);
+            plane.paint(&mut out, if exit { 500. - ms } else { ms });
+            assert_eq!(out[(0, 0)].r(), r);
         }
     }
 }
