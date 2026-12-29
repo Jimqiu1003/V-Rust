@@ -254,6 +254,8 @@ pub fn render(path: PathBuf, legacy_office: bool) -> Result<Probe, String> {
     let embedded = match ext.as_str() {
         "pptx" | "ppsx" | "pptm" | "ppsm" | "potx" | "potm" => true,
         "html" | "htm" | "pdf" | "key" => false,
+        "odp" if legacy_office=>false,
+        "odp"=>return Err("请在设置允许本次 Office / WPS 导入 ODP，或导出 PDF / Enable Office import for ODP or export a PDF".into()),
         "ppt" | "pps" | "dps" | "dpt" => {
             use std::io::Read;
             let mut signature = [0; 4];
@@ -262,12 +264,12 @@ pub fn render(path: PathBuf, legacy_office: bool) -> Result<Probe, String> {
                 .map_err(|e| e.to_string())?;
             if signature == [80, 75, 3, 4] {
                 true
+            } else if legacy_office && signature == [208,207,17,224] {
+                false
             } else if matches!(ext.as_str(), "dps" | "dpt") {
                 return Err(
                     "WPS 专有格式请导出 PPTX 或 PDF / Export this WPS file to PPTX or PDF".into(),
                 );
-            } else if legacy_office && signature == [208, 207, 17, 224] {
-                false
             } else {
                 return Err(
                     "旧格式不支持内置放映，请另存为 PPTX / Save legacy slides as PPTX".into(),
@@ -383,12 +385,94 @@ pub fn render(path: PathBuf, legacy_office: bool) -> Result<Probe, String> {
 /// do: they are produced on worker threads, not in the interface.
 const L: crate::text::Lang = crate::text::Lang::Zh;
 
+// Bound the cache across the whole process, including projects with many
+// open decks. A weak identity never reuses an old project's page numbers.
+struct Decoded<T> {
+    owner: std::sync::Weak<Pages>,
+    key: (usize, usize),
+    data: Arc<T>,
+}
+impl<T> Decoded<T> {
+    fn lookup(
+        cache: &std::sync::Mutex<Vec<Self>>,
+        owner: &Arc<Pages>,
+        key: (usize, usize),
+        capacity: usize,
+        load: impl FnOnce() -> Option<T>,
+    ) -> Option<Arc<T>> {
+        let weak = Arc::downgrade(owner);
+        if let Ok(mut list) = cache.lock() {
+            list.retain(|e| e.owner.strong_count() != 0);
+            if let Some(index) = list
+                .iter()
+                .position(|e| e.key == key && e.owner.ptr_eq(&weak))
+            {
+                let entry = list.remove(index);
+                let result = entry.data.clone();
+                list.push(entry);
+                return Some(result);
+            }
+        }
+        // Decoding must never hold the mutex or block unrelated page jobs.
+        let data = Arc::new(load()?);
+        if let Ok(mut list) = cache.lock() {
+            if list.len() >= capacity {
+                list.remove(0);
+            }
+            list.push(Self {
+                owner: weak,
+                key,
+                data: data.clone(),
+            });
+        }
+        Some(data)
+    }
+}
+impl Pages {
+    fn decoded(self: &Arc<Self>, page: usize, step: usize) -> Result<ColorImage, String> {
+        static IMAGES: std::sync::Mutex<Vec<Decoded<ColorImage>>> =
+            std::sync::Mutex::new(Vec::new());
+        if self.effects.is_empty() {
+            return self.read_step(page, step);
+        }
+        let mut error = None;
+        let image = Decoded::lookup(&IMAGES, self, (page, step), 4, || {
+            match self.read_step(page, step) {
+                Ok(v) => Some(v),
+                Err(e) => {
+                    error = Some(e);
+                    None
+                }
+            }
+        });
+        image
+            .map(|v| (*v).clone())
+            .ok_or_else(|| error.unwrap_or_else(|| crate::text::pg_read(L).into()))
+    }
+    fn scene(
+        self: &Arc<Self>,
+        page: usize,
+        step: usize,
+        size: [usize; 2],
+    ) -> Option<Arc<crate::planes::Scene>> {
+        static LAYERS: std::sync::Mutex<Vec<Decoded<crate::planes::Scene>>> =
+            std::sync::Mutex::new(Vec::new());
+        Decoded::lookup(&LAYERS, self, (page, step), 2, || {
+            crate::planes::Scene::load(&self.page_file(page, step).with_extension("fx"), size)
+        })
+    }
+}
+
 /// Page, animation step and the decoded picture for that page.
 pub type Pending = crossbeam_channel::Receiver<(
     usize,
     usize,
     Result<ColorImage, String>,
-    Option<(ColorImage, crate::motion::Cue, Option<crate::planes::Scene>)>,
+    Option<(
+        ColorImage,
+        crate::motion::Cue,
+        Option<Arc<crate::planes::Scene>>,
+    )>,
 )>;
 
 impl Console {
@@ -515,20 +599,17 @@ impl Console {
         };
         let ctx = ctx.clone();
         thread::spawn(move || {
-            let img = pages.read_step(n, step);
+            let img = pages.decoded(n, step);
             let scene = if fx.ms > 0 && step > 0 {
-                img.as_ref().ok().and_then(|target| {
-                    crate::planes::Scene::load(
-                        &pages.page_file(n, step).with_extension("fx"),
-                        target.size,
-                    )
-                })
+                img.as_ref()
+                    .ok()
+                    .and_then(|target| pages.scene(n, step, target.size))
             } else {
                 None
             };
             let prior = if scene.is_some() || fx.effect != crate::motion::Effect::Cut {
                 pages
-                    .read_step(old_page, old_step)
+                    .decoded(old_page, old_step)
                     .ok()
                     .map(|im| (im, fx, scene))
             } else {
@@ -916,6 +997,53 @@ mod tests {
         assert_eq!(pages.read(1).unwrap()[(1100, 150)], Color32::RED);
     }
 
+    #[test]
+    #[ignore = "requires VRUST_RENDER_DIR"]
+    fn repeated_animation_prepare() {
+        let root = PathBuf::from(std::env::var_os("VRUST_RENDER_DIR").unwrap());
+        let mut deck = Pages::cached(tempfile::tempdir().unwrap(), 2);
+        deck.steps = Steps(vec![2, 2]);
+        deck.effects = vec![vec![Default::default(); 2]; 2];
+        let deck = Arc::new(deck);
+        for n in 0..2 {
+            for suffix in [".png", "-1.png", "-1.fx"] {
+                let name = format!("{n}{suffix}");
+                std::fs::copy(root.join(&name), deck.dir.path().join(&name)).unwrap();
+            }
+        }
+        for n in 0..2 {
+            for round in 0..6 {
+                for cached in [false, true] {
+                    let now = Instant::now();
+                    let img = if cached {
+                        deck.decoded(n, 1)
+                    } else {
+                        deck.read_step(n, 1)
+                    }
+                    .unwrap();
+                    let scene = if cached {
+                        deck.scene(n, 1, img.size)
+                    } else {
+                        crate::planes::Scene::load(
+                            &deck.page_file(n, 1).with_extension("fx"),
+                            img.size,
+                        )
+                        .map(Arc::new)
+                    }
+                    .unwrap();
+                    let prior = if cached {
+                        deck.decoded(n, 0)
+                    } else {
+                        deck.read_step(n, 0)
+                    }
+                    .unwrap();
+                    println!("PREP {n} {round} {cached} {}", now.elapsed().as_micros());
+                    assert_eq!(prior.size, img.size);
+                    assert!(scene.duration > 0);
+                }
+            }
+        }
+    }
     #[test]
     fn shadow_reflection_and_custom_cutout_keep_pixel_geometry() {
         let dir = tempfile::tempdir().unwrap();

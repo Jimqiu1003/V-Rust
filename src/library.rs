@@ -270,9 +270,12 @@ impl Console {
                                 .to_ascii_lowercase();
                             let ty = match ext.as_str() {
                                 "ppt" | "pptx" | "pps" | "ppsx" | "pptm" | "ppsm" | "dps"
-                                | "dpt" | "key" | "potx" | "potm" | "html" | "htm" | "pdf" => 5,
-                                "jpg" | "jpeg" | "png" | "webp" | "bmp" => 2,
-                                "mp3" | "aac" | "m4a" | "flac" | "wav" | "opus" | "ogg" => 3,
+                                | "dpt" | "key" | "potx" | "potm" | "html" | "htm" | "pdf"
+                                | "odp" => 5,
+                                "jpg" | "jpeg" | "png" | "webp" | "bmp" | "avif" | "tif"
+                                | "tiff" | "jfif" => 2,
+                                "mp3" | "aac" | "m4a" | "flac" | "wav" | "opus" | "ogg" | "aif"
+                                | "aiff" | "wma" | "mka" | "ac3" => 3,
                                 _ => 1,
                             };
                             if (self.filter != 0 && self.filter != ty)

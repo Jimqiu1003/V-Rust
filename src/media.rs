@@ -337,12 +337,14 @@ pub fn probe_with_legacy(path: PathBuf, legacy_office: bool) -> Result<Probe, St
     }
     let kind = match ext.as_str() {
         "ppt" | "pptx" | "pps" | "ppsx" | "pptm" | "ppsm" | "dps" | "dpt" | "key" | "potx"
-        | "potm" | "html" | "htm" | "pdf" => {
+        | "potm" | "odp" | "html" | "htm" | "pdf" => {
             return crate::pages::render(path, legacy_office);
         }
-        "jpg" | "jpeg" | "png" | "bmp" | "webp" => Kind::Still,
-        "mp4" | "mkv" | "avi" | "mov" | "webm" | "m4v" | "wmv" | "ts" => Kind::Clip,
-        "mp3" | "wav" | "flac" | "m4a" | "aac" | "ogg" | "opus" => Kind::Music,
+        "jpg" | "jpeg" | "png" | "bmp" | "webp" | "tif" | "tiff" | "avif" | "jfif" => Kind::Still,
+        "mp4" | "mkv" | "avi" | "mov" | "webm" | "m4v" | "wmv" | "ts" | "mts" | "m2ts" | "mpg"
+        | "mpeg" | "flv" | "3gp" | "ogv" => Kind::Clip,
+        "mp3" | "wav" | "flac" | "m4a" | "aac" | "ogg" | "opus" | "aiff" | "aif" | "wma"
+        | "mka" | "ac3" => Kind::Music,
         _ => return Err(crate::text::md_unsupported(L, &ext)),
     };
     let info = import_output(command("ffprobe")
@@ -428,7 +430,9 @@ pub fn probe_with_legacy(path: PathBuf, legacy_office: bool) -> Result<Probe, St
             return Err(crate::text::md_no_audio(L).into());
         }
         let mut cmd = input(&path, 0., false, false);
-        cmd.args(["-vn", "-t", "0.05", "-f", "f32le", "pipe:1"]);
+        // WMA/ASF may prime the decoder beyond the first 50 ms.
+        // Require one real PCM frame under the existing import timeout.
+        cmd.args(["-vn", "-frames:a", "1", "-f", "f32le", "pipe:1"]);
         let sample = import_output(&mut cmd, crate::text::md_no_ffmpeg(L), IMPORT_TIMEOUT)?;
         if sample.is_empty() {
             return Err(crate::text::md_audio_failed(L).into());
@@ -596,6 +600,36 @@ mod tests {
     #[test]
     fn reject_missing_file() {
         assert!(probe("not-here.mp4".into()).is_err())
+    }
+    #[test]
+    #[ignore = "requires VRUST_FORMAT_DIR with 16 media samples"]
+    fn extended_formats() {
+        let dir = PathBuf::from(std::env::var_os("VRUST_FORMAT_DIR").unwrap());
+        for (kind, items) in [
+            (Kind::Still, "tif tiff avif jfif"),
+            (Kind::Clip, "mts m2ts mpg mpeg flv 3gp ogv"),
+            (Kind::Music, "aiff aif wma mka ac3"),
+        ] {
+            for ext in items.split_whitespace() {
+                let p = probe(dir.join(format!("fixture.{ext}")))
+                    .unwrap_or_else(|e| panic!("{ext}: {e}"));
+                assert_eq!(p.kind, kind);
+                if kind == Kind::Clip {
+                    let mut frames = video(&p.path, 0., false, [160, 90], p.fps).into_iter();
+                    let first = frames.next().unwrap();
+                    assert!(frames.take(25).any(|frame| frame[..] != first[..]), "{ext}");
+                } else if kind == Kind::Music {
+                    assert!(
+                        sound(&p.path, 0., 48000, false)
+                            .into_iter()
+                            .any(|block| block.iter().any(|sample| sample[0].abs() > 0.01))
+                    );
+                } else {
+                    assert!(p.poster.is_some());
+                }
+                println!("{ext} ok");
+            }
+        }
     }
     #[test]
     fn fit_within_preserves_aspect_ratio() {

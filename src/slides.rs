@@ -25,7 +25,7 @@ pub fn is_presentation(path: &Path) -> bool {
     let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
     matches!(
         ext.to_ascii_lowercase().as_str(),
-        "ppt" | "pptx" | "pps" | "ppsx"
+        "ppt" | "pptx" | "pps" | "ppsx" | "pptm" | "ppsm" | "odp" | "dps"
     )
 }
 
@@ -560,7 +560,9 @@ mod tests {
 
     #[test]
     fn recognises_every_presentation_extension() {
-        for name in ["a.ppt", "a.PPTX", "a.pps", "a.Ppsx"] {
+        for name in [
+            "a.ppt", "a.PPTX", "a.pps", "a.Ppsx", "a.PPTM", "a.ppsm", "a.ODP", "a.dps",
+        ] {
             assert!(is_presentation(Path::new(name)), "{name}");
         }
     }

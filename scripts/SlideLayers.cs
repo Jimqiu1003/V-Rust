@@ -75,6 +75,12 @@ partial class Presentation {
                 preset==3?(subtype==5?"vertical":"horizontal"):preset==9?"dissolve":
                 preset==49?"spin":preset==10?"fade":preset==23?"zoom":Effect(filter,"");
             bool move=Attr(n,"presetClass")=="path";
+            if(preset==2){
+                if(subtype==3)fx="northeast";
+                if(subtype==6)fx="southeast";
+                if(subtype==9)fx="northwest";
+                if(subtype==12)fx="southwest";
+            }
             PointF[] route=move?Route(n):null;
             if(move && route==null) return;
             if(move)fx="move";
@@ -103,7 +109,9 @@ partial class Presentation {
                 writer.Write(c==null?0:c.delay);
                 writer.Write(c!=null && !c.visible);
                 var route=c==null?null:c.route;
-                writer.Write(route==null?0:route.Length);
+                bool timed=route==null && c!=null && (c.accel>0 || c.decel>0);
+                writer.Write(route==null?(timed?Int32.MinValue:0):route.Length);
+                if(timed){writer.Write(c.accel);writer.Write(c.decel);}
                 if(route!=null){
                     writer.Write(left);writer.Write(top);
                     writer.Write(c.accel);writer.Write(c.decel);

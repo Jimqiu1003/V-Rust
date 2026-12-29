@@ -721,7 +721,7 @@ impl Console {
                                 panel_title(ui,crate::glyph::Icon::Pool,crate::text::dp_slides(lang),BLUE);
                                         ui.label(crate::text::dp_slides_note(lang));
                                         ui.small(crate::text::dp_slides_limits(lang));
-                                        ui.checkbox(&mut self.jobs.legacy_office,crate::text::tr("仅本次运行允许用外部 Office 导入旧 PPT / PPS","Allow external Office for legacy PPT / PPS this session"));
+                                        ui.checkbox(&mut self.jobs.legacy_office,crate::text::tr("本次允许 Office / WPS 导入旧 PPT、PPS、DPS、DPT 和 ODP","Allow Office / WPS for legacy PPT, PPS, DPS, DPT and ODP this session"));
                                 ui.separator();
                                 section(ui,crate::text::tr("翻页与切换","Navigation and switching"));
                                 use crate::keys::Action;
@@ -753,7 +753,8 @@ impl Console {
                                     5 => self.audio_settings(ui),
                                     6 => self.stage_settings(ui),
                                     7 => {
-                                        if self.resume_settings(ui) {
+                                        let changed = self.resume_settings(ui);
+                                        if changed {
                                             self.prefs.save();
                                         }
                                     }

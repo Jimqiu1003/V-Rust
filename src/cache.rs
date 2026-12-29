@@ -16,7 +16,7 @@ use std::{
 
 const LIMIT: u64 = 512 * 1024 * 1024;
 const MAX_ENTRY: u64 = 128 * 1024 * 1024;
-const VERSION: u8 = 17;
+const VERSION: u8 = 18;
 
 #[derive(Serialize, Deserialize, Hash, PartialEq)]
 struct Key {
@@ -93,6 +93,7 @@ impl Entry {
                     | "potm"
                     | "dps"
                     | "dpt"
+                    | "odp"
                     | "html"
                     | "htm"
             )
@@ -115,7 +116,21 @@ impl Entry {
             version: if path.extension().is_some_and(|e| {
                 matches!(
                     e.to_string_lossy().to_ascii_lowercase().as_str(),
-                    "mp4" | "mov" | "m4v" | "mkv" | "avi" | "webm" | "ts" | "wmv"
+                    "mp4"
+                        | "mov"
+                        | "m4v"
+                        | "mkv"
+                        | "avi"
+                        | "webm"
+                        | "ts"
+                        | "wmv"
+                        | "mts"
+                        | "m2ts"
+                        | "mpg"
+                        | "mpeg"
+                        | "flv"
+                        | "3gp"
+                        | "ogv"
                 )
             }) {
                 VERSION + 1

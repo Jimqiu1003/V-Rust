@@ -593,7 +593,16 @@ partial class Presentation {
         }
         static string Effect(string kind,string dir) {
             string key=kind.ToLowerInvariant();
-            if(key=="strips(downleft)")return "stripsdownleft";
+            if(key=="checker" || key.StartsWith("checkerboard"))return dir=="vert"||key.Contains("vertical")?"checky":"checkx";
+            if(key.StartsWith("randombar"))return dir=="vert"||key.Contains("vertical")?"randombarsy":"randombarsx";
+            if(key=="diamond"||key=="circle"||key=="plus"||key=="wedge")return key;
+            if(key=="box" || key.StartsWith("box("))return dir=="in"||key.Contains("(in)")?"boxin":"boxout";
+            if(key=="strips" || key.StartsWith("strips(")){
+                if(dir=="lu"||key.Contains("upleft"))return "stripsupleft";
+                if(dir=="ru"||key.Contains("upright"))return "stripsupright";
+                if(dir=="rd"||key.Contains("downright"))return "stripsdownright";
+                return "stripsdownleft";
+            }
             if(key=="comb")return dir=="vert"?"combvertical":"comb";
             if(key.StartsWith("blinds")) return dir=="vert"||key.Contains("vertical")?"vertical":"horizontal";
             if(key.StartsWith("barn")||key=="split") return dir=="horz"||key.Contains("horizontal")?"barny":"barnx";
@@ -601,7 +610,7 @@ partial class Presentation {
             if(key.StartsWith("wheel"))return "wheel";
             if(key=="newsflash")return "spin";
             if(key=="dissolve") return "dissolve";
-            if(key=="push" || key=="cover") return dir=="r"?"left":dir=="u"?"bottom":dir=="d"?"top":"right";
+            if(key=="push" || key=="cover" || key=="pull") return key+(dir=="r"?"right":dir=="u"?"up":dir=="d"?"down":"left");
             return key=="fade"?"fade":"cut";
         }
         public void Render(int index) {

@@ -4,6 +4,9 @@ use eframe::egui::{Color32, ColorImage};
 use std::{io::Read, path::Path};
 
 struct Plane {
+    // Fully transparent/opaque runs avoid a blend for every pixel in a
+    // moving photograph. Mixed runs retain the original byte-space blend.
+    runs: Vec<Vec<(usize, usize, bool)>>,
     cue: Option<Cue>,
     delay: u32,
     exit: bool,
@@ -61,6 +64,8 @@ impl Scene {
             }
             let exit = byte(&mut input)? != 0;
             let points = number(&mut input)?;
+            let extra = points == 0x80000000;
+            let points = if extra { 0 } else { points };
             if points > 2049 {
                 return None;
             }
@@ -74,7 +79,18 @@ impl Scene {
                     ],
                 )
             } else {
-                (0, 0, [0., 0.])
+                (
+                    0,
+                    0,
+                    if extra {
+                        [
+                            number(&mut input)? as f32 / 100000.,
+                            number(&mut input)? as f32 / 100000.,
+                        ]
+                    } else {
+                        [0., 0.]
+                    },
+                )
             };
             if easing[0] + easing[1] > 1. {
                 easing = [0., 0.];
@@ -147,7 +163,8 @@ impl Scene {
                 *x -= left as f32;
                 *y -= top as f32;
             }
-            planes.push(Plane {
+            let mut plane = Plane {
+                runs: vec![],
                 easing,
                 cue,
                 delay,
@@ -155,7 +172,9 @@ impl Scene {
                 route,
                 origin: [l, u],
                 pixels,
-            });
+            };
+            plane.prepare();
+            planes.push(plane);
         }
         if duration == 0 {
             return None;
@@ -179,7 +198,119 @@ fn premultiply(r: u8, g: u8, b: u8, a: u8) -> Color32 {
     Color32::from_rgba_premultiplied(scale(r), scale(g), scale(b), a)
 }
 
+fn ease(t: f32, [a, b]: [f32; 2]) -> f32 {
+    let speed = 1. / (1. - (a + b) * 0.5);
+    if t < a {
+        speed * t * t / (2. * a)
+    } else if t > 1. - b {
+        1. - speed * (1. - t) * (1. - t) / (2. * b)
+    } else {
+        speed * (t - a * 0.5)
+    }
+}
 impl Plane {
+    fn prepare(&mut self) {
+        let w = self.pixels.width();
+        let mut remaining = 65536usize;
+        for row in self.pixels.pixels.chunks_exact(w) {
+            let mut runs = vec![];
+            let mut start = 0;
+            while start < w {
+                let alpha = row[start].a();
+                let mut end = start + 1;
+                while end < w
+                    && (row[end].a() == 0) == (alpha == 0)
+                    && (row[end].a() == 255) == (alpha == 255)
+                {
+                    end += 1;
+                }
+                if alpha != 0 {
+                    if remaining == 0 {
+                        self.runs.clear();
+                        return;
+                    }
+                    remaining -= 1;
+                    runs.push((start, end, alpha == 255));
+                }
+                start = end;
+            }
+            self.runs.push(runs);
+        }
+    }
+    fn paint_runs(&self, out: &mut ColorImage, left: i32, top: i32, fx: Effect, t: f32) {
+        let [ow, oh] = out.size;
+        let [w, h] = self.pixels.size;
+        let start = (-left).max(0) as usize;
+        let end = (ow as i32 - left).max(0).min(w as i32) as usize;
+        if start >= end {
+            return;
+        }
+        let mut columns = Vec::new();
+        if fx == Effect::Vertical {
+            let mut first = start;
+            for i in start..end {
+                if (((i as f32 + 0.5) / w as f32) * 10.).fract() > t {
+                    if first < i {
+                        columns.push((first, i));
+                    }
+                    first = i + 1;
+                }
+            }
+            if first < end {
+                columns.push((first, end));
+            }
+        } else {
+            columns.push((start, end));
+        }
+        for py in top.max(0)..(top + h as i32).min(oh as i32) {
+            let y = (py - top) as usize;
+            let v = (y as f32 + 0.5) / h as f32;
+            if fx == Effect::Horizontal && (v * 10.).fract() > t {
+                continue;
+            }
+            if fx == Effect::Stripsdownleft {
+                columns[0].0 = {
+                    let (mut lo, mut hi) = (start, end);
+                    while lo < hi {
+                        let m = (lo + hi) / 2;
+                        if crate::motion::strips_down_left((m as f32 + 0.5) / w as f32, v) > t {
+                            lo = m + 1
+                        } else {
+                            hi = m
+                        }
+                    }
+                    lo
+                };
+            }
+            let row = &self.pixels.pixels[y * w..(y + 1) * w];
+            let dst = &mut out.pixels[py as usize * ow..(py as usize + 1) * ow];
+            for &(a, b, opaque) in &self.runs[y] {
+                for &(lo, hi) in &columns {
+                    let (l, r) = (a.max(lo), b.min(hi));
+                    if l >= r {
+                        continue;
+                    }
+                    let x = (left + l as i32) as usize;
+                    let target = &mut dst[x..x + r - l];
+                    if opaque {
+                        target.copy_from_slice(&row[l..r]);
+                        continue;
+                    }
+                    for (d, s) in target.iter_mut().zip(&row[l..r]) {
+                        let remain = 255 - s.a() as u16;
+                        let mix = |a: u8, b: u8| {
+                            a.saturating_add(((b as u16 * remain + 127) / 255) as u8)
+                        };
+                        *d = Color32::from_rgb(
+                            mix(s.r(), d.r()),
+                            mix(s.g(), d.g()),
+                            mix(s.b(), d.b()),
+                        );
+                    }
+                }
+            }
+        }
+    }
     fn paint(&self, out: &mut ColorImage, ms: f32) {
         let [x, y] = self.origin;
         let [w, h] = self.pixels.size;
@@ -192,21 +323,16 @@ impl Plane {
             if fx == Effect::Cut {
                 t = if ms >= self.delay as f32 { 1. } else { 0. };
             }
+            if self.route.is_empty() && self.easing != [0., 0.] {
+                t = ease(t, self.easing);
+            }
             if self.exit {
                 t = 1. - t;
             }
         }
         let mut offset = (0., 0.);
         if let Some(&(x, y, d)) = self.route.last() {
-            let [a, b] = self.easing;
-            let speed = 1. / (1. - (a + b) * 0.5);
-            let distance = d * if t < a {
-                speed * t * t / (2. * a)
-            } else if t > 1. - b {
-                1. - speed * (1. - t) * (1. - t) / (2. * b)
-            } else {
-                speed * (t - a * 0.5)
-            };
+            let distance = d * ease(t, self.easing);
             offset = (x, y);
             for window in self.route.windows(2) {
                 let (a, b, s) = window[0];
@@ -226,17 +352,34 @@ impl Plane {
             fx = Effect::Cut;
         }
         let dx = match fx {
-            Effect::Left => -((x + w) as f32),
-            Effect::Right => ow as f32 - x as f32,
+            Effect::Left | Effect::Northwest | Effect::Southwest => -((x + w) as f32),
+            Effect::Right | Effect::Northeast | Effect::Southeast => ow as f32 - x as f32,
             _ => 0.,
         };
         let dy = match fx {
-            Effect::Top => -((y + h) as f32),
-            Effect::Bottom => oh as f32 - y as f32,
+            Effect::Top | Effect::Northwest | Effect::Northeast => -((y + h) as f32),
+            Effect::Bottom | Effect::Southwest | Effect::Southeast => oh as f32 - y as f32,
             _ => 0.,
         };
         let left = x as i32 + offset.0.round() as i32 + (dx * (1. - t)).round() as i32;
         let top = y as i32 + offset.1.round() as i32 + (dy * (1. - t)).round() as i32;
+        if !self.runs.is_empty()
+            && matches!(
+                fx,
+                Effect::Cut
+                    | Effect::Move
+                    | Effect::Left
+                    | Effect::Right
+                    | Effect::Top
+                    | Effect::Bottom
+                    | Effect::Horizontal
+                    | Effect::Vertical
+                    | Effect::Stripsdownleft
+            )
+        {
+            self.paint_runs(out, left, top, fx, t);
+            return;
+        }
         let center = (w as f32 * 0.5, h as f32 * 0.5);
         let rotating = matches!(fx, Effect::Spin | Effect::Zoom);
         let angle = if fx == Effect::Spin {
@@ -290,7 +433,7 @@ impl Plane {
                     Effect::Wheel => (((u - 0.5).atan2(0.5 - v) / std::f32::consts::TAU)
                         * self.cue.unwrap().spokes as f32)
                         .rem_euclid(1.),
-                    _ => 0.,
+                    _ => fx.mask(u, v).unwrap_or(0.),
                 };
                 if threshold > t {
                     continue;
@@ -314,9 +457,17 @@ impl Plane {
 }
 
 #[test]
+fn timing_curve_matches_author_controls() {
+    for (t, expected) in [(0., 0.), (0.25, 0.125), (0.5, 0.5), (0.75, 0.875), (1., 1.)] {
+        assert_eq!(ease(t, [0.5, 0.5]), expected);
+        assert_eq!(ease(t, [0., 0.]), t);
+    }
+}
+#[test]
 fn translucent_entrance_and_exit_match_byte_composition() {
     for exit in [false, true] {
         let plane = Plane {
+            runs: vec![],
             cue: Some(Cue {
                 effect: Effect::Fade,
                 ms: 500,

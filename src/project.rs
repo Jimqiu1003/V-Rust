@@ -355,7 +355,9 @@ impl Jobs {
                         "ppt", "pptx", "pps", "ppsx", "pptm", "ppsm", "key", "dps", "dpt", "potx",
                         "potm", "html", "htm", "pdf", "mp4", "mov", "mkv", "avi", "webm", "m4v",
                         "wmv", "ts", "jpg", "jpeg", "bmp", "png", "webp", "mp3", "wav", "aac",
-                        "flac", "m4a", "ogg", "opus",
+                        "flac", "m4a", "ogg", "opus", "odp", "tif", "tiff", "avif", "jfif", "mts",
+                        "m2ts", "mpg", "mpeg", "flv", "3gp", "ogv", "aiff", "aif", "wma", "mka",
+                        "ac3",
                     ],
                 )
                 .pick_files()

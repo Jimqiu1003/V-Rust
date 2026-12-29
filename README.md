@@ -9,9 +9,9 @@
 [![Platform](https://img.shields.io/badge/platform-Windows%20x64-0078D4.svg)](#系统要求)
 [![Release](https://img.shields.io/github/v/release/Jimqiu1003/V-Rust?include_prereleases&label=release)](https://github.com/Jimqiu1003/V-Rust/releases)
 
-> **0.18.5 · Windows x64 离线彩排版**
+> **0.18.6 · Windows x64 离线彩排版**
 >
-> 完整版解压后运行 `V-Rust-0.18.5.exe`，无需另装 VC++ 运行库。Lite 版仍需自备 FFmpeg 和 FFprobe。本页所列文件为本地 0.18.5 构建，GitHub 公开版暂为 0.18.0。
+> 完整版解压后运行 `V-Rust-0.18.6.exe`，无需另装 VC++ 运行库。Lite 版仍需自备 FFmpeg 和 FFprobe。本页所列文件为本地 0.18.6 构建，GitHub 公开版暂为 0.18.0。
 
 内置 PPT 自动入场在预监显示静态结果，切到节目后再播放。切走再切回时保留当前页，并重新触发该页的自动开场。
 
@@ -36,7 +36,7 @@
 
 ### 下载
 
-运行 `V-Rust-0.18.5-Setup-x64.exe`，选择新的或空的可写目录，在完成页选择是否创建桌面快捷方式。也可直接运行解压目录中的 `V-Rust-0.18.5.exe`。
+运行 `V-Rust-0.18.6-Setup-x64.exe`，选择新的或空的可写目录，在完成页选择是否创建桌面快捷方式。也可直接运行解压目录中的 `V-Rust-0.18.6.exe`。
 
 **内置放映（预览版）**
 
@@ -67,24 +67,24 @@
 
 捕获模式只接入画面。Office 嵌入声音仍会独立播放，V-Rust 无法静音或录制这路声音。请提前移除嵌入音频并单独导入。Ctrl + Shift + P 仍为原生直出或停止，直出不受软件黑场控制。
 
-以下为 0.18.5 的 Windows x64 下载文件。
+以下为 0.18.6 的 Windows x64 下载文件。
 
 
 从 [Releases](https://github.com/Jimqiu1003/V-Rust/releases) 查看已发布版本：
 
 | 文件 | 说明 |
 |---|---|
-| `V-Rust-0.18.5-Setup-x64.exe` | 完整安装版，内置 FFmpeg/FFprobe，安装到当前用户目录 |
-| `V-Rust-0.18.5-win64.zip` | 完整便携版，内置 FFmpeg/FFprobe，解压即用 |
-| `V-Rust-0.18.5-win64-lite.zip` | Lite 便携版，仅含 V-Rust 本体与文档，使用已有的 FFmpeg/FFprobe |
-| `V-Rust-0.18.5-SHA256SUMS.txt` | 发布包与 zip 的 SHA-256 校验值 |
+| `V-Rust-0.18.6-Setup-x64.exe` | 完整安装版，内置 FFmpeg/FFprobe，安装到当前用户目录 |
+| `V-Rust-0.18.6-win64.zip` | 完整便携版，内置 FFmpeg/FFprobe，解压即用 |
+| `V-Rust-0.18.6-win64-lite.zip` | Lite 便携版，仅含 V-Rust 本体与文档，使用已有的 FFmpeg/FFprobe |
+| `V-Rust-0.18.6-SHA256SUMS.txt` | 发布包与 zip 的 SHA-256 校验值 |
 
 完整版与 Lite 版二选一。完整包开箱即用；Lite 包面向已经配置好 FFmpeg 的电脑，无网络学校电脑的配置与后续“只更新 V-Rust 本体”的步骤见 [docs/LITE.md](docs/LITE.md)。发布包未做代码签名，首次运行可能出现 SmartScreen 提示；请在 PowerShell 中核对哈希：
 
 ```powershell
-Get-FileHash .\V-Rust-0.18.5-Setup-x64.exe -Algorithm SHA256
-Get-FileHash .\V-Rust-0.18.5-win64.zip -Algorithm SHA256
-Get-FileHash .\V-Rust-0.18.5-win64-lite.zip -Algorithm SHA256
+Get-FileHash .\V-Rust-0.18.6-Setup-x64.exe -Algorithm SHA256
+Get-FileHash .\V-Rust-0.18.6-win64.zip -Algorithm SHA256
+Get-FileHash .\V-Rust-0.18.6-win64-lite.zip -Algorithm SHA256
 ```
 
 便携包内另有 `SHA256SUMS.txt`，覆盖目录里的全部载荷文件。
@@ -186,7 +186,7 @@ cargo test --locked --release -- --ignored office_smoke --nocapture
 
 ## 验证与限制
 
-**0.18.5 验证与已知限制** 见 [开发与现场交接](docs/HALL.md)。4K 录制仍有跳帧，正式演出前请在目标设备上彩排。
+**0.18.6 验证与已知限制** 见 [开发与现场交接](docs/HALL.md)。4K 录制仍有跳帧，正式演出前请在目标设备上彩排。
 
 **历史版本 0.8.2 本地验证**：`scripts/check.ps1` 通过 70 项 Rust 测试 + 1 项文档测试；生成并验证 25fps、29.97fps、59.94fps 夹具，确认解码输出帧数与源帧率一致。独立进程性能测试 10 秒运行通过（25fps / 1080p / 录制编码：读取 253 帧、跳帧 0、1 个编码复用帧，结论 A）。受限复测（4 个现代性能核/8 线程 + Intel 集显 + 硬件解码 + 25fps/1080p 录制编码）：默认低配关闭为 **B · 可用**（丢帧 1.6%–2.0%，编码复用 7 帧）；开启低配性能模式为 **B · 可用**（丢帧 0.79%，编码复用 3 帧）。详情见 [docs/releases/0.8.2.md](docs/releases/0.8.2.md)。`cargo fmt --check`、`cargo clippy -D warnings` 与 release 构建通过。
 
@@ -242,7 +242,7 @@ V-Rust 源码采用 **MIT OR Apache-2.0** 双许可：
 
 **V-Rust** is an offline, native Windows x64 live production console written in Rust 2024 with egui + D3D11. It provides PVW/PGM switching, transitions, cue sheets, PPT/PDF and Office playback, DirectShow camera input, a three-bus audio mixer, recording and RTMP streaming — without an account or subscription. Optional live HTML uses the system WebView2 runtime.
 
-- **Status**: 0.18.5, open-source preview / rehearsal candidate. Not yet validated for full-show production; keep a backup signal path.
+- **Status**: 0.18.6, open-source preview / rehearsal candidate. Not yet validated for full-show production; keep a backup signal path.
 - **Download**: see [Releases](https://github.com/Jimqiu1003/V-Rust/releases). Packages are unsigned; verify SHA-256 before running.
 - **Portable build**: `pwsh -NoProfile -File scripts/build-portable.ps1`; see [CONTRIBUTING.md](CONTRIBUTING.md).
 - **License**: source is dual-licensed **MIT OR Apache-2.0**. Bundled FFmpeg/FFprobe binaries are GPLv3 (Gyan 9.1 full build) and are invoked as separate processes; see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).

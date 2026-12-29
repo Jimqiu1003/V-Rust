@@ -1,5 +1,7 @@
 //! The only Direct3D / Media Foundation boundary. No HWND ownership.
+mod blend;
 mod pipeline;
+pub use blend::crossfade;
 #[cfg(test)]
 mod tests;
 mod video;

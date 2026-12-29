@@ -21,6 +21,9 @@ if ($LASTEXITCODE) { throw 'fmt failed' }
 $fixtureArgs = @()
 # This optional regression uses a specific 12-slide deck supplied by the operator.
 if (!$env:VRUST_PPT) { $fixtureArgs = @('--skip','opening_replay_and_offscreen_group') }
+if (!$env:VRUST_FORMAT_DIR) { $fixtureArgs += @('--skip','extended_formats') }
+if (!$env:VRUST_EMBEDDED_VIDEO) { $fixtureArgs += @('--skip','embedded_video_to_end') }
+if (!$env:VRUST_RENDER_DIR) { $fixtureArgs += @('--skip','benchmark_rendered_deck','--skip','repeated_animation_prepare') }
 cargo test --locked --release --all-targets -- --include-ignored --skip office_smoke --skip batch_import_timing @fixtureArgs --nocapture
 if ($LASTEXITCODE) { throw 'tests failed' }
 cargo test --locked --release --doc

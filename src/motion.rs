@@ -30,6 +30,91 @@ pub enum Effect {
     Combvertical,
     Closex,
     Closey,
+    Pushleft,
+    Pushright,
+    Pushup,
+    Pushdown,
+    Coverleft,
+    Coverright,
+    Coverup,
+    Coverdown,
+    Pullleft,
+    Pullright,
+    Pullup,
+    Pulldown,
+    Checkx,
+    Checky,
+    Diamond,
+    Circle,
+    Plus,
+    Boxin,
+    Boxout,
+    Wedge,
+    Stripsupleft,
+    Stripsupright,
+    Stripsdownright,
+    Randombarsx,
+    Randombarsy,
+    Northwest,
+    Northeast,
+    Southwest,
+    Southeast,
+}
+impl Effect {
+    fn slide(self) -> Option<(bool, bool, bool, bool)> {
+        use Effect::*;
+        if !matches!(
+            self,
+            Pushleft
+                | Pushright
+                | Pushup
+                | Pushdown
+                | Coverleft
+                | Coverright
+                | Coverup
+                | Coverdown
+                | Pullleft
+                | Pullright
+                | Pullup
+                | Pulldown
+        ) {
+            return None;
+        }
+        Some((
+            matches!(
+                self,
+                Pushup | Pushdown | Coverup | Coverdown | Pullup | Pulldown
+            ),
+            matches!(
+                self,
+                Pushleft | Pushup | Coverleft | Coverup | Pullleft | Pullup
+            ),
+            !matches!(self, Coverleft | Coverright | Coverup | Coverdown),
+            !matches!(self, Pullleft | Pullright | Pullup | Pulldown),
+        ))
+    }
+    pub(crate) fn mask(self, u: f32, v: f32) -> Option<f32> {
+        use Effect::*;
+        let (x, y) = ((u * 2. - 1.).abs(), (v * 2. - 1.).abs());
+        let checker = |a: f32, b: f32| ((a * 8.) + 0.5 * ((b * 8.) as u32 % 2) as f32).fract();
+        let bars = |a: f32| (((a * 128.) as u32).wrapping_mul(2654435761) >> 24) as f32 / 256.;
+        Some(match self {
+            Checkx => checker(u, v),
+            Checky => checker(v, u),
+            Diamond => (x + y) * 0.5,
+            Circle => ((x * x + y * y) * 0.5).sqrt(),
+            Plus => x.min(y),
+            Boxout => x.max(y),
+            Boxin => 1. - x.max(y),
+            Wedge => (u - 0.5).atan2(0.5 - v).abs() / std::f32::consts::PI,
+            Stripsupleft => strips_down_left(u, 1. - v),
+            Stripsupright => strips_down_left(1. - u, 1. - v),
+            Stripsdownright => strips_down_left(1. - u, v),
+            Randombarsx => bars(v),
+            Randombarsy => bars(u),
+            _ => return None,
+        })
+    }
 }
 #[derive(Clone, Copy, Debug, Default, serde::Serialize, serde::Deserialize)]
 pub struct Cue {
@@ -63,7 +148,7 @@ impl Cue {
     }
 }
 pub struct Motion {
-    scene: Option<crate::planes::Scene>,
+    scene: Option<std::sync::Arc<crate::planes::Scene>>,
     from: ColorImage,
     to: ColorImage,
     cue: Cue,
@@ -76,15 +161,30 @@ impl Motion {
         from: ColorImage,
         to: ColorImage,
         cue: Cue,
-        scene: Option<crate::planes::Scene>,
+        scene: Option<std::sync::Arc<crate::planes::Scene>>,
     ) -> Self {
-        if scene.is_some() {
+        if cue.effect.slide().is_some()
+            || cue.effect.mask(0., 0.).is_some()
+            || scene.is_some()
+            || matches!(
+                cue.effect,
+                Effect::Fade
+                    | Effect::Dissolve
+                    | Effect::Wheel
+                    | Effect::Comb
+                    | Effect::Combvertical
+                    | Effect::Closex
+                    | Effect::Closey
+                    | Effect::Spin
+            )
+        {
+            let [w, h] = to.size;
             return Self {
                 scene,
                 from,
                 to,
                 cue,
-                bounds: [0; 4],
+                bounds: [0, 0, w, h],
                 start: Instant::now(),
                 last: None,
             };
@@ -102,12 +202,7 @@ impl Motion {
                 ];
             }
         }
-        if bounds[2] == 0
-            || matches!(
-                cue.effect,
-                Effect::Wheel | Effect::Closex | Effect::Closey | Effect::Spin
-            )
-        {
+        if bounds[2] == 0 {
             bounds = [0, 0, w, h];
         }
         Self {
@@ -134,12 +229,121 @@ impl Motion {
         if let Some(scene) = &self.scene {
             return scene.sample(t * scene.duration as f32);
         }
+        if self.cue.effect == Effect::Fade {
+            let mut output = self.from.clone();
+            stage_gpu::crossfade(&mut output.pixels, &self.to.pixels, t);
+            return output;
+        }
         let mut frame = self.from.clone();
         let [w, h] = frame.size;
         let [l, u, r, d] = self.bounds;
         let (bw, bh) = ((r - l) as f32, (d - u) as f32);
         let (cx, cy) = (l as f32 + bw / 2., u as f32 + bh / 2.);
         let fx = self.cue.effect;
+        if let Some((vertical, negative, move_old, move_new)) = fx.slide() {
+            let (span, rows) = if vertical { (h, 1) } else { (w, h) };
+            let step = if vertical { w } else { 1 };
+            let distance = (span as f32 * t).round() as usize * step;
+            let len = span * step;
+            for row in 0..rows {
+                let range = row * len..(row + 1) * len;
+                let a = &self.from.pixels[range.clone()];
+                let b = &self.to.pixels[range.clone()];
+                let out = &mut frame.pixels[range];
+                let remaining = len - distance;
+                let split = if negative { remaining } else { distance };
+                let (l, r) = out.split_at_mut(split);
+                let (old, new) = if negative { (l, r) } else { (r, l) };
+                let x = if negative == move_old { distance } else { 0 };
+                let y = if negative == move_new { 0 } else { remaining };
+                old.copy_from_slice(&a[x..x + remaining]);
+                new.copy_from_slice(&b[y..y + distance]);
+            }
+            return frame;
+        }
+        if matches!(fx, Effect::Closex | Effect::Closey) {
+            let (n, scale) = if fx == Effect::Closex { (w, 1) } else { (h, w) };
+            let edge = (0..n / 2)
+                .take_while(|&i| {
+                    (i as f32 + 0.5 - n as f32 / 2.).abs() >= n as f32 * (1. - t) * 0.5
+                })
+                .count()
+                * scale;
+            for (dst, src) in frame
+                .pixels
+                .chunks_exact_mut(n * scale)
+                .zip(self.to.pixels.chunks_exact(n * scale))
+            {
+                dst[..edge].copy_from_slice(&src[..edge]);
+                dst[n * scale - edge..].copy_from_slice(&src[n * scale - edge..]);
+            }
+            return frame;
+        }
+        if fx == Effect::Wheel {
+            // A spoke crosses a scanline at most once. Split at both
+            // boundaries, then copy the covered runs. Evaluate boundary
+            // pixels separately to preserve atan2 rounding at the seams.
+            let count = self.cue.spokes.max(1) as f32;
+            let mut slopes = Vec::new();
+            for i in 0..self.cue.spokes.max(1) {
+                for offset in [0., t] {
+                    let angle = (i as f32 + offset) * std::f32::consts::TAU / count;
+                    slopes.push((angle.cos().is_sign_positive(), angle.tan() * bw / bh));
+                }
+            }
+            let mut cuts = Vec::with_capacity(slopes.len() * 2 + 4);
+            for (y, (dst, src)) in frame
+                .pixels
+                .chunks_exact_mut(w)
+                .zip(self.to.pixels.chunks_exact(w))
+                .enumerate()
+            {
+                cuts.clear();
+                cuts.extend([0, w / 2, (w / 2 + 1).min(w), w]);
+                let dy = cy - y as f32;
+                for &(above, slope) in &slopes {
+                    if above != dy.is_sign_positive() {
+                        continue;
+                    }
+                    let x = cx + dy * slope;
+                    if x >= -1. && x <= bw + 1. {
+                        let k = x.round() as usize;
+                        cuts.extend([k.min(w), (k + 1).min(w)]);
+                    }
+                }
+                cuts.sort_unstable();
+                for pair in cuts.windows(2) {
+                    let (a, b) = (pair[0], pair[1]);
+                    if a == b {
+                        continue;
+                    }
+                    let x = (a + b - 1) / 2;
+                    if (((x as f32 - cx) / bw).atan2(dy / bh) / std::f32::consts::TAU * count)
+                        .rem_euclid(1.)
+                        < t
+                    {
+                        dst[a..b].copy_from_slice(&src[a..b]);
+                    }
+                }
+            }
+            return frame;
+        }
+        if fx == Effect::Dissolve {
+            let limit = (t * 256.) as u32;
+            for (y, (dst, src)) in frame
+                .pixels
+                .chunks_exact_mut(w)
+                .zip(self.to.pixels.chunks_exact(w))
+                .enumerate()
+            {
+                for (x, (d, s)) in dst.chunks_mut(5).zip(src.chunks(5)).enumerate() {
+                    if ((x + y / 5 * w) as u32).wrapping_mul(2654435761) >> 24 < limit {
+                        d.copy_from_slice(s);
+                    }
+                }
+            }
+            return frame;
+        }
         // The WPS horizontal comb uses twenty alternating bands. Copy runs
         // even when the source and target share the same background color.
         if matches!(fx, Effect::Comb | Effect::Combvertical) {
@@ -203,8 +407,6 @@ impl Motion {
             let dest = match fx {
                 Effect::Barnx if (x as f32 - cx).abs() <= bw * t * 0.5 => i,
                 Effect::Barny if (y as f32 - cy).abs() <= bh * t * 0.5 => i,
-                Effect::Closex if (x as f32 + 0.5 - cx).abs() >= bw * (1. - t) * 0.5 => i,
-                Effect::Closey if (y as f32 + 0.5 - cy).abs() >= bh * (1. - t) * 0.5 => i,
                 Effect::Wipeleft if (r - x) as f32 <= bw * t => i,
                 Effect::Wiperight if ((x - l) as f32) < bw * t => i,
                 Effect::Wipeup if (d - y) as f32 <= bh * t => i,
@@ -214,35 +416,17 @@ impl Motion {
                 {
                     i
                 }
-                Effect::Wheel
-                    // WPS aligns diagonal spokes with the corners of the slide.
-                    if ((((x as f32 - cx) / bw).atan2((cy - y as f32) / bh) / std::f32::consts::TAU)
-                        * self.cue.spokes.max(1) as f32)
-                        .rem_euclid(1.)
-                        < t =>
-                {
-                    i
-                }
                 Effect::Left if x >= dx => i - dx,
                 Effect::Right if x + dx < w => i + dx,
                 Effect::Top if y >= dy => i - dy * w,
                 Effect::Bottom if y + dy < h => i + dy * w,
                 Effect::Horizontal if ((y % py) as f32) < t * py as f32 => i,
                 Effect::Vertical if ((x % px) as f32) < t * px as f32 => i,
-                Effect::Dissolve
-                    if ((x / 5 + (y / 5) * w) as u32).wrapping_mul(2654435761) >> 24
-                        < (t * 256.) as u32 =>
+                _ if fx
+                    .mask((x as f32 + 0.5) / bw, (y as f32 + 0.5) / bh)
+                    .is_some_and(|v| v <= t) =>
                 {
                     i
-                }
-                Effect::Fade => {
-                    let blend = |a: u8, b: u8| (a as f32 * (1. - t) + b as f32 * t) as u8;
-                    frame.pixels[i] = eframe::egui::Color32::from_rgb(
-                        blend(a.r(), b.r()),
-                        blend(a.g(), b.g()),
-                        blend(a.b(), b.b()),
-                    );
-                    continue;
                 }
                 _ => continue,
             };
@@ -268,10 +452,10 @@ impl Motion {
         }
         if self
             .last
-            .is_none_or(|last| last.elapsed() >= Duration::from_millis(30))
+            .is_none_or(|last| last.elapsed() >= Duration::from_millis(15))
         {
-            *frame = Some(crate::media::texture(ctx, self.sample(t)));
             self.last = Some(Instant::now());
+            *frame = Some(crate::media::texture(ctx, self.sample(t)));
         }
         ctx.request_repaint_after(Duration::from_millis(16));
         false
@@ -286,6 +470,129 @@ pub fn strips_down_left(x: f32, y: f32) -> f32 {
 mod tests {
     use super::*;
     use eframe::egui::Color32;
+    #[test]
+    #[ignore = "requires VRUST_RENDER_DIR with rendered slides and effect layers"]
+    fn benchmark_rendered_deck() {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        let root = std::path::PathBuf::from(std::env::var_os("VRUST_RENDER_DIR").unwrap());
+        let read = |stem: &str| {
+            let im = image::open(root.join(format!("{stem}.png")))
+                .unwrap()
+                .into_rgba8();
+            ColorImage::from_rgba_unmultiplied([im.width() as usize, im.height() as usize], &im)
+        };
+        let mut old = read("0");
+        for (page, line) in std::fs::read_to_string(root.join("effects"))
+            .unwrap()
+            .lines()
+            .enumerate()
+        {
+            for (step, raw) in line.split(',').enumerate() {
+                let name = if step == 0 {
+                    page.to_string()
+                } else {
+                    format!("{page}-{step}")
+                };
+                let to = read(&name);
+                let cue = Cue::parse(raw).unwrap();
+                let scene = crate::planes::Scene::load(&root.join(format!("{name}.fx")), to.size);
+                if page == 0 && step == 0 {
+                    continue;
+                }
+                let next = to.clone();
+                let start = Instant::now();
+                let m = Motion::new(old, to, cue, scene.map(std::sync::Arc::new));
+                let init = start.elapsed().as_micros();
+                let mut hash = DefaultHasher::new();
+                let mut times = Vec::new();
+                for i in 1..=16 {
+                    let now = Instant::now();
+                    let img = std::hint::black_box(m.sample(i as f32 / 17.));
+                    times.push(now.elapsed().as_micros());
+                    img.pixels.hash(&mut hash);
+                }
+                times.sort_unstable();
+                println!(
+                    "BENCH {name} {:?} {init} {} {} {:016x}",
+                    cue.effect,
+                    times[8],
+                    times[15],
+                    hash.finish()
+                );
+                old = next;
+            }
+        }
+    }
+    #[test]
+    fn push_cover_and_pull_preserve_source_coordinates() {
+        use Effect::*;
+        let mut a = ColorImage::new([4, 1], Color32::BLACK);
+        let mut b = a.clone();
+        for i in 0..4 {
+            a[(i, 0)] = Color32::from_gray(i as u8);
+            b[(i, 0)] = Color32::from_gray(4 + i as u8);
+        }
+        for (effect, expected) in [
+            (Pushleft, [2, 3, 4, 5]),
+            (Pushright, [6, 7, 0, 1]),
+            (Coverleft, [0, 1, 4, 5]),
+            (Coverright, [6, 7, 2, 3]),
+            (Pullleft, [2, 3, 6, 7]),
+            (Pullright, [4, 5, 0, 1]),
+        ] {
+            let m = Motion::new(
+                a.clone(),
+                b.clone(),
+                Cue {
+                    effect,
+                    ..Default::default()
+                },
+                None,
+            );
+            assert_eq!(
+                m.midpoint()
+                    .pixels
+                    .iter()
+                    .map(|v| v.r())
+                    .collect::<Vec<_>>(),
+                expected
+            );
+        }
+    }
+    #[test]
+    fn wheel_matches_scalar_reference() {
+        for (w, h) in [(63, 39), (160, 90), (101, 120)] {
+            for spokes in [1, 2, 3, 4, 5, 8, 32] {
+                let m = Motion::new(
+                    ColorImage::new([w, h], Color32::BLACK),
+                    ColorImage::new([w, h], Color32::WHITE),
+                    Cue {
+                        effect: Effect::Wheel,
+                        spokes,
+                        ..Default::default()
+                    },
+                    None,
+                );
+                for t in [0.001, 0.25, 0.5, 0.71, 0.999] {
+                    let img = m.sample(t);
+                    for y in 0..h {
+                        for x in 0..w {
+                            let u = (x as f32 - w as f32 / 2.) / w as f32;
+                            let v = (h as f32 / 2. - y as f32) / h as f32;
+                            let shown = (u.atan2(v) / std::f32::consts::TAU * spokes as f32)
+                                .rem_euclid(1.)
+                                < t;
+                            assert_eq!(
+                                img[(x, y)] == Color32::WHITE,
+                                shown,
+                                "{x} {y} {spokes} {t}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
     #[test]
     fn newsflash_midpoint_rotates_a_quarter_turn() {
         let from = ColorImage::new([100, 60], Color32::BLACK);
@@ -330,6 +637,25 @@ mod tests {
             Effect::Stripsdownleft,
             Effect::Closex,
             Effect::Closey,
+            Effect::Diamond,
+            Effect::Circle,
+            Effect::Checkx,
+            Effect::Checky,
+            Effect::Boxin,
+            Effect::Boxout,
+            Effect::Plus,
+            Effect::Wedge,
+            Effect::Stripsupleft,
+            Effect::Stripsupright,
+            Effect::Stripsdownright,
+            Effect::Randombarsx,
+            Effect::Randombarsy,
+            Effect::Pushup,
+            Effect::Pushdown,
+            Effect::Coverup,
+            Effect::Coverdown,
+            Effect::Pullup,
+            Effect::Pulldown,
             Effect::Comb,
             Effect::Combvertical,
         ] {
