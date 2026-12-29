@@ -250,7 +250,9 @@ impl Motion {
             // plane backdrop, so only recycle a previous intermediate scene.
             return scene.render(
                 t * scene.duration as f32,
-                spare.and_then(|(old, img)| (old > 0. && old < 1.).then_some(img)),
+                spare.and_then(|(old, img)| {
+                    (old > 0. && old < 1.).then_some((old * scene.duration as f32, img))
+                }),
             );
         }
         let mut prior = 0.;
@@ -261,19 +263,40 @@ impl Motion {
                 && previous <= t
                 && matches!(
                     self.cue.effect,
-                    Effect::Closex | Effect::Closey | Effect::Wheel | Effect::Dissolve
+                    Effect::Closex
+                        | Effect::Closey
+                        | Effect::Wheel
+                        | Effect::Dissolve
+                        | Effect::Comb
                 )
             {
                 prior = previous;
-            } else if self.cue.effect.slide().is_none() && self.cue.effect != Effect::Fade {
-                img.pixels.copy_from_slice(&self.from.pixels);
+            } else if self.cue.effect.slide().is_none()
+                && !matches!(
+                    self.cue.effect,
+                    Effect::Fade | Effect::Comb | Effect::Spin | Effect::Zoom
+                )
+            {
+                stage_gpu::bands(&mut img.pixels, img.size[0], |y, part| {
+                    let start = y * self.from.width();
+                    part.copy_from_slice(&self.from.pixels[start..start + part.len()]);
+                });
             }
             img
         } else {
             self.from.clone()
         };
         if self.cue.effect == Effect::Fade {
-            stage_gpu::crossfade(&mut frame.pixels, &self.from.pixels, &self.to.pixels, t);
+            stage_gpu::bands(&mut frame.pixels, frame.size[0], |y, part| {
+                let i = y * self.to.width();
+                let r = i..i + part.len();
+                stage_gpu::crossfade_reuse(
+                    part,
+                    &self.from.pixels[r.clone()],
+                    &self.to.pixels[r],
+                    t,
+                );
+            });
             return frame;
         }
         let [w, h] = frame.size;
@@ -334,63 +357,59 @@ impl Motion {
             let count = self.cue.spokes.max(1) as f32;
             let mut slopes = Vec::new();
             for i in 0..self.cue.spokes.max(1) {
-                for offset in [0., t] {
+                for offset in [prior, t] {
                     let angle = (i as f32 + offset) * std::f32::consts::TAU / count;
                     slopes.push((angle.cos().is_sign_positive(), angle.tan() * bw / bh));
                 }
             }
-            let mut cuts = Vec::with_capacity(slopes.len() * 2 + 4);
-            for (y, (dst, src)) in frame
-                .pixels
-                .chunks_exact_mut(w)
-                .zip(self.to.pixels.chunks_exact(w))
-                .enumerate()
-            {
-                cuts.clear();
-                cuts.extend([0, w / 2, (w / 2 + 1).min(w), w]);
-                let dy = cy - y as f32;
-                for &(above, slope) in &slopes {
-                    if above != dy.is_sign_positive() {
-                        continue;
+            stage_gpu::bands(&mut frame.pixels, w, |row, part| {
+                let mut cuts = Vec::with_capacity(slopes.len() * 2 + 4);
+                for (y, (dst, src)) in part
+                    .chunks_exact_mut(w)
+                    .zip(self.to.pixels[row * w..].chunks_exact(w))
+                    .enumerate()
+                {
+                    let y = row + y;
+                    cuts.clear();
+                    cuts.extend([0, w / 2, (w / 2 + 1).min(w), w]);
+                    let dy = cy - y as f32;
+                    for &(above, slope) in &slopes {
+                        if above != dy.is_sign_positive() {
+                            continue;
+                        }
+                        let x = cx + dy * slope;
+                        if x >= -1. && x <= bw + 1. {
+                            let k = x.round() as usize;
+                            cuts.extend([k.min(w), (k + 1).min(w)]);
+                        }
                     }
-                    let x = cx + dy * slope;
-                    if x >= -1. && x <= bw + 1. {
-                        let k = x.round() as usize;
-                        cuts.extend([k.min(w), (k + 1).min(w)]);
+                    cuts.sort_unstable();
+                    for pair in cuts.windows(2) {
+                        let (a, b) = (pair[0], pair[1]);
+                        if a == b {
+                            continue;
+                        }
+                        let x = (a + b - 1) / 2;
+                        if (prior..t).contains(
+                            &(((x as f32 - cx) / bw).atan2(dy / bh) / std::f32::consts::TAU
+                                * count)
+                                .rem_euclid(1.),
+                        ) {
+                            dst[a..b].copy_from_slice(&src[a..b]);
+                        }
                     }
                 }
-                cuts.sort_unstable();
-                for pair in cuts.windows(2) {
-                    let (a, b) = (pair[0], pair[1]);
-                    if a == b {
-                        continue;
-                    }
-                    let x = (a + b - 1) / 2;
-                    if (((x as f32 - cx) / bw).atan2(dy / bh) / std::f32::consts::TAU * count)
-                        .rem_euclid(1.)
-                        < t
-                    {
-                        dst[a..b].copy_from_slice(&src[a..b]);
-                    }
-                }
-            }
+            });
             return frame;
         }
         if fx == Effect::Dissolve {
-            let limit = (t * 256.) as u32;
-            let first = (prior * 256.) as u32;
-            for (y, (dst, src)) in frame
-                .pixels
-                .chunks_exact_mut(w)
-                .zip(self.to.pixels.chunks_exact(w))
-                .enumerate()
-            {
-                for (x, (d, s)) in dst.chunks_mut(5).zip(src.chunks(5)).enumerate() {
-                    if (first..limit)
-                        .contains(&(((x + y / 5 * w) as u32).wrapping_mul(2654435761) >> 24))
-                    {
-                        d.copy_from_slice(s);
-                    }
+            let start = (prior * 1200.) as usize;
+            let end = (t * 1200.) as usize;
+            for &cell in &dissolve_order()[start..end] {
+                let (x, y) = (cell as usize % 40, cell as usize / 40);
+                for row in y * h / 30..(y + 1) * h / 30 {
+                    let range = row * w + x * w / 40..row * w + (x + 1) * w / 40;
+                    frame.pixels[range.clone()].copy_from_slice(&self.to.pixels[range]);
                 }
             }
             return frame;
@@ -400,17 +419,28 @@ impl Motion {
         if matches!(fx, Effect::Comb | Effect::Combvertical) {
             let shift =
                 ((if fx == Effect::Comb { w } else { h }) as f32 * (1. - t)).round() as usize;
-            for y in 0..h {
-                if fx == Effect::Comb {
-                    let (to, from) = if y * 20 / h % 2 == 0 {
-                        (shift, 0)
-                    } else {
-                        (0, shift)
-                    };
-                    let n = w - shift;
-                    frame.pixels[y * w + to..y * w + to + n]
-                        .copy_from_slice(&self.to.pixels[y * w + from..y * w + from + n]);
-                } else {
+            if fx == Effect::Comb {
+                stage_gpu::bands(&mut frame.pixels, w, |first, part| {
+                    for (j, dst) in part.chunks_exact_mut(w).enumerate() {
+                        let y = first + j;
+                        let (to, from) = if y * 20 / h % 2 == 0 {
+                            (shift, 0)
+                        } else {
+                            (0, shift)
+                        };
+                        let n = w - shift;
+                        let start = if to == 0 { n } else { 0 };
+                        if prior <= 0. {
+                            dst[start..start + shift].copy_from_slice(
+                                &self.from.pixels[y * w + start..y * w + start + shift],
+                            );
+                        }
+                        dst[to..to + n]
+                            .copy_from_slice(&self.to.pixels[y * w + from..y * w + from + n]);
+                    }
+                });
+            } else {
+                for y in 0..h {
                     for x in 0..w {
                         let sy = if x * 20 / w % 2 == 0 {
                             y.checked_sub(shift)
@@ -434,11 +464,13 @@ impl Motion {
             })
             .sin_cos();
             if self.bounds == [0, 0, w, h]
-                && stage_gpu::rotate_slide(&mut frame, &self.to, t, sin, cos)
+                && stage_gpu::rotate_slide(&mut frame, &self.from, &self.to, t, sin, cos)
             {
                 return frame;
             }
-            let radius = (bw.hypot(bh) * t * 0.5).ceil();
+            frame.pixels.copy_from_slice(&self.from.pixels);
+            let (cx, cy) = (cx - 0.5, cy - 0.5);
+            let radius = (bw.hypot(bh) * t * 0.5).ceil() + 1.;
             for y in (cy - radius) as usize..h.min((cy + radius) as usize) {
                 for x in (cx - radius) as usize..w.min((cx + radius) as usize) {
                     let (dx, dy) = (x as f32 - cx, y as f32 - cy);
@@ -522,6 +554,22 @@ impl Motion {
     }
 }
 
+// WPS reveals a 40 by 30 lattice in a different random order per run.
+// Keep a reproducible permutation for rehearsals and scrubbing.
+fn dissolve_order() -> &'static [u16; 1200] {
+    static CELLS: std::sync::LazyLock<[u16; 1200]> = std::sync::LazyLock::new(|| {
+        let mut order = std::array::from_fn(|i| i as u16);
+        let mut seed = 0x5f4b39adu32;
+        for i in (1..1200).rev() {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            order.swap(i, seed as usize % (i + 1));
+        }
+        order
+    });
+    &CELLS
+}
 pub fn strips_down_left(x: f32, y: f32) -> f32 {
     (1. - x + (y * 16.).floor() / 16.) * 0.5
 }
@@ -556,10 +604,18 @@ mod tests {
                 let to = read(&name);
                 let cue = Cue::parse(raw).unwrap();
                 let scene = crate::planes::Scene::load(&root.join(format!("{name}.fx")), to.size);
-                if page == 0 && step == 0 {
+                let returning =
+                    page == 0 && step == 0 && std::env::var_os("VRUST_MOTION_CAPTURE").is_some();
+                if page == 0 && step == 0 && !returning {
                     continue;
                 }
                 let next = to.clone();
+                let to = if returning {
+                    old = read("1-1");
+                    read("0-1")
+                } else {
+                    to
+                };
                 let start = Instant::now();
                 let mut m = Motion::new(old, to, cue, scene.map(std::sync::Arc::new));
                 let init = start.elapsed().as_micros();
@@ -734,7 +790,12 @@ mod tests {
     fn newsflash_midpoint_rotates_a_quarter_turn() {
         let from = ColorImage::new([100, 60], Color32::BLACK);
         let mut to = from.clone();
-        to[(70, 30)] = Color32::WHITE;
+        // Pixel centers are relative to (49.5, 29.5), not (50, 30).
+        for y in 30..=31 {
+            for x in 70..=71 {
+                to[(x, y)] = Color32::WHITE;
+            }
+        }
         let m = Motion::new(
             from,
             to,
@@ -746,10 +807,33 @@ mod tests {
             None,
         );
         let mid = m.midpoint();
-        assert_eq!(mid[(50, 40)], Color32::WHITE);
+        assert_eq!(mid[(49, 40)], Color32::WHITE);
+        assert_eq!(mid[(50, 40)], Color32::BLACK);
         assert_eq!(mid[(40, 30)], Color32::BLACK);
     }
 
+    #[test]
+    fn dissolve_reveals_exactly_half_of_the_tiles_at_midpoint() {
+        let m = Motion::new(
+            ColorImage::new([640, 360], Color32::BLACK),
+            ColorImage::new([640, 360], Color32::WHITE),
+            Cue {
+                effect: Effect::Dissolve,
+                ..Default::default()
+            },
+            None,
+        );
+        let mid = m.midpoint();
+        assert_eq!(
+            mid.pixels.iter().filter(|&&c| c == Color32::WHITE).count(),
+            640 * 360 / 2
+        );
+        for y in 0..360 {
+            for x in 0..640 {
+                assert_eq!(mid[(x, y)], mid[(x / 16 * 16, y / 12 * 12)]);
+            }
+        }
+    }
     #[test]
     fn intermediate_frames_and_endpoints() {
         let a = ColorImage::new([100, 60], Color32::BLACK);

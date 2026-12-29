@@ -241,9 +241,13 @@ partial class Presentation {
                     }
                     if(visible!=null && !visible(row.paragraph)) continue;
                     float x=box.X+row.left+column*pitch;
-                    var lineBox=new RectangleF(x,box.Y+row.top-origin,row.parts.Sum(p=>p.advance),row.height);
+                    // GDI+ includes internal leading in YaHei's cell ascent.
+                    // Anchor the baseline at the em box for presentation text.
+                    float leading=cell==null && row.parts.All(p=>p.font.Name=="Microsoft YaHei" || p.font.Name=="微软雅黑")
+                        ? Math.Max(0,row.ascent-row.height/1.2f) : 0;
+                    var lineBox=new RectangleF(x,box.Y+row.top-origin-leading,row.parts.Sum(p=>p.advance),row.height);
                     foreach(var part in row.parts) {
-                        var point=new PointF(x,box.Y+row.top-origin+row.ascent-part.ascent-part.shift);
+                        var point=new PointF(x,box.Y+row.top-origin-leading+row.ascent-part.ascent-part.shift);
                         using(var b=FillBrush(part.fill,lineBox,Color.Black)){
                             float stroke=Num(part.outline,"w")*scale;
                             var color=Paint(Child(part.outline,A+"solidFill"),Color.Transparent);

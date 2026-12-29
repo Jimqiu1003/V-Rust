@@ -15,10 +15,174 @@ struct Plane {
     easing: [f32; 2],
     pixels: ColorImage,
 }
+struct Stripe<'a> {
+    pixels: &'a mut [Color32],
+    size: [usize; 2],
+    first: usize,
+}
+impl<'a> Stripe<'a> {
+    fn full(img: &'a mut ColorImage) -> Self {
+        Self {
+            pixels: &mut img.pixels,
+            size: img.size,
+            first: 0,
+        }
+    }
+    fn end(&self) -> i32 {
+        (self.first + self.pixels.len() / self.size[0]) as i32
+    }
+}
 pub struct Scene {
     base: ColorImage,
+    blinds: Option<Blinds>,
     planes: Vec<Plane>,
     pub duration: u32,
+}
+// Multiple synchronous vertical blinds may overlap. Each column has a
+// short ordered sequence of visibility changes. Cache the exact composites
+// at those boundaries, rather than blending all layers on every frame.
+struct Blinds {
+    thresholds: Vec<[f32; 3]>,
+    middle: [ColorImage; 2],
+    shown: ColorImage,
+}
+impl Blinds {
+    fn prepare(base: &mut ColorImage, planes: &[Plane], duration: u32) -> Option<Self> {
+        let [w, h] = base.size;
+        if planes.len() < 2 || base.pixels.len() > 1_600_000 {
+            return None;
+        }
+        let mut thresholds = vec![[2f32; 3]; w];
+        let mut count = 0;
+        for p in planes {
+            if !p.route.is_empty() {
+                return None;
+            }
+            let Some(c) = p.cue else { continue };
+            if c.effect != Effect::Vertical
+                || c.ms as u32 != duration
+                || p.delay != 0
+                || p.exit
+                || p.easing != [0., 0.]
+                || p.runs.is_empty()
+            {
+                return None;
+            }
+            count += 1;
+            let width = p.pixels.width();
+            for (i, pair) in thresholds[p.origin[0]..p.origin[0] + width]
+                .iter_mut()
+                .enumerate()
+            {
+                if pair[2] != 2. {
+                    return None;
+                }
+                let edge = (((i as f32 + 0.5) / width as f32) * 10.).fract();
+                pair[2] = edge;
+                pair.sort_by(f32::total_cmp);
+            }
+        }
+        if count < 2 {
+            return None;
+        }
+        let mut middle = [base.clone(), base.clone()];
+        let mut shown = base.clone();
+        for p in planes {
+            p.paint(&mut shown, duration as f32);
+            if p.cue.is_none() {
+                p.paint(base, 0.);
+                for image in &mut middle {
+                    p.paint(image, 0.);
+                }
+                continue;
+            }
+            let [x, y] = p.origin;
+            let [pw, ph] = p.pixels.size;
+            // Each intermediate image contains all layers that have appeared
+            // by the given threshold, in authored stacking order.
+            for (index, image) in middle.iter_mut().enumerate() {
+                let mut ranges = Vec::new();
+                let mut start = None;
+                for i in 0..=pw {
+                    let edge = (((i as f32 + 0.5) / pw as f32) * 10.).fract();
+                    if i < pw
+                        && edge <= thresholds[x + i][index]
+                        && thresholds[x + i][index + 1] < 2.
+                    {
+                        start.get_or_insert(i);
+                    } else if let Some(l) = start.take() {
+                        ranges.push((l, i));
+                    }
+                }
+                for j in y..(y + ph).min(h) {
+                    for &(l, r) in &ranges {
+                        let k = j * w + x;
+                        let s = (j - y) * pw;
+                        for &(a, b, opaque) in &p.runs[j - y] {
+                            let (lo, hi) = (a.max(l), b.min(r));
+                            if lo >= hi {
+                                continue;
+                            }
+                            let dst = &mut image.pixels[k + lo..k + hi];
+                            let src = &p.pixels.pixels[s + lo..s + hi];
+                            if opaque {
+                                dst.copy_from_slice(src);
+                            } else {
+                                stage_gpu::over(dst, src);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Some(Self {
+            thresholds,
+            middle,
+            shown,
+        })
+    }
+    fn paint(&self, base: &ColorImage, old: f32, t: f32, dst: &mut ColorImage) {
+        let level = |pair: [f32; 3], v: f32| {
+            if v <= 0. || v < pair[0] {
+                0
+            } else if v < pair[1] && pair[1] < 2. {
+                1
+            } else if v < pair[2] && pair[2] < 2. {
+                2
+            } else {
+                3
+            }
+        };
+        let mut spans = Vec::new();
+        let mut x = 0;
+        while x < self.thresholds.len() {
+            let pair = self.thresholds[x];
+            let n = level(pair, t);
+            if n == level(pair, old) {
+                x += 1;
+                continue;
+            }
+            let start = x;
+            x += 1;
+            while x < self.thresholds.len()
+                && level(self.thresholds[x], t) == n
+                && level(self.thresholds[x], old) != n
+            {
+                x += 1;
+            }
+            spans.push((start, x, n));
+        }
+        let images = [base, &self.middle[0], &self.middle[1], &self.shown];
+        let w = base.width();
+        stage_gpu::bands(&mut dst.pixels, w, |first, part| {
+            for (j, row) in part.chunks_exact_mut(w).enumerate() {
+                let off = (j + first) * w;
+                for &(l, r, n) in &spans {
+                    row[l..r].copy_from_slice(&images[n].pixels[off + l..off + r]);
+                }
+            }
+        });
+    }
 }
 fn number(input: &mut &[u8]) -> Option<u32> {
     let mut arr = [0; 4];
@@ -189,6 +353,14 @@ impl Scene {
         for plane in planes.drain(..fixed) {
             plane.paint(&mut base, 0.);
         }
+        if let Some(blinds) = Blinds::prepare(&mut base, &planes, duration) {
+            return Some(Self {
+                base,
+                blinds: Some(blinds),
+                planes: Vec::new(),
+                duration,
+            });
+        }
         // A stationary binary mask changes only visibility, never the source
         // coordinates or opacity. Bake the two alternatives once in z order.
         // With more moving planes only the bottom layer has a fixed backdrop.
@@ -205,7 +377,13 @@ impl Scene {
             let [x, y] = first.origin;
             let [w, h] = first.pixels.size;
             let mut shown = base.clone();
-            first.paint_runs(&mut shown, x as i32, y as i32, Effect::Cut, 1.);
+            first.paint_runs(
+                &mut Stripe::full(&mut shown),
+                x as i32,
+                y as i32,
+                Effect::Cut,
+                1.,
+            );
             let alone = rest.iter().all(|p| p.cue.is_none() && p.route.is_empty());
             if alone {
                 for plane in rest {
@@ -230,6 +408,7 @@ impl Scene {
         }
         Some(Self {
             base,
+            blinds: None,
             planes,
             duration,
         })
@@ -238,8 +417,75 @@ impl Scene {
     pub fn sample(&self, ms: f32) -> ColorImage {
         self.render(ms, None)
     }
-    pub fn render(&self, ms: f32, spare: Option<ColorImage>) -> ColorImage {
-        let mut out = if let Some(mut img) = spare {
+    pub fn render(&self, ms: f32, spare: Option<(f32, ColorImage)>) -> ColorImage {
+        if let Some(blinds) = &self.blinds {
+            let (old, mut out) = spare.unwrap_or_else(|| (0., self.base.clone()));
+            let d = self.duration as f32;
+            blinds.paint(&self.base, old / d, ms / d, &mut out);
+            return out;
+        }
+        if let [p] = self.planes.as_slice()
+            && p.route.is_empty()
+            && let Some(cue) = p.cue
+            && matches!(
+                cue.effect,
+                Effect::Bottom | Effect::Top | Effect::Right | Effect::Left
+            )
+        {
+            let [x, y] = p.origin;
+            let [w, h] = p.pixels.size;
+            let [ow, oh] = self.base.size;
+            let (l, r, u, d) = match cue.effect {
+                Effect::Bottom => (x, x + w, y, oh),
+                Effect::Top => (x, x + w, 0, y + h),
+                Effect::Left => (0, x + w, y, y + h),
+                _ => (x, ow, y, y + h),
+            };
+            let mut out = if let Some((_, mut img)) = spare {
+                for j in u..d {
+                    let range = j * ow + l..j * ow + r;
+                    img.pixels[range.clone()].copy_from_slice(&self.base.pixels[range]);
+                }
+                img
+            } else {
+                self.base.clone()
+            };
+            p.paint(&mut out, ms);
+            return out;
+        }
+        if self.planes.len() > 1
+            || self.planes.first().is_some_and(|p| {
+                !p.route.is_empty()
+                    || p.cue.is_some_and(|c| {
+                        matches!(
+                            c.effect,
+                            Effect::Bottom | Effect::Top | Effect::Left | Effect::Right
+                        )
+                    })
+            })
+        {
+            let restore = spare.is_some();
+            let mut out = spare
+                .map(|(_, img)| img)
+                .unwrap_or_else(|| self.base.clone());
+            let size = out.size;
+            stage_gpu::bands(&mut out.pixels, size[0], |first, pixels| {
+                if restore {
+                    let start = first * size[0];
+                    pixels.copy_from_slice(&self.base.pixels[start..start + pixels.len()]);
+                }
+                let mut stripe = Stripe {
+                    pixels,
+                    size,
+                    first,
+                };
+                for plane in &self.planes {
+                    plane.paint_band(&mut stripe, ms);
+                }
+            });
+            return out;
+        }
+        let mut out = if let Some((old, mut img)) = spare {
             if let [p] = self.planes.as_slice()
                 && p.route.is_empty()
                 && p.cue.is_some_and(|c| {
@@ -251,6 +497,67 @@ impl Scene {
             {
                 let [x, y] = p.origin;
                 let [w, h] = p.pixels.size;
+                if !p.runs.is_empty()
+                    && let Some(cue) = p.cue
+                    && matches!(cue.effect, Effect::Horizontal | Effect::Stripsdownleft)
+                {
+                    // This mask already includes the static foreground. Only the
+                    // symmetric difference changes, including on reverse seeks.
+                    let progress = |at: f32| {
+                        let t = ((at - p.delay as f32) / f32::from(cue.ms)).clamp(0., 1.);
+                        let t = if p.easing == [0., 0.] {
+                            t
+                        } else {
+                            ease(t, p.easing)
+                        };
+                        if p.exit { 1. - t } else { t }
+                    };
+                    let (before, after) = (progress(old), progress(ms));
+                    for j in 0..h {
+                        let v = (j as f32 + 0.5) / h as f32;
+                        let edge = |t: f32| {
+                            if t <= 0. {
+                                return w;
+                            }
+                            if t >= 1. {
+                                return 0;
+                            }
+                            if cue.effect == Effect::Horizontal {
+                                return if (v * 10.).fract() <= t { 0 } else { w };
+                            }
+                            let (mut lo, mut hi) = (0, w);
+                            while lo < hi {
+                                let mid = (lo + hi) / 2;
+                                if crate::motion::strips_down_left((mid as f32 + 0.5) / w as f32, v)
+                                    > t
+                                {
+                                    lo = mid + 1
+                                } else {
+                                    hi = mid;
+                                }
+                            }
+                            lo
+                        };
+                        let (a, b) = (edge(before), edge(after));
+                        if a == b {
+                            continue;
+                        }
+                        let pos = (y + j) * self.base.width() + x;
+                        for &(lo, hi, _) in &p.runs[j] {
+                            let (l, r) = (lo.max(a.min(b)), hi.min(a.max(b)));
+                            if l >= r {
+                                continue;
+                            }
+                            let src = if a > b {
+                                &p.pixels.pixels[j * w + l..j * w + r]
+                            } else {
+                                &self.base.pixels[pos + l..pos + r]
+                            };
+                            img.pixels[pos + l..pos + r].copy_from_slice(src);
+                        }
+                    }
+                    return img;
+                }
                 for row in y..y + h {
                     let start = row * self.base.width() + x;
                     img.pixels[start..start + w]
@@ -313,8 +620,8 @@ impl Plane {
             self.runs.push(runs);
         }
     }
-    fn paint_runs(&self, out: &mut ColorImage, left: i32, top: i32, fx: Effect, t: f32) {
-        let [ow, oh] = out.size;
+    fn paint_runs(&self, out: &mut Stripe<'_>, left: i32, top: i32, fx: Effect, t: f32) {
+        let [ow, _] = out.size;
         let [w, h] = self.pixels.size;
         let start = (-left).max(0) as usize;
         let end = (ow as i32 - left).max(0).min(w as i32) as usize;
@@ -338,7 +645,7 @@ impl Plane {
         } else {
             columns.push((start, end));
         }
-        for py in top.max(0)..(top + h as i32).min(oh as i32) {
+        for py in top.max(out.first as i32)..(top + h as i32).min(out.end()) {
             let y = (py - top) as usize;
             let v = (y as f32 + 0.5) / h as f32;
             if fx == Effect::Horizontal && (v * 10.).fract() > t {
@@ -359,7 +666,8 @@ impl Plane {
                 };
             }
             let row = &self.pixels.pixels[y * w..(y + 1) * w];
-            let dst = &mut out.pixels[py as usize * ow..(py as usize + 1) * ow];
+            let row_start = (py as usize - out.first) * ow;
+            let dst = &mut out.pixels[row_start..row_start + ow];
             let mut spans = columns.as_slice();
             for &(a, b, opaque) in &self.runs[y] {
                 while spans.first().is_some_and(|&(_, hi)| hi <= a) {
@@ -385,6 +693,9 @@ impl Plane {
         }
     }
     fn paint(&self, out: &mut ColorImage, ms: f32) {
+        self.paint_band(&mut Stripe::full(out), ms);
+    }
+    fn paint_band(&self, out: &mut Stripe<'_>, ms: f32) {
         let [x, y] = self.origin;
         let [w, h] = self.pixels.size;
         let [ow, oh] = out.size;
@@ -472,7 +783,7 @@ impl Plane {
         } else {
             (left, left + w as i32, top, top + h as i32)
         };
-        for py in y0.max(0)..y1.min(oh as i32) {
+        for py in y0.max(out.first as i32)..y1.min(out.end()) {
             for px in x0.max(0)..x1.min(ow as i32) {
                 let (mut sx, mut sy) = (px - left, py - top);
                 if rotating {
@@ -511,7 +822,7 @@ impl Plane {
                 if threshold > t {
                     continue;
                 }
-                let dst = &mut out[(px as usize, py as usize)];
+                let dst = &mut out.pixels[(py as usize - out.first) * ow + px as usize];
                 let opacity = if fx == Effect::Fade { t } else { 1. };
                 if fg.a() == 255 && opacity == 1. {
                     *dst = fg;
@@ -529,6 +840,42 @@ impl Plane {
     }
 }
 
+#[test]
+fn overlapping_blinds_match_unflattened_planes() {
+    let mut planes = vec![];
+    for (x, w) in [(0, 80), (2, 40), (22, 18), (9, 64)] {
+        let mut plane = Plane {
+            runs: vec![],
+            cue: (x != 9).then_some(Cue {
+                effect: Effect::Vertical,
+                ms: 500,
+                ..Default::default()
+            }),
+            delay: 0,
+            exit: false,
+            route: vec![],
+            origin: [x, 0],
+            easing: [0., 0.],
+            pixels: ColorImage::new([w, 5], premultiply(x as u8 * 10, 50, 127, 129)),
+        };
+        plane.prepare();
+        planes.push(plane);
+    }
+    let original = ColorImage::new([80, 5], Color32::WHITE);
+    let mut base = original.clone();
+    let mask = Blinds::prepare(&mut base, &planes, 500).unwrap();
+    let mut current = base.clone();
+    let mut last = 0.;
+    for ms in [50., 125., 330., 74., 500., 0.] {
+        let mut expected = original.clone();
+        for plane in &planes {
+            plane.paint(&mut expected, ms);
+        }
+        mask.paint(&base, last, ms / 500., &mut current);
+        assert_eq!(current, expected);
+        last = ms / 500.;
+    }
+}
 #[test]
 fn timing_curve_matches_author_controls() {
     for (t, expected) in [(0., 0.), (0.25, 0.125), (0.5, 0.5), (0.75, 0.875), (1., 1.)] {

@@ -204,9 +204,14 @@ partial class Presentation {
                         }
                         var alpha=shape.Descendants(A+"alphaModFix").FirstOrDefault();
                         var lum=shape.Descendants(A+"lum").FirstOrDefault();
-                        if(alpha!=null || lum!=null){
+                        // WPS applies a dark veil to click-to-play video posters.
+                        // Keep authored levels on normal pictures and on the video itself.
+                        bool interactivePoster=shape.Descendants(A+"videoFile").Any()
+                            && shape.Descendants(A+"hlinkClick").Any(x=>Attr(x,"action")=="ppaction://media");
+                        if(alpha!=null || lum!=null || interactivePoster){
                             float gain=1+Num(lum,"contrast")/100000f;
                             float offset=Num(lum,"bright")/100000f+(1-gain)*0.5f;
+                            if(interactivePoster){ gain*=0.8f; offset*=0.8f; }
                             attrs.SetColorMatrix(new ColorMatrix{Matrix00=gain,Matrix11=gain,Matrix22=gain,
                                 Matrix40=offset,Matrix41=offset,Matrix42=offset,Matrix33=Num(alpha,"amt",100000)/100000f});
                         }

@@ -1,7 +1,9 @@
 //! The only Direct3D / Media Foundation boundary. No HWND ownership.
+mod bands;
 mod blend;
+pub use bands::bands;
 mod pipeline;
-pub use blend::crossfade;
+pub use blend::crossfade_reuse;
 pub use blend::over;
 pub use blend::rotate_slide;
 #[cfg(test)]

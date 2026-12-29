@@ -6,6 +6,7 @@ use egui::Color32;
 /// Returns false when the caller must use the scalar implementation.
 pub fn rotate_slide(
     dst: &mut egui::ColorImage,
+    backdrop: &egui::ColorImage,
     src: &egui::ColorImage,
     t: f32,
     sin: f32,
@@ -13,6 +14,7 @@ pub fn rotate_slide(
 ) -> bool {
     let [w, h] = src.size;
     if dst.size != src.size
+        || backdrop.pixels.len() != src.pixels.len()
         || w == 0
         || h == 0
         || w > 16384
@@ -29,9 +31,10 @@ pub fn rotate_slide(
     #[cfg(target_arch = "x86_64")]
     if std::is_x86_feature_detected!("avx2") && w.is_multiple_of(8) {
         // SAFETY: Complete eight-pixel groups, checked sizes, AVX2 present.
-        unsafe {
-            rotate8(dst, src, t, sin, cos);
-        }
+        crate::bands(&mut dst.pixels, w, |first, rows| unsafe {
+            rows.copy_from_slice(&backdrop.pixels[first * w..first * w + rows.len()]);
+            rotate8(rows, first, src, t, sin, cos)
+        });
         return true;
     }
     false
@@ -39,13 +42,21 @@ pub fn rotate_slide(
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
-unsafe fn rotate8(dst: &mut egui::ColorImage, src: &egui::ColorImage, t: f32, sin: f32, cos: f32) {
+unsafe fn rotate8(
+    dst: &mut [Color32],
+    first: usize,
+    src: &egui::ColorImage,
+    t: f32,
+    sin: f32,
+    cos: f32,
+) {
     use std::arch::x86_64::*;
     let [w, h] = src.size;
-    let (cx, cy) = (w as f32 * 0.5, h as f32 * 0.5);
-    let radius = ((w as f32).hypot(h as f32) * t * 0.5).ceil();
-    let left = ((cx - radius) as usize) / 8;
-    let right = ((cx + radius) as usize).min(w).div_ceil(8);
+    let (cx, cy) = ((w - 1) as f32 * 0.5, (h - 1) as f32 * 0.5);
+    let rx = ((w as f32 * cos.abs() + h as f32 * sin.abs()) * t * 0.5).ceil() + 1.;
+    let radius = ((h as f32 * cos.abs() + w as f32 * sin.abs()) * t * 0.5).ceil() + 1.;
+    let left = ((cx - rx) as usize) / 8;
+    let right = ((cx + rx) as usize).min(w).div_ceil(8);
     let scale = _mm256_set1_ps(t);
     let zero = _mm256_setzero_si256();
     let width = _mm256_set1_epi32(w as i32);
@@ -62,11 +73,14 @@ unsafe fn rotate8(dst: &mut egui::ColorImage, src: &egui::ColorImage, t: f32, si
             _mm256_castps_si256(_mm256_cmp_ps::<_CMP_LE_OQ>(x, _mm256_set1_ps(-0.5))),
         )
     };
-    for y in (cy - radius) as usize..h.min((cy + radius) as usize) {
+    for y in first.max((cy - radius) as usize)..(first + dst.len() / w).min((cy + radius) as usize)
+    {
         let dy = y as f32 - cy;
         let ys = _mm256_set1_ps(dy * sin);
         let yc = _mm256_set1_ps(dy * cos);
-        for (i, pixels) in dst.pixels[y * w..(y + 1) * w].as_chunks_mut::<8>().0[left..right]
+        for (i, pixels) in dst[(y - first) * w..(y - first + 1) * w]
+            .as_chunks_mut::<8>()
+            .0[left..right]
             .iter_mut()
             .enumerate()
         {
@@ -166,10 +180,11 @@ fn rotate_matches_scalar_with_odd_height() {
         let t = i as f32 / 100.;
         let (s, c) = ((1. - t) * std::f32::consts::PI).sin_cos();
         let mut dst = egui::ColorImage::new([w, h], Color32::BLACK);
-        if !rotate_slide(&mut dst, &src, t, s, c) {
+        let backdrop = dst.clone();
+        if !rotate_slide(&mut dst, &backdrop, &src, t, s, c) {
             return;
         }
-        let (cx, cy) = (80., 45.5);
+        let (cx, cy) = (79.5, 45.);
         for y in 0..h {
             for x in 0..w {
                 let (dx, dy) = (x as f32 - cx, y as f32 - cy);
@@ -196,7 +211,9 @@ fn alpha_matches_byte_composition() {
     over(&mut a, &b);
     assert_eq!(a, expected);
 }
-pub fn crossfade(dst: &mut [Color32], from: &[Color32], src: &[Color32], t: f32) {
+/// Update an image initialized from either endpoint or a previous frame
+/// of the same fade. Pixels common to both endpoints already match.
+pub fn crossfade_reuse(dst: &mut [Color32], from: &[Color32], src: &[Color32], t: f32) {
     assert_eq!(dst.len(), from.len());
     assert_eq!(dst.len(), src.len());
     #[cfg(target_arch = "x86_64")]
@@ -221,6 +238,16 @@ fn scalar(dst: &mut [Color32], src: &[Color32], t: f32) {
 #[target_feature(enable = "avx2")]
 unsafe fn blend8(dst: &mut [Color32], from: &[Color32], src: &[Color32], t: f32) {
     use std::arch::x86_64::*;
+    // The full image is consumed by the upload thread. Stream whole cache
+    // lines without a read-for-ownership of the previous image. Small or
+    // unusually aligned slices retain the normal store path.
+    let align = dst.as_ptr().align_offset(64);
+    let stream = dst.len() >= 32768 && align <= 15;
+    let prefix = if stream { align } else { 0 };
+    let (head, dst) = dst.split_at_mut(prefix);
+    head.copy_from_slice(&from[..prefix]);
+    scalar(head, &src[..prefix], t);
+    let (from, src) = (&from[prefix..], &src[prefix..]);
     let (blocks, tail) = dst.as_chunks_mut::<8>();
     let (other, rest) = src.as_chunks::<8>();
     let fa = _mm256_set1_ps(1. - t);
@@ -233,6 +260,10 @@ unsafe fn blend8(dst: &mut [Color32], from: &[Color32], src: &[Color32], t: f32)
         unsafe {
             let x = _mm256_loadu_si256(c.as_ptr().cast());
             let y = _mm256_loadu_si256(b.as_ptr().cast());
+            let difference = _mm256_xor_si256(x, y);
+            if _mm256_testz_si256(difference, difference) != 0 {
+                continue;
+            }
             let channel = |u, v| {
                 let p = _mm256_cvtepi32_ps(_mm256_and_si256(u, mask));
                 let q = _mm256_cvtepi32_ps(_mm256_and_si256(v, mask));
@@ -245,11 +276,18 @@ unsafe fn blend8(dst: &mut [Color32], from: &[Color32], src: &[Color32], t: f32)
                 _mm256_or_si256(r, _mm256_slli_epi32::<8>(g)),
                 _mm256_or_si256(_mm256_slli_epi32::<16>(blue), _mm256_set1_epi32(-16777216)),
             );
-            _mm256_storeu_si256(
-                a.as_mut_ptr().cast(),
-                _mm256_blendv_epi8(rgb, x, _mm256_cmpeq_epi32(x, y)),
-            );
+            let result = _mm256_blendv_epi8(rgb, x, _mm256_cmpeq_epi32(x, y));
+            if stream {
+                // SAFETY: the aligned prefix starts a 64-byte line and
+                // each following vector is exactly 32 bytes.
+                _mm256_stream_si256(a.as_mut_ptr().cast(), result);
+            } else {
+                _mm256_storeu_si256(a.as_mut_ptr().cast(), result);
+            }
         }
+    }
+    if stream {
+        _mm_sfence();
     }
     tail.copy_from_slice(orig_tail);
     scalar(tail, rest, t);
@@ -269,7 +307,21 @@ fn matches_scalar_and_tail() {
         let mut expected = a.clone();
         let mut got = a.clone();
         scalar(&mut expected, &b, t);
-        crossfade(&mut got, &a, &b, t);
+        crossfade_reuse(&mut got, &a, &b, t);
         assert_eq!(got, expected);
+    }
+}
+#[test]
+fn repeated_fade_preserves_shared_regions() {
+    let a = vec![Color32::from_gray(197); 80001];
+    let mut b = a.clone();
+    b[101..20004].fill(Color32::from_rgb(44, 55, 66));
+    b[40117] = Color32::WHITE;
+    let mut actual = b.clone();
+    for t in [0.2, 0.65, 0.37, 0.99] {
+        let mut expected = a.clone();
+        scalar(&mut expected, &b, t);
+        crossfade_reuse(&mut actual, &a, &b, t);
+        assert_eq!(expected, actual);
     }
 }

@@ -585,8 +585,14 @@ impl Console {
         deck.pending = Some(rx);
         let (old_page, old_step) = (deck.page, deck.step);
         // PVW shows a static composition. Only PGM spends the opening timeline.
+        let returning =
+            i == 1 && n < old_page && pages.opening(n, step) && step + 1 == pages.steps.of(n);
         let fx = if i == 0 && (step == 0 || pages.opening(n, step)) {
             crate::motion::Cue::default()
+        } else if returning {
+            // Going back lands on the completed opening. Transition to that
+            // image without replaying the entrance over the preceding page.
+            pages.effects[n][0]
         } else if (n == old_page && step == old_step + 1) || (n == old_page + 1 && step == 0) {
             pages
                 .effects
@@ -600,7 +606,7 @@ impl Console {
         let ctx = ctx.clone();
         thread::spawn(move || {
             let img = pages.decoded(n, step);
-            let scene = if fx.ms > 0 && step > 0 {
+            let scene = if fx.ms > 0 && step > 0 && !returning {
                 img.as_ref()
                     .ok()
                     .and_then(|target| pages.scene(n, step, target.size))
@@ -1216,6 +1222,18 @@ mod tests {
         }
         assert_eq!(seen, [(1, 0), (1, 1)]);
         println!("fade then scroll {:?}", started.elapsed());
+        app.step_back(1, &ctx);
+        let back_start = Instant::now();
+        while app.decks[1].motion.is_none() {
+            app.poll_pages(&ctx);
+            assert!(back_start.elapsed() < Duration::from_secs(8));
+            thread::sleep(Duration::from_millis(4));
+        }
+        assert_eq!((app.decks[1].page, app.decks[1].step), (0, 1));
+        wait(&mut app);
+        println!("return to completed opening {:?}", back_start.elapsed());
+        app.step_forward(1, &ctx);
+        wait(&mut app);
         use crate::motion::Effect::*;
         let transitions = [
             Fade, Fade, Dissolve, Fade, Spin, Fade, Comb, Fade, Fade, Closex, Fade, Wheel,
