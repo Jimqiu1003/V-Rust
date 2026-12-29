@@ -408,6 +408,12 @@ impl Surface {
     }
     /// Read only on explicit screenshot / encoder demand, always before Present.
     pub fn read(&mut self) -> Result<ColorImage> {
+        let mut image = ColorImage::default();
+        self.read_into(&mut image)?;
+        Ok(image)
+    }
+    /// Reuse exclusively owned pixels. Never mutate a frame held by the encoder.
+    pub fn read_into(&mut self, image: &mut ColorImage) -> Result<()> {
         let [w, h] = self.size;
         let source = self.buffer.as_ref().ok_or_else(|| invalid("no frame"))?;
         if self.staging.is_none() {
@@ -415,22 +421,33 @@ impl Surface {
         }
         let staging = self.staging.as_ref().unwrap();
         let ctx = &self.gpu.ctx;
-        let mut image = ColorImage::new([w as usize, h as usize], egui::Color32::BLACK);
+        let size = [w as usize, h as usize];
+        if image.size != size || image.pixels.len() != size[0] * size[1] {
+            *image = ColorImage::new(size, egui::Color32::BLACK);
+        }
         // SAFETY: same-format, same-size staging resource. RowPitch can include
         // padding and the mapped bytes cannot outlive Unmap.
         unsafe {
             ctx.CopyResource(staging, source);
             let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
             ctx.Map(staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))?;
-            for (y, row) in image.pixels.chunks_exact_mut(w as usize).enumerate() {
+            if mapped.RowPitch as usize == size[0] * 4 {
                 std::ptr::copy_nonoverlapping(
-                    mapped.pData.cast::<u8>().add(y * mapped.RowPitch as usize),
-                    row.as_mut_ptr().cast(),
-                    w as usize * 4,
+                    mapped.pData.cast::<u8>(),
+                    image.pixels.as_mut_ptr().cast(),
+                    image.pixels.len() * 4,
                 );
+            } else {
+                for (y, row) in image.pixels.chunks_exact_mut(size[0]).enumerate() {
+                    std::ptr::copy_nonoverlapping(
+                        mapped.pData.cast::<u8>().add(y * mapped.RowPitch as usize),
+                        row.as_mut_ptr().cast(),
+                        size[0] * 4,
+                    );
+                }
             }
             ctx.Unmap(staging, 0);
         }
-        Ok(image)
+        Ok(())
     }
 }

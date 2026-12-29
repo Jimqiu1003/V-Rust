@@ -41,10 +41,16 @@ fn layered_pixels_clipping_reuse_and_invalidation() {
         "{mix:?}"
     );
     assert_eq!(img[(48, 8)], Color32::RED);
+    let mut recycled = img.clone();
+    let ptr = recycled.pixels.as_ptr();
     assert!(!r.draw(&mut target, 1., layers(), false).unwrap());
     upload(&mut r, 1, Color32::GREEN);
     assert!(r.draw(&mut target, 1., layers(), false).unwrap());
     assert_eq!(target.read().unwrap()[(48, 8)], Color32::GREEN);
+    target.read_into(&mut recycled).unwrap();
+    assert_eq!(recycled.pixels.as_ptr(), ptr);
+    assert_eq!(recycled.pixels, target.read().unwrap().pixels);
+    assert_eq!(img[(48, 8)], Color32::RED);
     assert!(r.draw(&mut target, 1., vec![], false).unwrap());
     assert!(
         target
@@ -57,6 +63,13 @@ fn layered_pixels_clipping_reuse_and_invalidation() {
     target.resize([128, 72]).unwrap();
     assert!(r.draw(&mut target, 2., layers(), false).unwrap());
     assert_eq!(target.read().unwrap()[(96, 10)], Color32::GREEN);
+    target.read_into(&mut recycled).unwrap();
+    assert!(recycled == target.read().unwrap());
+    target.resize([63, 35]).unwrap();
+    assert!(r.draw(&mut target, 1., layers(), true).unwrap());
+    target.read_into(&mut recycled).unwrap();
+    assert_eq!(recycled.size, [63, 35]);
+    assert_eq!(recycled[(48, 34)], Color32::GREEN);
 }
 
 #[test]

@@ -119,6 +119,7 @@ struct Target {
     surface: Surface,
     native: Option<Native>,
     capture: Option<Arc<ColorImage>>,
+    spare: Option<Arc<ColorImage>>,
     shown: bool,
 }
 impl Target {
@@ -142,6 +143,7 @@ impl Target {
             surface,
             native,
             capture: None,
+            spare: None,
             shown: false,
         })
     }
@@ -362,6 +364,7 @@ impl Desktop {
         };
         if !capture_active {
             t.capture = None;
+            t.spare = None;
         }
         force |= capture_active && t.capture.is_none();
         let started = Instant::now();
@@ -393,15 +396,21 @@ impl Desktop {
             stats.console_draws += 1;
             stats.console_ms = ema(stats.console_ms, draw_ms);
         }
-        if changed {
-            t.capture = None;
-        }
         // Read back at most once per changed picture, even if the encoder is
         // briefly behind; the cached frame is resent whenever queue space is
         // available so the bounded channel stays fed without forcing redraws.
-        if capture_active && t.capture.is_none() {
+        if capture_active && (changed || t.capture.is_none()) {
             let started = Instant::now();
-            let image = Arc::new(t.surface.read()?);
+            // Try the last frame first. Keep one spare for an in-flight write.
+            let mut image = t.capture.take().unwrap_or_default();
+            if Arc::get_mut(&mut image).is_none() {
+                image = t.spare.replace(image).unwrap_or_default();
+            }
+            if let Some(pixels) = Arc::get_mut(&mut image) {
+                t.surface.read_into(pixels)?;
+            } else {
+                image = Arc::new(t.surface.read()?);
+            }
             let stats = &mut self.app.studio.render;
             stats.readback_ms = ema(stats.readback_ms, started.elapsed().as_secs_f32() * 1000.);
             stats.readbacks += 1;

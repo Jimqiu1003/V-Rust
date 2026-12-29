@@ -319,12 +319,12 @@ impl crate::Console {
         ui.scope_builder(UiBuilder::new().max_rect(area), |ui| {
             ScrollArea::vertical()
                 .auto_shrink([false, false])
-                .show(ui, |ui| {
+                .show_rows(ui, ROW, self.sheet.cues.len(), |ui, rows| {
                     if self.sheet.cues.is_empty() {
                         center(ui, area, crate::text::cq_empty(self.prefs.lang), BODY, DIM);
                         return;
                     }
-                    for i in 0..self.sheet.cues.len() {
+                    for i in rows {
                         let cue = &self.sheet.cues[i];
                         let row = rect(area.left(), ui.cursor().min.y, area.width(), ROW);
                         let armed = i == self.sheet.armed;
@@ -348,7 +348,7 @@ impl crate::Console {
                             }
                             _ => ("", RULE),
                         };
-                        let res = hit(ui, row, Sense::click());
+                        let res = ui.interact(row, ui.id().with(("cue", i)), Sense::click());
                         if res.hovered() {
                             fill(ui, row, 0, SOFT);
                         }
@@ -552,6 +552,62 @@ impl crate::Console {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scroll_then_arm_and_edit_last_row_without_take() {
+        use eframe::egui::*;
+        let ctx = Context::default();
+        let mut app = crate::Console::new(&ctx);
+        let program = app.bus.program;
+        app.add_title("Finale".into());
+        app.sheet.cues = vec![Cue::default(); 1000];
+        app.sheet.cues[999].source = Some(5);
+        let pos = pos2(100., 235.);
+        let mut time = 0.;
+        let mut draw = |app: &mut crate::Console, events| {
+            time += 1. / 30.;
+            let input = RawInput {
+                events,
+                time: Some(time),
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(900., 400.))),
+                ..Default::default()
+            };
+            let _ = ctx.run(input, |ctx| {
+                CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
+                    app.sheet_panel(ui, Rect::from_min_size(Pos2::ZERO, vec2(900., 300.)));
+                });
+            });
+        };
+        draw(&mut app, vec![Event::PointerMoved(pos)]);
+        draw(
+            &mut app,
+            vec![Event::MouseWheel {
+                unit: MouseWheelUnit::Point,
+                delta: vec2(0., -60000.),
+                modifiers: Modifiers::NONE,
+            }],
+        );
+        for _ in 0..30 {
+            draw(&mut app, vec![]);
+        }
+        for click in 0..2 {
+            for pressed in [true, false] {
+                draw(
+                    &mut app,
+                    vec![Event::PointerButton {
+                        pos,
+                        button: PointerButton::Primary,
+                        pressed,
+                        modifiers: Modifiers::NONE,
+                    }],
+                );
+            }
+            assert_eq!(app.sheet.armed, 999);
+            assert_eq!(app.bus.preview, 5);
+            assert_eq!(app.bus.program, program);
+            assert_eq!(app.dialog == crate::Dialog::Cue, click == 1);
+        }
+    }
 
     #[test]
     fn live_row_tracks_repeated_inputs() {

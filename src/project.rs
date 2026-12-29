@@ -1390,6 +1390,44 @@ mod tests {
         app.take(crate::Fx::Cut);
         assert_eq!(app.bus.program, 5);
     }
+    #[test]
+    fn long_sheet_keeps_program_and_selection() {
+        let ctx = Context::default();
+        let mut app = Console::new(&ctx);
+        app.sheet_view = true;
+        for i in 0..4 {
+            app.add_title(format!("Input {i}"));
+        }
+        let program = app.bus.program;
+        let profile = std::env::var_os("VRUST_PROFILE_SHEET").is_some();
+        for rows in [10, 100, 1000, 5000] {
+            app.sheet.cues = (0..rows)
+                .map(|i| crate::cue::Cue {
+                    source: Some(5 + i % 4),
+                    note: format!("Program {i}"),
+                    ..Default::default()
+                })
+                .collect();
+            app.sheet.arm(rows - 1);
+            frame(&ctx, &mut app, vec![]);
+            if profile {
+                let mut times = Vec::new();
+                for _ in 0..31 {
+                    let t = std::time::Instant::now();
+                    frame(&ctx, &mut app, vec![]);
+                    times.push(t.elapsed().as_micros());
+                }
+                times.sort_unstable();
+                println!(
+                    "sheet {rows} rows median {} us p95 {} us",
+                    times[15], times[29]
+                );
+            }
+            assert_eq!(app.sheet.armed, rows - 1);
+            assert_eq!(app.bus.program, program);
+        }
+    }
+
     fn frame(ctx: &Context, app: &mut Console, events: Vec<egui::Event>) {
         let input = RawInput {
             screen_rect: Some(Rect::from_min_size(pos2(0., 0.), vec2(1340., 810.))),

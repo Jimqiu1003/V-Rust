@@ -347,11 +347,8 @@ fn encode(
         .ok_or(crate::text::en_pipe_unavailable(L))?;
     let (vtx, vrx) = bounded::<Arc<ColorImage>>(2);
     thread::spawn(move || {
-        let mut bytes = Vec::new();
         for frame in vrx {
-            bytes.clear();
-            bytes.extend(frame.pixels.iter().flat_map(|v| v.to_array()));
-            if input.write_all(&bytes).is_err() {
+            if input.write_all(rgba_bytes(&frame)).is_err() {
                 break;
             }
         }
@@ -477,9 +474,25 @@ pub fn scaled_output_size(first: [usize; 2], height: u16) -> [usize; 2] {
     [width.max(2), height as usize]
 }
 
+// Color32 is Pod with RGBA byte order. The Arc stays alive through write_all.
+fn rgba_bytes(frame: &ColorImage) -> &[u8] {
+    bytemuck::cast_slice(&frame.pixels)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn encoder_borrows_exact_rgba_including_alpha() {
+        let mut img = ColorImage::new([257, 3], Color32::BLACK);
+        for (i, p) in img.pixels.iter_mut().enumerate() {
+            *p = Color32::from_rgba_premultiplied(i as u8, (i >> 1) as u8, 21, (i >> 2) as u8);
+        }
+        let old: Vec<u8> = img.pixels.iter().flat_map(|v| v.to_array()).collect();
+        assert_eq!(rgba_bytes(&img), old);
+        assert_eq!(rgba_bytes(&img).as_ptr(), img.pixels.as_ptr().cast());
+    }
 
     #[test]
     fn fixed_output_height_keeps_capture_aspect() {
