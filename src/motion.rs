@@ -174,7 +174,8 @@ impl Motion {
             let (sin, cos) = (if fx == Effect::Zoom {
                 0.
             } else {
-                t * std::f32::consts::TAU
+                // Newsflash unwinds from a half-turn as the incoming slide grows.
+                (1. - t) * std::f32::consts::PI
             })
             .sin_cos();
             let radius = (bw.hypot(bh) * t * 0.5).ceil();
@@ -185,9 +186,7 @@ impl Motion {
                     let sy = (cy + (dy * cos - dx * sin) / t).round() as isize;
                     if sx >= l as isize && sy >= u as isize && sx < r as isize && sy < d as isize {
                         let src = sy as usize * w + sx as usize;
-                        if self.from.pixels[src] != self.to.pixels[src] {
-                            frame.pixels[y * w + x] = self.to.pixels[src];
-                        }
+                        frame.pixels[y * w + x] = self.to.pixels[src];
                     }
                 }
             }
@@ -287,6 +286,26 @@ pub fn strips_down_left(x: f32, y: f32) -> f32 {
 mod tests {
     use super::*;
     use eframe::egui::Color32;
+    #[test]
+    fn newsflash_midpoint_rotates_a_quarter_turn() {
+        let from = ColorImage::new([100, 60], Color32::BLACK);
+        let mut to = from.clone();
+        to[(70, 30)] = Color32::WHITE;
+        let m = Motion::new(
+            from,
+            to,
+            Cue {
+                effect: Effect::Spin,
+                ms: 750,
+                ..Default::default()
+            },
+            None,
+        );
+        let mid = m.midpoint();
+        assert_eq!(mid[(50, 40)], Color32::WHITE);
+        assert_eq!(mid[(40, 30)], Color32::BLACK);
+    }
+
     #[test]
     fn intermediate_frames_and_endpoints() {
         let a = ColorImage::new([100, 60], Color32::BLACK);

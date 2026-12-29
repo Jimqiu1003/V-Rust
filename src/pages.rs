@@ -917,6 +917,25 @@ mod tests {
     }
 
     #[test]
+    fn shadow_reflection_and_custom_cutout_keep_pixel_geometry() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("effects.pptx");
+        std::fs::write(&path, include_bytes!("../tests/fixtures/effects.zip")).unwrap();
+        let pages = media::probe(path).unwrap().pages.unwrap();
+        pages.wait_render().unwrap();
+        // The fixture's relationship order is slide2.xml then slide1.xml.
+        let image = pages.read(1).unwrap();
+        let red = image[(590, 200)];
+        assert!((126..=129).contains(&red.r()) && red.g() == 0 && red.b() == 0);
+        assert_eq!(image[(615, 200)], Color32::BLACK);
+        assert_eq!(image[(640, 200)], Color32::WHITE);
+        let near = image[(400, 310)];
+        let far = image[(400, 450)];
+        assert!(near.r() > near.g() && near.g() < far.g() && far.g() < 255);
+        assert_eq!(pages.read(0).unwrap()[(400, 200)], Color32::WHITE);
+    }
+
+    #[test]
     fn strict_percent_and_integer_scale_render_identically() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("percent.pptx");

@@ -22,7 +22,7 @@ partial class Presentation {
         if(face.StartsWith("+") && theme!=null) {
             var group=theme.Descendants(A+(face.StartsWith("+mj")?"majorFont":"minorFont")).FirstOrDefault();
             face=Attr(Child(group,A+(face.EndsWith("-ea")?"ea":"latin")),"typeface");
-            if(face=="" && group!=null && east){
+            if(face=="" && group!=null && (east || First(chain.Select(e=>Child(e,A+"latin")),"typeface","").EndsWith("-ea"))){
                 var lang=First(chain,"lang","").ToLowerInvariant();
                 string script=lang.StartsWith("ja")?"Jpan":lang.StartsWith("ko")?"Hang":
                     (lang=="zh-tw" || lang=="zh-hk" || lang=="zh-mo" || lang.StartsWith("zh-hant"))?"Hant":"Hans";
@@ -36,6 +36,7 @@ partial class Presentation {
         public Font font;
         public float advance,ascent,shift;
         public XElement fill;
+        public XElement outline;
     }
     class Row {
         public List<Fragment> parts=new List<Fragment>();
@@ -173,7 +174,10 @@ partial class Presentation {
                             Font font;
                             if(!fonts.TryGetValue(key,out font)){
                                 font=new Font(face,size,fs,GraphicsUnit.Pixel);
-                                if(font.Name=="Microsoft Sans Serif" && face!=font.Name &&
+                                if(font.Name=="Microsoft Sans Serif" && face!=font.Name && face.StartsWith("汉仪",StringComparison.Ordinal)){
+                                    font.Dispose();
+                                    font=new Font(east?"SimSun":"Times New Roman",size,fs,GraphicsUnit.Pixel);
+                                } else if(font.Name=="Microsoft Sans Serif" && face!=font.Name &&
                                    (east || face.StartsWith("Helvetica",StringComparison.OrdinalIgnoreCase) ||
                                     face.StartsWith("PingFang",StringComparison.OrdinalIgnoreCase))){
                                     font.Dispose();
@@ -195,7 +199,8 @@ partial class Presentation {
                             }
                             var family=font.FontFamily;
                             float ascent=size*family.GetCellAscent(fs)/family.GetEmHeight(fs);
-                            row.parts.Add(new Fragment{text=token,font=font,advance=advance,ascent=ascent,fill=fill,shift=shift});
+                            row.parts.Add(new Fragment{text=token,font=font,advance=advance,ascent=ascent,fill=fill,
+                                outline=FirstChild(chain,"ln"),shift=shift});
                             row.width+=advance;
                             row.ascent=Math.Max(row.ascent,ascent);
                             row.height=Math.Max(row.height,size*1.2f);
@@ -238,8 +243,20 @@ partial class Presentation {
                     float x=box.X+row.left+column*pitch;
                     var lineBox=new RectangleF(x,box.Y+row.top-origin,row.parts.Sum(p=>p.advance),row.height);
                     foreach(var part in row.parts) {
-                        using(var b=FillBrush(part.fill,lineBox,Color.Black))
-                            g.DrawString(part.text,part.font,b,new PointF(x,box.Y+row.top-origin+row.ascent-part.ascent-part.shift),fmt);
+                        var point=new PointF(x,box.Y+row.top-origin+row.ascent-part.ascent-part.shift);
+                        using(var b=FillBrush(part.fill,lineBox,Color.Black)){
+                            float stroke=Num(part.outline,"w")*scale;
+                            var color=Paint(Child(part.outline,A+"solidFill"),Color.Transparent);
+                            if(stroke>0 && stroke<=part.font.Size && color.A>0){
+                                using(var glyph=new System.Drawing.Drawing2D.GraphicsPath())
+                                using(var pen=new Pen(color,stroke)){
+                                    glyph.AddString(part.text,part.font.FontFamily,(int)part.font.Style,part.font.Size,point,fmt);
+                                    pen.LineJoin=System.Drawing.Drawing2D.LineJoin.Round;
+                                    g.FillPath(b,glyph);
+                                    g.DrawPath(pen,glyph);
+                                }
+                            }else g.DrawString(part.text,part.font,b,point,fmt);
+                        }
                         x+=part.advance;
                     }
                 }

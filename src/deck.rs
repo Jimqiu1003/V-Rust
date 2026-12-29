@@ -517,6 +517,93 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires VRUST_EMBEDDED_VIDEO extracted from the presentation"]
+    fn embedded_video_to_end() {
+        let ctx = Context::default();
+        let path = PathBuf::from(std::env::var_os("VRUST_EMBEDDED_VIDEO").unwrap());
+        let p = media::probe(path.clone()).unwrap();
+        assert_eq!(p.kind, Kind::Clip);
+        assert!(p.audio && p.length > 1.);
+        let audio = std::thread::spawn(move || {
+            let mut samples = 0usize;
+            let mut peak = 0f32;
+            for block in media::sound(&path, 0., 48000, false) {
+                samples += block.len();
+                for pair in block.iter() {
+                    peak = peak.max(pair[0].abs());
+                }
+            }
+            (samples as f64 / 48000., peak)
+        });
+        let mut clip = music();
+        clip.kind = p.kind;
+        clip.size = p.size;
+        clip.fps = p.fps;
+        clip.length = p.length;
+        clip.path = Some(p.path);
+        clip.matrix = p.matrix;
+        let mut deck = Deck::cue(&clip, 0., true, false);
+        let start = Instant::now();
+        let mut next = 0.;
+        let mut last = 0;
+        loop {
+            let mut tick = Tick::Idle;
+            let output = ctx.run(Default::default(), |ctx| tick = deck.tick(ctx, p.length));
+            assert_ne!(tick, Tick::Failed);
+            if deck.pos >= next && deck.submitted > last {
+                println!(
+                    "pos {:.3} submitted {} dropped {} decoded {}",
+                    deck.pos,
+                    deck.submitted,
+                    deck.dropped,
+                    deck.decoded()
+                );
+                if let Some(dir) = std::env::var_os("VRUST_VIDEO_FRAMES") {
+                    for (_, delta) in &output.textures_delta.set {
+                        let eframe::egui::ImageData::Color(img) = &delta.image else {
+                            continue;
+                        };
+                        if img.size == deck.frame_size {
+                            let rgb = image::RgbImage::from_fn(480, 270, |x, y| {
+                                let c = img[(
+                                    x as usize * img.width() / 480,
+                                    y as usize * img.height() / 270,
+                                )];
+                                image::Rgb([c.r(), c.g(), c.b()])
+                            });
+                            rgb.save(PathBuf::from(&dir).join(format!("{:03}.png", next as u32)))
+                                .unwrap();
+                        }
+                    }
+                }
+                next += 15.;
+                last = deck.submitted;
+            }
+            if tick == Tick::End {
+                break;
+            }
+            assert!(start.elapsed().as_secs_f64() < p.length + 30.);
+            std::thread::sleep(std::time::Duration::from_millis(4));
+        }
+        let (duration, peak) = audio.join().unwrap();
+        println!(
+            "elapsed {:?} video {} audio {} peak {} submitted {} dropped {} decoded {}",
+            start.elapsed(),
+            p.length,
+            duration,
+            peak,
+            deck.submitted,
+            deck.dropped,
+            deck.decoded()
+        );
+        assert!((duration - p.length).abs() < 1. && peak > 0.01);
+        assert!(
+            deck.submitted > p.length as u64
+                && deck.decoded() as f64 / p.fps.as_f64() > p.length - 1.
+        );
+    }
+
+    #[test]
     fn loop_does_not_relabel_unread_tail_frames() {
         let ctx = Context::default();
         let (tx, rx) = crossbeam_channel::bounded(3);
