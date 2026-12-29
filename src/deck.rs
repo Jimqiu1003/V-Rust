@@ -78,6 +78,9 @@ pub struct Deck {
     base: f64,
     last: Option<Instant>,
     shown: i64,
+    // While draining a long backlog, submit at most one stale picture per
+    // source interval. An on-time picture can always replace it immediately.
+    late_slot: Option<i64>,
     clock: Option<crate::audio::Clock>,
     start: f64,
     wait: Option<Instant>,
@@ -96,16 +99,9 @@ fn follow_clock(pos: f64, dt: f64, target: f64) -> f64 {
     pos + (dt + ((target - pos) * 0.08).clamp(-0.004, 0.004)).max(0.)
 }
 
-// A brief late tick may leave a few frames queued. Show one per tick so the
-// cadence catches up on the next updates instead of flashing past frames.
-// Only a real backlog (about 100 ms at 30 fps) skips ahead to stay in sync.
-const MAX_BACKLOG: i64 = 3;
-fn frame_target(shown: i64, wanted: i64, live: bool) -> i64 {
-    if live || wanted - shown > MAX_BACKLOG {
-        wanted
-    } else {
-        (shown + 1).min(wanted)
-    }
+// Source slots, not render ticks. Never sample a future slot to fill a gap.
+fn due_frame(elapsed: f64, fps: f64) -> i64 {
+    (elapsed * fps.max(1.)).floor() as i64
 }
 
 impl Deck {
@@ -219,6 +215,7 @@ impl Deck {
     }
     pub fn tick(&mut self, ctx: &Context, length: f64) -> Tick {
         let now = Instant::now();
+        let mut outcome = Tick::Idle;
         if self.playing && (self.stream.is_none() || self.ready()) {
             if let Some(last) = self.last.replace(now) {
                 let dt = now.duration_since(last).as_secs_f64();
@@ -249,39 +246,31 @@ impl Deck {
                 }
             }
             if self.pos >= length {
-                self.playing = false;
                 if self.repeat && self.looped && length > 0. {
-                    // FFmpeg already wrapped inside its own process; keep the
-                    // decoder alive and rewind only the clock. Restarting here
-                    // cost a few hundred milliseconds of black per loop.
-                    // PCM sample count is cumulative across FFmpeg passes.
-                    // Shift the origin once, keeping overshoot and A/V phase.
-                    self.pos = (self.pos - length).max(0.);
-                    self.start -= length;
-                    // The frame counters are relative to the current pass.
-                    // Leaving `shown` high would make `wanted` negative and
-                    // stop consuming frames, i.e. freeze on the loop point.
-                    self.base = 0.;
-                    self.shown = -1;
-                    self.playing = true;
-                    self.reset_clock();
-                    return Tick::Loop;
+                    // PCM and decoded frames are continuous. Keep unread tail
+                    // frames in the old pass instead of relabelling them as
+                    // frame zero. Drain due frames on this same UI tick.
+                    let wrapped = self.pos % length;
+                    let elapsed = self.pos - wrapped;
+                    self.start -= elapsed;
+                    self.base -= elapsed;
+                    self.pos = wrapped;
+                    outcome = Tick::Loop;
+                } else {
+                    self.playing = false;
+                    self.pos = length;
+                    return if self.repeat { Tick::Loop } else { Tick::End };
                 }
-                self.pos = length;
-                return if self.repeat { Tick::Loop } else { Tick::End };
             }
         }
         if let Some(rx) = &self.stream {
-            let wanted = if self.live {
+            let target = if self.live {
                 self.shown + 2
             } else {
-                ((self.pos - self.base) * self.fps.as_f64().max(1.)).floor() as i64
+                due_frame(self.pos - self.base, self.fps.as_f64())
             };
-            // A brief late tick may leave one or two due frames queued. Show
-            // them in order on the next ticks instead of dropping everything
-            // but the newest, which made small stalls flash frames. Only a real
-            // backlog (over roughly 100 ms) skips ahead to stay in sync.
-            let target = frame_target(self.shown, wanted, self.live);
+            // Both MF and FFmpeg have bounded queues. Drain a queue plus one
+            // concurrent arrival, publish once, and never wait on the UI thread.
             let mut latest = None;
             for _ in 0..4 {
                 if self.shown >= target {
@@ -309,6 +298,16 @@ impl Deck {
                     }
                 }
             }
+            if latest.is_some() {
+                if self.playing && !self.live && self.shown < target && self.frame.is_some() {
+                    if self.late_slot.replace(target) == Some(target) {
+                        self.dropped += 1;
+                        latest = None;
+                    }
+                } else {
+                    self.late_slot = None;
+                }
+            }
             if let Some(bytes) = latest {
                 self.fallback = matches!(&bytes,Frame::Rgb(rgb) if rgb.fallback);
                 self.gpu_video = matches!(&bytes, Frame::Gpu(_));
@@ -333,7 +332,7 @@ impl Deck {
                 ctx.request_repaint_after(std::time::Duration::from_millis(12));
             }
         }
-        Tick::Idle
+        outcome
     }
 }
 
@@ -395,10 +394,10 @@ mod tests {
                 // WASAPI advances the reported playhead in 10 ms blocks.
                 let target = (t / 0.01).floor() * 0.01;
                 pos = follow_clock(pos, dt, target);
-                let wanted = (pos * 30.).floor() as i64;
-                let aim = frame_target(shown, wanted, false);
-                while shown < aim {
-                    shown += 1;
+                let aim = due_frame(pos, 30.);
+                if shown < aim {
+                    assert_eq!(aim, shown + 1);
+                    shown = aim;
                     times.push(t);
                 }
             }
@@ -416,12 +415,128 @@ mod tests {
     }
 
     #[test]
-    fn brief_lateness_shows_queued_frames_before_skipping() {
-        assert_eq!(frame_target(10, 10, false), 10);
-        assert_eq!(frame_target(10, 11, false), 11);
-        assert_eq!(frame_target(10, 12, false), 11);
-        assert_eq!(frame_target(10, 13, false), 11);
-        assert_eq!(frame_target(10, 14, false), 14);
-        assert_eq!(frame_target(10, 12, true), 12);
+    fn realtime_consumes_due_frames_once_and_holds_through_starvation() {
+        let ctx = Context::default();
+        for fps in [Fps::default(), Fps::new(60000, 1001)] {
+            let (tx, rx) = crossbeam_channel::bounded(3);
+            let mut deck = Deck {
+                fps,
+                frame_size: [1, 1],
+                shown: -1,
+                stream: Some(Stream::Pipe(rx)),
+                ..Default::default()
+            };
+            let send = || tx.send(media::Rgb::test_pixel()).unwrap();
+            for _ in 0..3 {
+                send();
+            }
+            deck.tick(&ctx, 10.);
+            assert_eq!((deck.shown, deck.submitted, tx.len()), (0, 1, 2));
+            deck.tick(&ctx, 10.);
+            assert_eq!(tx.len(), 2);
+            send();
+            deck.pos = 2.1 / fps.as_f64();
+            deck.tick(&ctx, 10.);
+            assert_eq!(
+                (deck.shown, deck.submitted, deck.dropped, tx.len()),
+                (2, 2, 1, 1)
+            );
+            deck.pos = 5.1 / fps.as_f64();
+            deck.tick(&ctx, 10.);
+            let held = deck.picture().unwrap().id();
+            assert_eq!(deck.tick(&ctx, 10.), Tick::Idle);
+            assert_eq!(deck.picture().unwrap().id(), held);
+            assert_eq!((deck.shown, deck.submitted), (3, 3));
+            send();
+            send();
+            deck.tick(&ctx, 10.);
+            assert_eq!((deck.shown, deck.submitted, deck.dropped), (5, 4, 2));
+        }
+    }
+
+    #[test]
+    fn late_decoder_cannot_burst_upload_on_fast_repaints() {
+        let ctx = Context::default();
+        let (tx, rx) = crossbeam_channel::bounded(3);
+        let mut deck = Deck {
+            frame_size: [1, 1],
+            shown: -1,
+            playing: true,
+            stream: Some(Stream::Pipe(rx)),
+            ..Default::default()
+        };
+        tx.send(media::Rgb::test_pixel()).unwrap();
+        deck.tick(&ctx, 10.);
+        deck.pos = 0.301;
+        for _ in 0..3 {
+            for _ in 0..3 {
+                tx.send(media::Rgb::test_pixel()).unwrap();
+            }
+            deck.last = None;
+            deck.tick(&ctx, 10.);
+        }
+        // Slot 9 gets one provisional frame and then the current one.
+        assert_eq!((deck.shown, deck.submitted, deck.dropped), (9, 3, 7));
+        assert_eq!(deck.pos, 0.301);
+    }
+
+    #[test]
+    #[ignore = "requires scripts/check.ps1 30 fps fixture"]
+    fn realtime_ffmpeg_under_ten_hz_render_budget() {
+        let ctx = Context::default();
+        let path = PathBuf::from(std::env::var_os("VRUST_FIXTURE").unwrap());
+        let mut clip = music();
+        clip.path = Some(path);
+        clip.kind = Kind::Clip;
+        clip.size = [1920, 1080];
+        let mut deck = Deck::cue(&clip, 0., false, false);
+        let start = Instant::now();
+        for slot in 0..=25 {
+            // Model 100 ms render intervals independently of CI CPU speed.
+            // Only the test waits for the fixture, never the playback loop.
+            let Some(Stream::Pipe(rx)) = &deck.stream else {
+                panic!("expected FFmpeg")
+            };
+            while rx.len() < 3 {
+                assert!(start.elapsed().as_secs() < 20);
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            deck.playing = true;
+            deck.last = None;
+            deck.pos = slot as f64 / 10. + 0.0001;
+            assert_eq!(deck.tick(&ctx, 3.), Tick::Idle);
+            assert_eq!(deck.shown, slot * 3);
+            assert_eq!(deck.submitted, slot as u64 + 1);
+        }
+        assert_eq!(deck.dropped, 50);
+        assert_eq!(deck.decoded(), 76);
+    }
+
+    #[test]
+    fn loop_does_not_relabel_unread_tail_frames() {
+        let ctx = Context::default();
+        let (tx, rx) = crossbeam_channel::bounded(3);
+        let mut deck = Deck {
+            frame_size: [1, 1],
+            shown: -1,
+            playing: true,
+            looped: true,
+            repeat: true,
+            stream: Some(Stream::Pipe(rx)),
+            ..Default::default()
+        };
+        for _ in 0..3 {
+            tx.send(media::Rgb::test_pixel()).unwrap();
+        }
+        deck.tick(&ctx, 0.1);
+        tx.send(media::Rgb::test_pixel()).unwrap();
+        deck.pos = 0.101;
+        assert_eq!(deck.tick(&ctx, 0.1), Tick::Loop);
+        assert!((deck.pos - 0.001).abs() < 1e-8);
+        assert_eq!(
+            (deck.shown, deck.submitted, deck.dropped, tx.len()),
+            (3, 2, 2, 0)
+        );
+        assert!(deck.ready() && deck.playing);
     }
 }

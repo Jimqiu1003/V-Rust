@@ -9,9 +9,10 @@
 [![Platform](https://img.shields.io/badge/platform-Windows%20x64-0078D4.svg)](#系统要求)
 [![Release](https://img.shields.io/github/v/release/Jimqiu1003/V-Rust?include_prereleases&label=release)](https://github.com/Jimqiu1003/V-Rust/releases)
 
-> **0.18.1-dev · 本地性能预览**
+> **0.18.1-dev.2 · 实时播放预览**
 >
-> 解压后运行 `V-Rust-0.18.1-dev.exe`。下文下载链接仍指向公开版 0.18.0。请分目录保存两个版本。
+> 解压后运行 `V-Rust-0.18.1-dev.2.exe`。公开版仍为 0.18.0。请分目录保存两个版本。
+> 播放过载时优先保持时间线，过期帧可能被略过，仍计入“跳帧”。若持续音画不同步，请在彩排中排查解码能力及录制负载。
 > 适合功能试用、活动彩排和二次开发。正式活动请保留现有播出方案与硬件备用信号；已知边界见[验证与限制](#验证与限制)。
 
 ![V-Rust 控制台](docs/assets/screenshot.png)

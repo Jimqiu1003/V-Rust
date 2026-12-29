@@ -117,6 +117,16 @@ pub struct Rgb {
     pool: crossbeam_channel::Sender<Vec<u8>>,
     pub fallback: bool,
 }
+#[cfg(test)]
+impl Rgb {
+    pub(crate) fn test_pixel() -> Self {
+        Self {
+            bytes: vec![1, 2, 3],
+            pool: bounded(1).0,
+            fallback: false,
+        }
+    }
+}
 impl std::ops::Deref for Rgb {
     type Target = [u8];
     fn deref(&self) -> &[u8] {

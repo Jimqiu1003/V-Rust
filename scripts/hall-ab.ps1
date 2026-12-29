@@ -29,7 +29,7 @@ $original = $self.ProcessorAffinity
 try {
     $self.ProcessorAffinity = [IntPtr]$Mask
     foreach ($id in 'A1','B1','B2','A2','A3','B3') {
-        $v = if ($id.StartsWith('A')) { '0.18.0' } else { '0.18.1-dev' }
+        $v = if ($id.StartsWith('A')) { '0.18.0' } else { '0.18.1-dev.2' }
         $d = (New-Item -ItemType Directory "$root\$id").FullName
         $env:TEMP = $env:TMP = $env:LOCALAPPDATA = $env:APPDATA = $d
         $env:VRUST_CORES = '4'
