@@ -179,14 +179,90 @@ impl Scene {
         if duration == 0 {
             return None;
         }
+        let mut base = base?;
+        // Only flatten the static prefix. Later planes may occlude moving
+        // objects, so their original stacking order must be preserved.
+        let fixed = planes
+            .iter()
+            .take_while(|p| p.cue.is_none() && p.route.is_empty())
+            .count();
+        for plane in planes.drain(..fixed) {
+            plane.paint(&mut base, 0.);
+        }
+        // A stationary binary mask changes only visibility, never the source
+        // coordinates or opacity. Bake the two alternatives once in z order.
+        // With more moving planes only the bottom layer has a fixed backdrop.
+        if let Some((first, rest)) = planes.split_first_mut()
+            && !first.runs.is_empty()
+            && first.route.is_empty()
+            && first.cue.is_some_and(|c| {
+                matches!(
+                    c.effect,
+                    Effect::Horizontal | Effect::Vertical | Effect::Stripsdownleft
+                )
+            })
+        {
+            let [x, y] = first.origin;
+            let [w, h] = first.pixels.size;
+            let mut shown = base.clone();
+            first.paint_runs(&mut shown, x as i32, y as i32, Effect::Cut, 1.);
+            let alone = rest.iter().all(|p| p.cue.is_none() && p.route.is_empty());
+            if alone {
+                for plane in rest {
+                    plane.paint(&mut base, 0.);
+                    plane.paint(&mut shown, 0.);
+                }
+            }
+            for row in 0..h {
+                let offset = (row + y) * size[0] + x;
+                let runs = &mut first.runs[row];
+                for &(l, r, _) in runs.iter() {
+                    first.pixels.pixels[row * w + l..row * w + r]
+                        .copy_from_slice(&shown.pixels[offset + l..offset + r]);
+                }
+                for run in runs.iter_mut() {
+                    run.2 = true;
+                }
+            }
+            if alone {
+                planes.truncate(1);
+            }
+        }
         Some(Self {
-            base: base?,
+            base,
             planes,
             duration,
         })
     }
+    #[cfg(test)]
     pub fn sample(&self, ms: f32) -> ColorImage {
-        let mut out = self.base.clone();
+        self.render(ms, None)
+    }
+    pub fn render(&self, ms: f32, spare: Option<ColorImage>) -> ColorImage {
+        let mut out = if let Some(mut img) = spare {
+            if let [p] = self.planes.as_slice()
+                && p.route.is_empty()
+                && p.cue.is_some_and(|c| {
+                    matches!(
+                        c.effect,
+                        Effect::Horizontal | Effect::Vertical | Effect::Stripsdownleft
+                    )
+                })
+            {
+                let [x, y] = p.origin;
+                let [w, h] = p.pixels.size;
+                for row in y..y + h {
+                    let start = row * self.base.width() + x;
+                    img.pixels[start..start + w]
+                        .copy_from_slice(&self.base.pixels[start..start + w]);
+                }
+            } else {
+                img.pixels.copy_from_slice(&self.base.pixels);
+            }
+            img
+        } else {
+            self.base.clone()
+        };
         for plane in &self.planes {
             plane.paint(&mut out, ms);
         }
@@ -284,8 +360,15 @@ impl Plane {
             }
             let row = &self.pixels.pixels[y * w..(y + 1) * w];
             let dst = &mut out.pixels[py as usize * ow..(py as usize + 1) * ow];
+            let mut spans = columns.as_slice();
             for &(a, b, opaque) in &self.runs[y] {
-                for &(lo, hi) in &columns {
+                while spans.first().is_some_and(|&(_, hi)| hi <= a) {
+                    spans = &spans[1..];
+                }
+                for &(lo, hi) in spans {
+                    if lo >= b {
+                        break;
+                    }
                     let (l, r) = (a.max(lo), b.min(hi));
                     if l >= r {
                         continue;
@@ -296,17 +379,7 @@ impl Plane {
                         target.copy_from_slice(&row[l..r]);
                         continue;
                     }
-                    for (d, s) in target.iter_mut().zip(&row[l..r]) {
-                        let remain = 255 - s.a() as u16;
-                        let mix = |a: u8, b: u8| {
-                            a.saturating_add(((b as u16 * remain + 127) / 255) as u8)
-                        };
-                        *d = Color32::from_rgb(
-                            mix(s.r(), d.r()),
-                            mix(s.g(), d.g()),
-                            mix(s.b(), d.b()),
-                        );
-                    }
+                    stage_gpu::over(target, &row[l..r]);
                 }
             }
         }

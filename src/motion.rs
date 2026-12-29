@@ -148,6 +148,7 @@ impl Cue {
     }
 }
 pub struct Motion {
+    scratch: Option<(f32, std::sync::Arc<ColorImage>)>,
     scene: Option<std::sync::Arc<crate::planes::Scene>>,
     from: ColorImage,
     to: ColorImage,
@@ -180,6 +181,7 @@ impl Motion {
         {
             let [w, h] = to.size;
             return Self {
+                scratch: None,
                 scene,
                 from,
                 to,
@@ -206,6 +208,7 @@ impl Motion {
             bounds = [0, 0, w, h];
         }
         Self {
+            scratch: None,
             scene: None,
             from,
             to,
@@ -219,7 +222,23 @@ impl Motion {
     pub(crate) fn midpoint(&self) -> ColorImage {
         self.sample(0.5)
     }
+    #[cfg(test)]
     fn sample(&self, t: f32) -> ColorImage {
+        self.render(t, None)
+    }
+    fn shared_frame(&mut self, t: f32) -> std::sync::Arc<ColorImage> {
+        // The renderer may retain an earlier texture delta. Only recycle
+        // its pixel allocation once the last reader has released it.
+        let spare = self.scratch.take().and_then(|(previous, v)| {
+            std::sync::Arc::try_unwrap(v)
+                .ok()
+                .map(|img| (previous, img))
+        });
+        let frame = std::sync::Arc::new(self.render(t, spare));
+        self.scratch = Some((t, frame.clone()));
+        frame
+    }
+    fn render(&self, t: f32, spare: Option<(f32, ColorImage)>) -> ColorImage {
         if t <= 0. {
             return self.from.clone();
         }
@@ -227,14 +246,36 @@ impl Motion {
             return self.to.clone();
         }
         if let Some(scene) = &self.scene {
-            return scene.sample(t * scene.duration as f32);
+            // Endpoints are exported slides and may differ from the decoded
+            // plane backdrop, so only recycle a previous intermediate scene.
+            return scene.render(
+                t * scene.duration as f32,
+                spare.and_then(|(old, img)| (old > 0. && old < 1.).then_some(img)),
+            );
         }
+        let mut prior = 0.;
+        let mut frame = if let Some((previous, mut img)) = spare {
+            // These reveals only add destination pixels as time advances.
+            // A seek backwards must restore the original image instead.
+            if previous >= 0.
+                && previous <= t
+                && matches!(
+                    self.cue.effect,
+                    Effect::Closex | Effect::Closey | Effect::Wheel | Effect::Dissolve
+                )
+            {
+                prior = previous;
+            } else if self.cue.effect.slide().is_none() && self.cue.effect != Effect::Fade {
+                img.pixels.copy_from_slice(&self.from.pixels);
+            }
+            img
+        } else {
+            self.from.clone()
+        };
         if self.cue.effect == Effect::Fade {
-            let mut output = self.from.clone();
-            stage_gpu::crossfade(&mut output.pixels, &self.to.pixels, t);
-            return output;
+            stage_gpu::crossfade(&mut frame.pixels, &self.from.pixels, &self.to.pixels, t);
+            return frame;
         }
-        let mut frame = self.from.clone();
         let [w, h] = frame.size;
         let [l, u, r, d] = self.bounds;
         let (bw, bh) = ((r - l) as f32, (d - u) as f32);
@@ -269,13 +310,20 @@ impl Motion {
                 })
                 .count()
                 * scale;
+            let previous = (0..n / 2)
+                .take_while(|&i| {
+                    (i as f32 + 0.5 - n as f32 / 2.).abs() >= n as f32 * (1. - prior) * 0.5
+                })
+                .count()
+                * scale;
             for (dst, src) in frame
                 .pixels
                 .chunks_exact_mut(n * scale)
                 .zip(self.to.pixels.chunks_exact(n * scale))
             {
-                dst[..edge].copy_from_slice(&src[..edge]);
-                dst[n * scale - edge..].copy_from_slice(&src[n * scale - edge..]);
+                dst[previous..edge].copy_from_slice(&src[previous..edge]);
+                dst[n * scale - edge..n * scale - previous]
+                    .copy_from_slice(&src[n * scale - edge..n * scale - previous]);
             }
             return frame;
         }
@@ -330,6 +378,7 @@ impl Motion {
         }
         if fx == Effect::Dissolve {
             let limit = (t * 256.) as u32;
+            let first = (prior * 256.) as u32;
             for (y, (dst, src)) in frame
                 .pixels
                 .chunks_exact_mut(w)
@@ -337,7 +386,9 @@ impl Motion {
                 .enumerate()
             {
                 for (x, (d, s)) in dst.chunks_mut(5).zip(src.chunks(5)).enumerate() {
-                    if ((x + y / 5 * w) as u32).wrapping_mul(2654435761) >> 24 < limit {
+                    if (first..limit)
+                        .contains(&(((x + y / 5 * w) as u32).wrapping_mul(2654435761) >> 24))
+                    {
                         d.copy_from_slice(s);
                     }
                 }
@@ -382,6 +433,11 @@ impl Motion {
                 (1. - t) * std::f32::consts::PI
             })
             .sin_cos();
+            if self.bounds == [0, 0, w, h]
+                && stage_gpu::rotate_slide(&mut frame, &self.to, t, sin, cos)
+            {
+                return frame;
+            }
             let radius = (bw.hypot(bh) * t * 0.5).ceil();
             for y in (cy - radius) as usize..h.min((cy + radius) as usize) {
                 for x in (cx - radius) as usize..w.min((cx + radius) as usize) {
@@ -455,7 +511,11 @@ impl Motion {
             .is_none_or(|last| last.elapsed() >= Duration::from_millis(15))
         {
             self.last = Some(Instant::now());
-            *frame = Some(crate::media::texture(ctx, self.sample(t)));
+            *frame = Some(ctx.load_texture(
+                "source",
+                eframe::egui::ImageData::Color(self.shared_frame(t)),
+                eframe::egui::TextureOptions::LINEAR,
+            ));
         }
         ctx.request_repaint_after(Duration::from_millis(16));
         false
@@ -501,13 +561,45 @@ mod tests {
                 }
                 let next = to.clone();
                 let start = Instant::now();
-                let m = Motion::new(old, to, cue, scene.map(std::sync::Arc::new));
+                let mut m = Motion::new(old, to, cue, scene.map(std::sync::Arc::new));
                 let init = start.elapsed().as_micros();
+                if let Some(dir) = std::env::var_os("VRUST_MOTION_CAPTURE") {
+                    use std::io::Write;
+                    let mut file = std::io::BufWriter::new(
+                        std::fs::File::create(
+                            std::path::PathBuf::from(dir).join(format!("{name}.rgb")),
+                        )
+                        .unwrap(),
+                    );
+                    let duration = m.scene.as_ref().map_or(cue.ms as u32, |s| s.duration);
+                    let steps = (duration * 60).div_ceil(1000);
+                    for i in 0..=steps {
+                        let img = m.shared_frame(i as f32 / steps as f32);
+                        assert_eq!(img.size, [1600, 900]);
+                        for y in 0..180 {
+                            for x in 0..320 {
+                                let mut sum = [0u16; 3];
+                                for j in 0..5 {
+                                    for px in &img.pixels
+                                        [(5 * y + j) * 1600 + 5 * x..(5 * y + j) * 1600 + 5 * x + 5]
+                                    {
+                                        for (s, c) in sum.iter_mut().zip(px.to_array()) {
+                                            *s += c as u16;
+                                        }
+                                    }
+                                }
+                                file.write_all(&sum.map(|v| ((v + 12) / 25) as u8)).unwrap();
+                            }
+                        }
+                    }
+                    old = next;
+                    continue;
+                }
                 let mut hash = DefaultHasher::new();
                 let mut times = Vec::new();
                 for i in 1..=16 {
                     let now = Instant::now();
-                    let img = std::hint::black_box(m.sample(i as f32 / 17.));
+                    let img = std::hint::black_box(m.shared_frame(i as f32 / 17.));
                     times.push(now.elapsed().as_micros());
                     img.pixels.hash(&mut hash);
                 }
@@ -522,6 +614,51 @@ mod tests {
                 old = next;
             }
         }
+    }
+    #[test]
+    fn incremental_reveals_match_fresh_frames_after_seeking() {
+        for effect in [
+            Effect::Closex,
+            Effect::Closey,
+            Effect::Wheel,
+            Effect::Dissolve,
+        ] {
+            let mut m = Motion::new(
+                ColorImage::new([125, 83], Color32::BLUE),
+                ColorImage::new([125, 83], Color32::WHITE),
+                Cue {
+                    effect,
+                    spokes: 8,
+                    ..Default::default()
+                },
+                None,
+            );
+            for t in [0., 0.2, 0.3, 0.9, 0.15, 0.15, 1., 0.4] {
+                assert_eq!(*m.shared_frame(t), m.sample(t));
+            }
+        }
+    }
+    #[test]
+    fn shared_frames_preserve_readers_and_reuse_released_pixels() {
+        let a = ColorImage::new([64, 40], Color32::BLACK);
+        let b = ColorImage::new([64, 40], Color32::WHITE);
+        let mut m = Motion::new(
+            a,
+            b,
+            Cue {
+                effect: Effect::Fade,
+                ..Default::default()
+            },
+            None,
+        );
+        let first = m.shared_frame(0.25);
+        let second = m.shared_frame(0.5);
+        let p = second.pixels.as_ptr();
+        drop(second);
+        let third = m.shared_frame(0.75);
+        assert_eq!(p, third.pixels.as_ptr());
+        assert_eq!(*first, m.sample(0.25));
+        assert_eq!(*third, m.sample(0.75));
     }
     #[test]
     fn push_cover_and_pull_preserve_source_coordinates() {

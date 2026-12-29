@@ -173,8 +173,14 @@ partial class Presentation {
         File.WriteAllText(Path.Combine(dir,"partial-"+currentPage),"1");
     }
     static void Picture(Graphics g,XElement shape,Dictionary<string,string> links,RectangleF box) {
-        try { PictureCore(g,shape,links,box); }
+        var saved=g.Save();
+        try {
+            if(shape.Descendants(A+"stretch").Elements(A+"fillRect").Any(f=>f.HasAttributes))
+                g.SetClip(box,CombineMode.Intersect);
+            PictureCore(g,shape,links,box);
+        }
         catch(Exception) { Warn(); }
+        finally { g.Restore(saved); }
     }
     static void PictureCore(Graphics g,XElement shape,Dictionary<string,string> links,RectangleF box) {
             string part;
@@ -206,6 +212,15 @@ partial class Presentation {
                         }
 
                         var crop=shape.Descendants(A+"srcRect").FirstOrDefault();
+                        // srcRect selects source pixels. stretch/fillRect places
+                        // that selection relative to the original shape.
+                        var fill=shape.Descendants(A+"stretch").Elements(A+"fillRect").FirstOrDefault();
+                        if(fill!=null && fill.HasAttributes){
+                            float fl=Num(fill,"l")/100000f, ft=Num(fill,"t")/100000f;
+                            float fw=1-fl-Num(fill,"r")/100000f, fh=1-ft-Num(fill,"b")/100000f;
+                            if(fw<=0 || fh<=0) return;
+                            box=new RectangleF(box.X+box.Width*fl,box.Y+box.Height*ft,box.Width*fw,box.Height*fh);
+                        }
                         float l=Num(crop,"l")/100000f, t=Num(crop,"t")/100000f;
                         float w=1-l-Num(crop,"r")/100000f,h=1-t-Num(crop,"b")/100000f;
                         if(w>0 && h>0){

@@ -2,14 +2,210 @@
 //! unchanged pixels, rather than quantizing the transition clock.
 use egui::Color32;
 
-pub fn crossfade(dst: &mut [Color32], src: &[Color32], t: f32) {
+/// Rotate a whole slide using the same inverse transform as the portable path.
+/// Returns false when the caller must use the scalar implementation.
+pub fn rotate_slide(
+    dst: &mut egui::ColorImage,
+    src: &egui::ColorImage,
+    t: f32,
+    sin: f32,
+    cos: f32,
+) -> bool {
+    let [w, h] = src.size;
+    if dst.size != src.size
+        || w == 0
+        || h == 0
+        || w > 16384
+        || h > 16384
+        || src.pixels.len() != w * h
+        || dst.pixels.len() != w * h
+        || !t.is_finite()
+        || t < 0.0001
+        || !sin.is_finite()
+        || !cos.is_finite()
+    {
+        return false;
+    }
+    #[cfg(target_arch = "x86_64")]
+    if std::is_x86_feature_detected!("avx2") && w.is_multiple_of(8) {
+        // SAFETY: Complete eight-pixel groups, checked sizes, AVX2 present.
+        unsafe {
+            rotate8(dst, src, t, sin, cos);
+        }
+        return true;
+    }
+    false
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn rotate8(dst: &mut egui::ColorImage, src: &egui::ColorImage, t: f32, sin: f32, cos: f32) {
+    use std::arch::x86_64::*;
+    let [w, h] = src.size;
+    let (cx, cy) = (w as f32 * 0.5, h as f32 * 0.5);
+    let radius = ((w as f32).hypot(h as f32) * t * 0.5).ceil();
+    let left = ((cx - radius) as usize) / 8;
+    let right = ((cx + radius) as usize).min(w).div_ceil(8);
+    let scale = _mm256_set1_ps(t);
+    let zero = _mm256_setzero_si256();
+    let width = _mm256_set1_epi32(w as i32);
+    let height = _mm256_set1_epi32(h as i32);
+    // Rust round() has ties away from zero. Negative coordinates at or
+    // below -0.5 must be rejected even when truncation would yield zero.
+    let round = |x| {
+        let i = _mm256_cvttps_epi32(x);
+        let rem = _mm256_sub_ps(x, _mm256_cvtepi32_ps(i));
+        let increment = _mm256_cmp_ps::<_CMP_GE_OQ>(rem, _mm256_set1_ps(0.5));
+        let rounded = _mm256_sub_epi32(i, _mm256_castps_si256(increment));
+        _mm256_or_si256(
+            rounded,
+            _mm256_castps_si256(_mm256_cmp_ps::<_CMP_LE_OQ>(x, _mm256_set1_ps(-0.5))),
+        )
+    };
+    for y in (cy - radius) as usize..h.min((cy + radius) as usize) {
+        let dy = y as f32 - cy;
+        let ys = _mm256_set1_ps(dy * sin);
+        let yc = _mm256_set1_ps(dy * cos);
+        for (i, pixels) in dst.pixels[y * w..(y + 1) * w].as_chunks_mut::<8>().0[left..right]
+            .iter_mut()
+            .enumerate()
+        {
+            let dx = _mm256_add_ps(
+                _mm256_set1_ps(((i + left) * 8) as f32 - cx),
+                _mm256_setr_ps(0., 1., 2., 3., 4., 5., 6., 7.),
+            );
+            let x = round(_mm256_add_ps(
+                _mm256_set1_ps(cx),
+                _mm256_div_ps(
+                    _mm256_add_ps(_mm256_mul_ps(dx, _mm256_set1_ps(cos)), ys),
+                    scale,
+                ),
+            ));
+            let y = round(_mm256_add_ps(
+                _mm256_set1_ps(cy),
+                _mm256_div_ps(
+                    _mm256_sub_ps(yc, _mm256_mul_ps(dx, _mm256_set1_ps(sin))),
+                    scale,
+                ),
+            ));
+            let valid =
+                _mm256_and_si256(_mm256_cmpgt_epi32(width, x), _mm256_cmpgt_epi32(height, y));
+            let mask = _mm256_andnot_si256(_mm256_cmpgt_epi32(zero, _mm256_or_si256(x, y)), valid);
+            if _mm256_testz_si256(mask, mask) != 0 {
+                continue;
+            }
+            let index = _mm256_and_si256(mask, _mm256_add_epi32(_mm256_mullo_epi32(y, width), x));
+            // SAFETY: Every index is either zero or y*w+x within the
+            // validated image. Color32 is four bytes. Output has 8 pixels.
+            unsafe {
+                let values = _mm256_i32gather_epi32::<4>(src.pixels.as_ptr().cast(), index);
+                _mm256_maskstore_epi32(pixels.as_mut_ptr().cast(), mask, values);
+            }
+        }
+    }
+}
+
+pub fn over(dst: &mut [Color32], src: &[Color32]) {
+    assert_eq!(dst.len(), src.len());
+    #[cfg(target_arch = "x86_64")]
+    if dst.len() >= 16 && std::is_x86_feature_detected!("avx2") {
+        // SAFETY: Equal lengths, AVX2 available, tail handled separately.
+        unsafe {
+            over8(dst, src);
+        }
+        return;
+    }
+    over_scalar(dst, src);
+}
+fn over_scalar(dst: &mut [Color32], src: &[Color32]) {
+    for (d, s) in dst.iter_mut().zip(src) {
+        let remain = 255 - s.a() as u16;
+        let mix = |a: u8, b: u8| a.saturating_add(((b as u16 * remain + 127) / 255) as u8);
+        *d = Color32::from_rgb(mix(s.r(), d.r()), mix(s.g(), d.g()), mix(s.b(), d.b()));
+    }
+}
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn over8(dst: &mut [Color32], src: &[Color32]) {
+    use std::arch::x86_64::*;
+    let (a, tail) = dst.as_chunks_mut::<8>();
+    let (b, rest) = src.as_chunks::<8>();
+    let z = _mm256_setzero_si256();
+    let max = _mm256_set1_epi16(255);
+    for (d, s) in a.iter_mut().zip(b) {
+        // SAFETY: Each block comprises exactly eight four-byte Color32s.
+        unsafe {
+            let x = _mm256_loadu_si256(d.as_ptr().cast());
+            let y = _mm256_loadu_si256(s.as_ptr().cast());
+            let blend = |bg, fg| {
+                let alpha = _mm256_shufflehi_epi16::<255>(_mm256_shufflelo_epi16::<255>(fg));
+                let product = _mm256_mullo_epi16(bg, _mm256_sub_epi16(max, alpha));
+                // Exact rounded division by 255 over [0,65025].
+                let biased = _mm256_add_epi16(product, _mm256_set1_epi16(128));
+                _mm256_srli_epi16::<8>(_mm256_add_epi16(biased, _mm256_srli_epi16::<8>(biased)))
+            };
+            let lo = blend(_mm256_unpacklo_epi8(x, z), _mm256_unpacklo_epi8(y, z));
+            let hi = blend(_mm256_unpackhi_epi8(x, z), _mm256_unpackhi_epi8(y, z));
+            let rgb = _mm256_adds_epu8(y, _mm256_packus_epi16(lo, hi));
+            _mm256_storeu_si256(
+                d.as_mut_ptr().cast(),
+                _mm256_or_si256(rgb, _mm256_set1_epi32(-16777216)),
+            );
+        }
+    }
+    over_scalar(tail, rest);
+}
+#[test]
+fn rotate_matches_scalar_with_odd_height() {
+    let (w, h) = (160, 91);
+    let mut src = egui::ColorImage::new([w, h], Color32::BLACK);
+    for (i, c) in src.pixels.iter_mut().enumerate() {
+        *c = Color32::from_rgb(i as u8, (i >> 8) as u8, 255);
+    }
+    for i in 1..100 {
+        let t = i as f32 / 100.;
+        let (s, c) = ((1. - t) * std::f32::consts::PI).sin_cos();
+        let mut dst = egui::ColorImage::new([w, h], Color32::BLACK);
+        if !rotate_slide(&mut dst, &src, t, s, c) {
+            return;
+        }
+        let (cx, cy) = (80., 45.5);
+        for y in 0..h {
+            for x in 0..w {
+                let (dx, dy) = (x as f32 - cx, y as f32 - cy);
+                let a = (cx + (dx * c + dy * s) / t).round() as isize;
+                let b = (cy + (dy * c - dx * s) / t).round() as isize;
+                let expected = if (a as usize) < w && (b as usize) < h {
+                    src[(a as usize, b as usize)]
+                } else {
+                    Color32::BLACK
+                };
+                assert_eq!(dst[(x, y)], expected, "{x},{y} {t}");
+            }
+        }
+    }
+}
+#[test]
+fn alpha_matches_byte_composition() {
+    let mut a: Vec<_> = (0..65539).map(|i| Color32::from_gray(i as u8)).collect();
+    let b: Vec<_> = (0..65539)
+        .map(|i| Color32::from_rgba_premultiplied(0, 20, 167, (i / 256) as u8))
+        .collect();
+    let mut expected = a.clone();
+    over_scalar(&mut expected, &b);
+    over(&mut a, &b);
+    assert_eq!(a, expected);
+}
+pub fn crossfade(dst: &mut [Color32], from: &[Color32], src: &[Color32], t: f32) {
+    assert_eq!(dst.len(), from.len());
     assert_eq!(dst.len(), src.len());
     #[cfg(target_arch = "x86_64")]
     if std::is_x86_feature_detected!("avx2") {
         // SAFETY: AVX2 is available and slice lengths match.
-        unsafe { blend8(dst, src, t) };
+        unsafe { blend8(dst, from, src, t) };
         return;
     }
+    dst.copy_from_slice(from);
     scalar(dst, src, t);
 }
 fn scalar(dst: &mut [Color32], src: &[Color32], t: f32) {
@@ -23,18 +219,19 @@ fn scalar(dst: &mut [Color32], src: &[Color32], t: f32) {
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
-unsafe fn blend8(dst: &mut [Color32], src: &[Color32], t: f32) {
+unsafe fn blend8(dst: &mut [Color32], from: &[Color32], src: &[Color32], t: f32) {
     use std::arch::x86_64::*;
     let (blocks, tail) = dst.as_chunks_mut::<8>();
     let (other, rest) = src.as_chunks::<8>();
     let fa = _mm256_set1_ps(1. - t);
     let fb = _mm256_set1_ps(t);
     let mask = _mm256_set1_epi32(255);
-    for (a, b) in blocks.iter_mut().zip(other) {
+    let (orig, orig_tail) = from.as_chunks::<8>();
+    for ((a, b), c) in blocks.iter_mut().zip(other).zip(orig) {
         // SAFETY: each block contains exactly 8 four-byte RGBA pixels.
         // Unaligned loads and store stay inside the block.
         unsafe {
-            let x = _mm256_loadu_si256(a.as_ptr().cast());
+            let x = _mm256_loadu_si256(c.as_ptr().cast());
             let y = _mm256_loadu_si256(b.as_ptr().cast());
             let channel = |u, v| {
                 let p = _mm256_cvtepi32_ps(_mm256_and_si256(u, mask));
@@ -54,6 +251,7 @@ unsafe fn blend8(dst: &mut [Color32], src: &[Color32], t: f32) {
             );
         }
     }
+    tail.copy_from_slice(orig_tail);
     scalar(tail, rest, t);
 }
 
@@ -71,7 +269,7 @@ fn matches_scalar_and_tail() {
         let mut expected = a.clone();
         let mut got = a.clone();
         scalar(&mut expected, &b, t);
-        crossfade(&mut got, &b, t);
+        crossfade(&mut got, &a, &b, t);
         assert_eq!(got, expected);
     }
 }

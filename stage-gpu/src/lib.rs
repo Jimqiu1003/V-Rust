@@ -2,6 +2,8 @@
 mod blend;
 mod pipeline;
 pub use blend::crossfade;
+pub use blend::over;
+pub use blend::rotate_slide;
 #[cfg(test)]
 mod tests;
 mod video;
