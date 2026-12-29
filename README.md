@@ -9,7 +9,7 @@
 [![Platform](https://img.shields.io/badge/platform-Windows%20x64-0078D4.svg)](#系统要求)
 [![Release](https://img.shields.io/github/v/release/Jimqiu1003/V-Rust?include_prereleases&label=release)](https://github.com/Jimqiu1003/V-Rust/releases)
 
-> **0.17.1 · 本地彩排版**
+> **0.18.0 · 彩排版**
 > 适合功能试用、活动彩排和二次开发。正式活动请保留现有播出方案与硬件备用信号；已知边界见[验证与限制](#验证与限制)。
 
 ![V-Rust 控制台](docs/assets/screenshot.png)
@@ -17,7 +17,7 @@
 ## 为什么是 V-Rust
 
 - **离线可用**：不需要账号、订阅或联网；启动后直接读取本地素材。
-- **原生界面**：Rust 2024 + egui/Glow 自绘控制台，主程序禁止 unsafe。Win32 输出保护集中在 stage-window。动态网页由独立 WebView2 宿主处理。
+- **原生界面**：Rust 2024 + egui + D3D11 自绘控制台，主程序禁止 unsafe。Win32 输出保护集中在 stage-window。动态网页由独立 WebView2 宿主处理。
 - **双监看工作流**：PVW / PGM 分离，Cut / Fade / Dip / Wipe 与手动推杆，输入就绪才允许 TAKE。
 - **节目单**：重复素材、备注、起始页、手动 / 跟随上条、保持末帧 / 循环 / 回到首帧 / 返回上一输入。
 - **多类型输入**：视频、音乐、图片、字幕、PPT/PPTX/PDF/HTML、DirectShow 摄像机；非 16:9 素材保持比例。
@@ -29,7 +29,7 @@
 
 ### 下载
 
-本地 0.17.1 可运行 `V-Rust-0.17.1-Setup-x64.exe`，选择新的或空的可写目录，在完成页选择是否创建桌面快捷方式。也可直接运行解压目录中的 `V-Rust-0.17.1.exe`。
+运行 `V-Rust-0.18.0-Setup-x64.exe`，选择新的或空的可写目录，在完成页选择是否创建桌面快捷方式。也可直接运行解压目录中的 `V-Rust-0.18.0.exe`。
 
 **内置放映（预览版）**
 
@@ -60,24 +60,24 @@
 
 捕获模式只接入画面。Office 嵌入声音仍会独立播放，V-Rust 无法静音或录制这路声音。请提前移除嵌入音频并单独导入。Ctrl + Shift + P 仍为原生直出或停止，直出不受软件黑场控制。
 
-以下为已发布的 0.8.2 文件示例。
+以下为 0.18.0 的 Windows x64 下载文件。
 
 
 从 [Releases](https://github.com/Jimqiu1003/V-Rust/releases) 获取最新版本：
 
 | 文件 | 说明 |
 |---|---|
-| `V-Rust-0.8.2-Setup-x64.exe` | 完整安装版，内置 FFmpeg/FFprobe，安装到当前用户目录 |
-| `V-Rust-0.8.2-win64.zip` | 完整便携版，内置 FFmpeg/FFprobe，解压即用 |
-| `V-Rust-0.8.2-win64-lite.zip` | Lite 便携版，仅含 V-Rust 本体与文档，使用已有的 FFmpeg/FFprobe |
-| `V-Rust-0.8.2-SHA256SUMS.txt` | 发布包与 zip 的 SHA-256 校验值 |
+| `V-Rust-0.18.0-Setup-x64.exe` | 完整安装版，内置 FFmpeg/FFprobe，安装到当前用户目录 |
+| `V-Rust-0.18.0-win64.zip` | 完整便携版，内置 FFmpeg/FFprobe，解压即用 |
+| `V-Rust-0.18.0-win64-lite.zip` | Lite 便携版，仅含 V-Rust 本体与文档，使用已有的 FFmpeg/FFprobe |
+| `V-Rust-0.18.0-SHA256SUMS.txt` | 发布包与 zip 的 SHA-256 校验值 |
 
 完整版与 Lite 版二选一。完整包开箱即用；Lite 包面向已经配置好 FFmpeg 的电脑，无网络学校电脑的配置与后续“只更新 V-Rust 本体”的步骤见 [docs/LITE.md](docs/LITE.md)。发布包未做代码签名，首次运行可能出现 SmartScreen 提示；请在 PowerShell 中核对哈希：
 
 ```powershell
-Get-FileHash .\V-Rust-0.8.2-Setup-x64.exe -Algorithm SHA256
-Get-FileHash .\V-Rust-0.8.2-win64.zip -Algorithm SHA256
-Get-FileHash .\V-Rust-0.8.2-win64-lite.zip -Algorithm SHA256
+Get-FileHash .\V-Rust-0.18.0-Setup-x64.exe -Algorithm SHA256
+Get-FileHash .\V-Rust-0.18.0-win64.zip -Algorithm SHA256
+Get-FileHash .\V-Rust-0.18.0-win64-lite.zip -Algorithm SHA256
 ```
 
 便携包内另有 `SHA256SUMS.txt`，覆盖目录里的全部载荷文件。
@@ -85,7 +85,7 @@ Get-FileHash .\V-Rust-0.8.2-win64-lite.zip -Algorithm SHA256
 ### 系统要求
 
 - Windows 10 1809+ 或 Windows 11，64 位
-- 显卡驱动支持 OpenGL 3.3（系统自带的 `opengl32.dll` 只有 1.1）
+- 建议使用支持 D3D11 的显卡驱动，Glow 回退路径需要 OpenGL 3.3
 - 使用微软雅黑字体与默认音频输出设备
 - 可执行文件静态链接 C/C++ 运行库；完整便携包与安装包自带 FFmpeg / FFprobe，无需配置 PATH；Lite 包需已有 FFmpeg / FFprobe（同目录或 PATH）
 
@@ -180,7 +180,9 @@ cargo test --locked --release -- --ignored office_smoke --nocapture
 
 ## 验证与限制
 
-**0.8.2 本地验证**：`scripts/check.ps1` 通过 70 项 Rust 测试 + 1 项文档测试；生成并验证 25fps、29.97fps、59.94fps 夹具，确认解码输出帧数与源帧率一致。独立进程性能测试 10 秒运行通过（25fps / 1080p / 录制编码：读取 253 帧、跳帧 0、1 个编码复用帧，结论 A）。受限复测（4 个现代性能核/8 线程 + Intel 集显 + 硬件解码 + 25fps/1080p 录制编码）：默认低配关闭为 **B · 可用**（丢帧 1.6%–2.0%，编码复用 7 帧）；开启低配性能模式为 **B · 可用**（丢帧 0.79%，编码复用 3 帧）。详情见 [docs/releases/0.8.2.md](docs/releases/0.8.2.md)。`cargo fmt --check`、`cargo clippy -D warnings` 与 release 构建通过。
+**0.18.0 验证与已知限制** 见 [开发与现场交接](docs/HALL.md)。4K 录制仍有跳帧，正式演出前请在目标设备上彩排。
+
+**历史版本 0.8.2 本地验证**：`scripts/check.ps1` 通过 70 项 Rust 测试 + 1 项文档测试；生成并验证 25fps、29.97fps、59.94fps 夹具，确认解码输出帧数与源帧率一致。独立进程性能测试 10 秒运行通过（25fps / 1080p / 录制编码：读取 253 帧、跳帧 0、1 个编码复用帧，结论 A）。受限复测（4 个现代性能核/8 线程 + Intel 集显 + 硬件解码 + 25fps/1080p 录制编码）：默认低配关闭为 **B · 可用**（丢帧 1.6%–2.0%，编码复用 7 帧）；开启低配性能模式为 **B · 可用**（丢帧 0.79%，编码复用 3 帧）。详情见 [docs/releases/0.8.2.md](docs/releases/0.8.2.md)。`cargo fmt --check`、`cargo clippy -D warnings` 与 release 构建通过。
 
 **尚未完成或未在本次验证中覆盖**：
 
@@ -200,7 +202,7 @@ cargo test --locked --release -- --ignored office_smoke --nocapture
       ▼
 Deck（播放头、解码队列、纹理） ──► PVW / PGM / 4 路画中画
       │                                  │
-      │                                  ├─► 独立输出窗口（Win32 + Glow）
+      │                                  ├─► 独立输出窗口（Win32 + D3D11）
       │                                  └─► 录制 / RTMP（回读 RGBA + TCP 音频 → ffmpeg）
       ▼
 Audio（WASAPI 回调、峰值、Program / BGM / Master 三总线）
@@ -232,9 +234,9 @@ V-Rust 源码采用 **MIT OR Apache-2.0** 双许可：
 <details>
 <summary><strong>English summary</strong></summary>
 
-**V-Rust** is an offline, native Windows x64 live production console written in Rust 2024 with egui/Glow. It provides PVW/PGM switching, transitions, cue sheets, PPT/PDF and Office playback, DirectShow camera input, a three-bus audio mixer, recording and RTMP streaming — without an account or subscription. Optional live HTML uses the system WebView2 runtime.
+**V-Rust** is an offline, native Windows x64 live production console written in Rust 2024 with egui + D3D11. It provides PVW/PGM switching, transitions, cue sheets, PPT/PDF and Office playback, DirectShow camera input, a three-bus audio mixer, recording and RTMP streaming — without an account or subscription. Optional live HTML uses the system WebView2 runtime.
 
-- **Status**: 0.17.1 local build, open-source preview / rehearsal candidate. Not yet validated for full-show production; keep a backup signal path.
+- **Status**: 0.18.0, open-source preview / rehearsal candidate. Not yet validated for full-show production; keep a backup signal path.
 - **Download**: see [Releases](https://github.com/Jimqiu1003/V-Rust/releases). Packages are unsigned; verify SHA-256 before running.
 - **Build**: `cargo build --release --locked --no-default-features`; see [CONTRIBUTING.md](CONTRIBUTING.md).
 - **License**: source is dual-licensed **MIT OR Apache-2.0**. Bundled FFmpeg/FFprobe binaries are GPLv3 (Gyan 9.1 full build) and are invoked as separate processes; see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
