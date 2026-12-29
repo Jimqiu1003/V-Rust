@@ -39,8 +39,15 @@ pub fn apply(style: &mut Style) {
     v.window_fill = PANEL;
     v.panel_fill = WELL;
     v.faint_bg_color = BG;
-    v.window_corner_radius = CornerRadius::same(RADIUS);
-    v.window_shadow = Shadow::NONE;
+    v.window_corner_radius = CornerRadius::same(9);
+    v.window_shadow = Shadow {
+        offset: [0, 6],
+        blur: 22,
+        spread: 2,
+        color: Color32::from_black_alpha(88),
+    };
+    v.window_stroke = Stroke::new(LINE, rgb(0x454950));
+    v.menu_corner_radius = CornerRadius::same(7);
     v.extreme_bg_color = BG;
     v.widgets.inactive.bg_fill = SOFT;
     v.widgets.inactive.weak_bg_fill = SOFT;
@@ -65,6 +72,7 @@ pub fn apply(style: &mut Style) {
     }
     style.animation_time = MOTION;
     style.spacing.window_margin = Margin::same(12);
+    style.spacing.menu_margin = Margin::same(6);
     style.spacing.button_padding = vec2(8., 4.);
     style.spacing.interact_size.y = CONTROL;
     style.spacing.icon_width = ICON;

@@ -48,7 +48,12 @@ impl Console {
                 ScrollArea::vertical()
                     .id_salt("input_inspector")
                     .show(ui, |ui| {
-                        ui.strong(crate::text::ctl_inspector(self.prefs.lang));
+                        panel_title(
+                            ui,
+                            crate::glyph::Icon::Sliders,
+                            crate::text::ctl_inspector(self.prefs.lang),
+                            BLUE,
+                        );
                         let Some(s) = self.sources.iter().find(|s| s.id == id) else {
                             ui.weak(crate::text::tr("选择素材以查看属性", "Select an input"));
                             return;
@@ -136,7 +141,7 @@ impl Console {
             }
             if !music {
                 ui.separator();
-                ui.strong(crate::text::ctl_fit(self.prefs.lang));
+                section(ui, crate::text::ctl_fit(self.prefs.lang));
                 let mut mode = self
                     .controls
                     .fit
@@ -162,7 +167,7 @@ impl Console {
             if audio {
                 let mut value = self.controls.gain.get(&id).copied().unwrap_or(1.);
                 ui.separator();
-                ui.strong(crate::text::ctl_volume(self.prefs.lang));
+                section(ui, crate::text::ctl_volume(self.prefs.lang));
                 if ui
                     .add(Slider::new(&mut value, 0.0..=1.0).fixed_decimals(2))
                     .changed()

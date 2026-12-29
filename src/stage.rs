@@ -88,7 +88,12 @@ impl Console {
     }
     pub fn stage_settings(&mut self, ui: &mut Ui) {
         let mut draft = self.hall_draft.unwrap_or(self.hall);
-        ui.heading(tr("舞台分区 · 单路 LED 信号", "Stage · single LED feed"));
+        crate::widgets::panel_title(
+            ui,
+            crate::glyph::Icon::Screen,
+            tr("舞台分区 · 单路 LED 信号", "Stage · single LED feed"),
+            crate::widgets::BLUE,
+        );
         ui.small(tr(
             "先按 LED 处理器设置画布比例。输入整幅画布宽度及左右海报宽度，单位为像素。",
             "Match the processor aspect first. Enter the total and side widths in pixels.",

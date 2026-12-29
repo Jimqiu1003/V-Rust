@@ -66,6 +66,14 @@ partial class Presentation {
             XNamespace mc="http://schemas.openxmlformats.org/markup-compatibility/2006";
             foreach(var alt in root.Descendants(mc+"AlternateContent").Reverse().ToArray()){
                 var branch=alt.Element(mc+"Fallback");
+                // Preserve compatibility artwork (e.g. WPS fades for ripple),
+                // but retain the author's millisecond timing from the modern branch.
+                var fallback=branch==null?null:branch.Element(P+"transition");
+                if(fallback!=null){
+                    var duration=alt.Elements(mc+"Choice").Elements(P+"transition")
+                        .Attributes().FirstOrDefault(x=>x.Name.LocalName=="dur");
+                    if(duration!=null) fallback.SetAttributeValue(duration.Name,duration.Value);
+                }
                 if(branch==null || !branch.HasElements)
                     branch=alt.Elements(mc+"Choice").FirstOrDefault(x=>x.Elements().Any(IsDrawable));
                 if(branch!=null) alt.ReplaceWith(branch.Nodes().ToArray());
@@ -373,6 +381,20 @@ partial class Presentation {
                 g.DrawPath(pen,outline);
             }
             var body=shape.Element(P+"txBody");
+            // Group coordinates can be in arbitrary units. Insets and type
+            // sizes remain physical measures, even inside nested groups.
+            if(body!=null && depth>0){
+                using(var matrix=g.Transform){
+                    var m=matrix.Elements;
+                    float sx=(float)Math.Sqrt(m[0]*m[0]+m[1]*m[1]);
+                    float sy=(float)Math.Sqrt(m[2]*m[2]+m[3]*m[3]);
+                    if(sx>0 && sy>0){
+                        g.TranslateTransform(box.X,box.Y);
+                        g.ScaleTransform(1/sx,1/sy);
+                        box=new RectangleF(0,0,box.Width*sx,box.Height*sy);
+                    }
+                }
+            }
             if(body!=null) Text(g,body,box,Attr(ph,"type").ToLowerInvariant().Contains("title"),inherited,null,i=>onlyFirst>=0?(i>=onlyFirst && i<=onlyLast):(!show.ContainsKey(id+":"+i)||show[id+":"+i]==0));
         }
 
@@ -403,7 +425,12 @@ partial class Presentation {
             var duration=transition==null ? null : transition.Attributes().FirstOrDefault(a=>a.Name.LocalName=="dur");
             int ms;
             if(!Int32.TryParse((string)duration,out ms)) ms=Attr(transition,"spd")=="slow"?1000:Attr(transition,"spd")=="med"?750:450;
-            effects.Add(Cue(kind==null?"cut":Effect(kind.Name.LocalName,Attr(kind,"dir",Attr(kind,"orient"))),ms,false,Num(kind,"spokes",1)));
+            string transitionFx=kind==null?"cut":Effect(kind.Name.LocalName,Attr(kind,"dir",Attr(kind,"orient")));
+            if(kind!=null && kind.Name.LocalName=="split"){
+                bool horizontal=Attr(kind,"orient")=="horz";
+                transitionFx=Attr(kind,"dir")=="in"?(horizontal?"closey":"closex"):(horizontal?"barny":"barnx");
+            }
+            effects.Add(Cue(transitionFx,ms,false,Num(kind,"spokes",1)));
             foreach(var n in slide.Descendants(P+"cTn").Where(t=>Attr(t,"presetClass")=="entr"||Attr(t,"presetClass")=="exit"||Attr(t,"presetClass")=="path")){
                 try { AddEffect(n); }
                 catch(InvalidDataException) { Flatten(); break; }
@@ -414,6 +441,7 @@ partial class Presentation {
         static string Effect(string kind,string dir) {
             string key=kind.ToLowerInvariant();
             if(key=="strips(downleft)")return "stripsdownleft";
+            if(key=="comb")return dir=="vert"?"combvertical":"comb";
             if(key.StartsWith("blinds")) return dir=="vert"||key.Contains("vertical")?"vertical":"horizontal";
             if(key.StartsWith("barn")||key=="split") return dir=="horz"||key.Contains("horizontal")?"barny":"barnx";
             if(key.StartsWith("wipe")) return dir=="u"||key.Contains("up")?"wipeup":dir=="l"||key.Contains("left")?"wipeleft":dir=="r"||key.Contains("right")?"wiperight":"wipedown";

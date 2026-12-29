@@ -972,6 +972,18 @@ mod tests {
     #[test]
     #[ignore = "requires VRUST_PPT with automatic blinds and a vertical group path"]
     fn opening_replay_and_offscreen_group() {
+        let capture = |app: &Console, page: usize, click: usize| {
+            if let Some(dir) = std::env::var_os("VRUST_COMPARE_DIR") {
+                let frame = app.decks[1].motion.as_ref().unwrap().midpoint();
+                let [w, h] = frame.size;
+                let img = image::RgbImage::from_fn(160, 90, |x, y| {
+                    let c = frame[(x as usize * w / 160, y as usize * h / 90)];
+                    image::Rgb([c.r(), c.g(), c.b()])
+                });
+                img.save(PathBuf::from(dir).join(format!("mid-{:02}-{click}.png", page + 1)))
+                    .unwrap();
+            }
+        };
         let ctx = Context::default();
         let mut app = Console::new(&ctx);
         app.prefs.resume = None;
@@ -1018,6 +1030,7 @@ mod tests {
                 assert!(start.elapsed() < Duration::from_secs(12));
                 thread::sleep(Duration::from_millis(5));
             }
+            capture(&app, page, 0);
             wait(&mut app);
             println!(
                 "page {} opening completed in {:?}",
@@ -1056,18 +1069,50 @@ mod tests {
         }
         assert_eq!(seen, [(1, 0), (1, 1)]);
         println!("fade then scroll {:?}", started.elapsed());
-        for page in [5, 8] {
-            app.jump(1, page, &ctx);
-            wait(&mut app);
-            app.step_forward(1, &ctx);
-            let start = Instant::now();
-            while app.decks[1].motion.is_none() {
-                app.poll_pages(&ctx);
-                assert!(start.elapsed() < Duration::from_secs(5));
-                thread::sleep(Duration::from_millis(4));
+        use crate::motion::Effect::*;
+        let transitions = [
+            Fade, Fade, Dissolve, Fade, Spin, Fade, Comb, Fade, Fade, Closex, Fade, Wheel,
+        ];
+        let timings = [
+            699, 699, 1200, 699, 750, 699, 1000, 699, 699, 1500, 699, 1000,
+        ];
+        for page in 0..12 {
+            let cue = doc.effects[page][0];
+            assert_eq!((cue.effect, cue.ms), (transitions[page], timings[page]));
+            let clicks = match page {
+                4 | 5 | 8 => 1,
+                6 => 2,
+                _ => 0,
+            };
+            for click in 0..=clicks {
+                let step = if page < 2 { 1 } else { click };
+                if page >= 2 {
+                    app.step_forward(1, &ctx);
+                    let start = Instant::now();
+                    while app.decks[1].motion.is_none() {
+                        app.poll_pages(&ctx);
+                        assert!(start.elapsed() < Duration::from_secs(5));
+                        thread::sleep(Duration::from_millis(4));
+                    }
+                    capture(&app, page, click);
+                    wait(&mut app);
+                    assert_eq!((app.decks[1].page, app.decks[1].step), (page, step));
+                    println!(
+                        "slide {} click {} {:?} {:?}",
+                        page + 1,
+                        click,
+                        doc.effects[page][step].effect,
+                        start.elapsed()
+                    );
+                }
+                if let Some(dir) = std::env::var_os("VRUST_COMPARE_DIR") {
+                    std::fs::copy(
+                        doc.page_file(page, step),
+                        PathBuf::from(dir).join(format!("{:02}-{click}.png", page + 1)),
+                    )
+                    .unwrap();
+                }
             }
-            wait(&mut app);
-            assert_eq!((app.decks[1].page, app.decks[1].step), (page, 1));
         }
         let scene =
             crate::planes::Scene::load(&doc.page_file(1, 1).with_extension("fx"), target.size)

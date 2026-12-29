@@ -1,6 +1,73 @@
 //! Low-allocation controls and colors shared across the desk.
+use crate::glyph::Icon;
 pub use crate::theme::*;
 use eframe::egui::*;
+
+pub fn menu_layout(ui: &mut Ui, width: f32) {
+    ui.set_width(width);
+    ui.spacing_mut().item_spacing = vec2(6., 2.);
+    ui.spacing_mut().button_padding = vec2(9., 5.);
+    ui.visuals_mut().widgets.inactive.weak_bg_fill = Color32::TRANSPARENT;
+}
+
+pub fn menu_row(ui: &mut Ui, icon: Icon, label: &str, tint: Color32) -> Response {
+    let (title, key) = label.split_once("    ").unwrap_or((label, ""));
+    let r = ui.add(
+        Button::new(RichText::new(format!("      {title}")).color(tint))
+            .min_size(vec2(ui.available_width(), 31.))
+            .shortcut_text(RichText::new(key).monospace().size(11.).color(DIM)),
+    );
+    let color = if !ui.is_enabled() {
+        MID
+    } else if tint != WHITE {
+        tint
+    } else if r.hovered() {
+        BLUE
+    } else {
+        DIM
+    };
+    crate::glyph::draw(
+        ui,
+        icon,
+        pos2(r.rect.left() + 15., r.rect.center().y),
+        15.,
+        color,
+    );
+    r
+}
+
+pub fn section(ui: &mut Ui, title: &str) {
+    ui.add_space(5.);
+    ui.label(RichText::new(title).size(12.).strong().color(BLUE));
+    ui.add_space(2.);
+}
+
+pub fn surface() -> Frame {
+    Frame::new()
+        .fill(WELL)
+        .corner_radius(6)
+        .inner_margin(12)
+        .stroke(Stroke::new(LINE, BORDER))
+}
+
+pub fn panel_title(ui: &mut Ui, icon: Icon, title: &str, color: Color32) {
+    ui.horizontal(|ui| {
+        let (r, _) = ui.allocate_exact_size(vec2(26., 28.), Sense::hover());
+        crate::glyph::draw(ui, icon, r.center(), 19., color);
+        ui.label(RichText::new(title).size(17.).strong());
+    });
+    ui.add_space(4.);
+}
+
+pub fn footer(ui: &mut Ui, title: &str) -> bool {
+    ui.add_space(6.);
+    ui.separator();
+    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+        ui.add_sized([104., 32.], Button::new(title).fill(ACCENT))
+            .clicked()
+    })
+    .inner
+}
 pub fn timecode(seconds: f64) -> String {
     let n = (seconds * 30.).floor() as u64;
     format!("{}:{:02}", clock((n / 30) as f64), n % 30)

@@ -186,7 +186,12 @@ impl Console {
 
     fn performance_panel(&mut self, ui: &mut Ui) {
         use crate::text::tr;
-        ui.strong(tr("性能与诊断", "Performance & diagnostics"));
+        panel_title(
+            ui,
+            crate::glyph::Icon::Clock,
+            tr("性能与诊断", "Performance & diagnostics"),
+            BLUE,
+        );
         ui.small(crate::hardware::summary());
         let stats = &self.studio.render;
         if stats.adapter.is_empty() {
@@ -226,7 +231,7 @@ impl Console {
         ));
         ui.add_space(8.);
         ui.separator();
-        ui.strong(tr("当前节目", "Current program"));
+        section(ui, tr("当前节目", "Current program"));
         let d = &self.decks[1];
         ui.label(format!(
             "{}: {} fps  →  {}: {} fps",
@@ -281,7 +286,7 @@ impl Console {
         }
         ui.add_space(8.);
         ui.separator();
-        ui.strong(tr("低配性能模式", "Low-end performance"));
+        section(ui, tr("低配性能模式", "Low-end performance"));
         let changed = ui
             .checkbox(
                 &mut self.prefs.low_end,
@@ -316,7 +321,7 @@ impl Console {
         }
         ui.add_space(8.);
         ui.separator();
-        ui.strong(tr("性能测试", "Benchmark"));
+        section(ui, tr("性能测试", "Benchmark"));
         ui.small(tr(
             "以当前解码策略、低配模式、输出帧率与录制高度，运行 10 秒 1080p 测试场景（含本地录制编码）。运行时使用测试窗口与隐藏画布；请先停止当前输出/录制。",
             "Runs a 10 s 1080p scene with the current decode policy, low-end mode, output FPS and recording height, including local recording. Uses a test window and hidden canvas; stop current output/recording first.",
@@ -418,10 +423,10 @@ impl Console {
             .frame(Frame::window(&ctx.style()).fill(PANEL).inner_margin(14))
             .show(ctx, |ui| {
                 let lang = crate::text::current();
-                ui.set_width(662.);
+            ui.set_width(710.);
                 ui.spacing_mut().item_spacing = vec2(8., 7.);
                 ui.horizontal(|ui| {
-                    ui.heading(crate::text::dp_settings(lang));
+                panel_title(ui,crate::glyph::Icon::Sliders,crate::text::dp_settings(lang),BLUE);
                     let search=ui.add(TextEdit::singleline(&mut self.studio.find_setting).desired_width(270.).hint_text(crate::text::tr("搜索设置 · HDMI / 卡顿 / 耳屏","Find · HDMI / lag / posters")));
                     if search.changed() && let Some(tab)=setting_for(&self.studio.find_setting){
                         self.studio.tab=tab;self.studio.confirm=false;
@@ -436,9 +441,9 @@ impl Console {
                 ui.add_space(10.);
                 ui.separator();
                 ui.horizontal_top(|ui| {
-                    ui.vertical(|ui| {
-                        ui.set_width(142.);
-                        ui.set_min_height(246.);
+                Frame::new().fill(BG).corner_radius(7).inner_margin(6).show(ui,|ui| {
+                    ui.set_width(162.);
+                    ui.spacing_mut().item_spacing.y=3.;
                         for (i, t) in [
                             crate::text::dp_screens(lang),
                             crate::text::dp_camera(lang),
@@ -447,37 +452,32 @@ impl Console {
                             crate::text::tr("性能", "Performance"),
                             crate::text::tr("音频输出", "Audio output"),
                             crate::text::tr("舞台分区", "Stage layout"),
-                            crate::text::tr("素材播放", "Playback"),
+                    crate::text::tr("素材播放", "Input playback"),
                         ]
                         .iter()
                         .enumerate()
                         {
                             let selected = self.studio.tab == i;
-                            if ui
-                                .add_sized(
-                                    [136., 38.],
-                                    Button::new(*t)
-                                        .fill(if selected { SOFT } else { PANEL })
-                                        .stroke(Stroke::NONE),
-                                )
-                                .clicked()
-                            {
+                        if i==3 || i==5 {ui.separator();}
+                        let r=ui.add_sized([162.,35.],Button::new(*t).fill(if selected { ACCENT } else {BG}).stroke(Stroke::NONE));
+                        if selected {fill(ui,rect(r.rect.left()+2.,r.rect.top()+7.,3.,21.),1,BLUE);}
+                        if r.clicked(){
                                 self.studio.tab = i;
                                 self.studio.confirm = false;
                             }
                         }
                     });
-                    ui.separator();
-                    ui.vertical(|ui| {
-                        ui.set_width(491.);
+                surface().show(ui,|ui| {
+                    ui.set_width(492.);
+                    ui.spacing_mut().item_spacing.y=7.;
                         ScrollArea::vertical()
                             .id_salt(("settings", self.studio.tab))
-                            .max_height((ctx.screen_rect().height() - 128.).clamp(220., 460.))
+                        .auto_shrink([false,false]).max_height((ctx.screen_rect().height() - 154.).clamp(238., 480.))
                             .show(ui, |ui| {
                                 ui.add_space(8.);
                                 match self.studio.tab {
                                     0 => {
-                                        ui.strong(crate::text::tr("视频解码", "Video decoding"));
+                                section(ui,crate::text::tr("视频解码", "Video decoding"));
                                         ui.horizontal(|ui| {
                                             use crate::{media::Policy, text::tr};
                                             ui.label(tr("新载入视频", "New videos"));
@@ -637,8 +637,11 @@ impl Console {
                                         ui.small(crate::text::dp_fit_note(lang));
                                     }
                                     1 => {
-                                        ui.strong(crate::text::dp_devices(lang));
-                                        if ui.button(crate::text::dp_refresh(lang)).clicked() {
+                                let refresh=ui.horizontal(|ui|{
+                                    panel_title(ui,crate::glyph::Icon::Video,crate::text::dp_devices(lang),BLUE);
+                                    ui.with_layout(Layout::right_to_left(Align::Center),|ui|ui.button(crate::text::dp_refresh(lang)).clicked()).inner
+                                }).inner;
+                                if refresh {
                                             self.jobs.run(ctx, || {
                                                 let mut cmd = crate::media::command("ffmpeg");
                                                 let Ok(output) = cmd
@@ -684,11 +687,11 @@ impl Console {
                                         }
                                         ui.small(crate::text::dp_device_note(lang));
                                         if self.studio.cameras.is_empty() {
-                                            ui.label(crate::text::dp_device_empty(lang));
+                                    ui.add_space(16.);ui.vertical_centered(|ui|{ui.weak(crate::text::dp_device_empty(lang));});
                                         }
                                         ScrollArea::vertical().max_height(177.).show(ui, |ui| {
                                             for name in self.studio.cameras.clone() {
-                                                if ui.button(&name).clicked() {
+                                        if menu_row(ui,crate::glyph::Icon::Video,&name,WHITE).clicked() {
                                                     let id = self.next;
                                                     self.next += 1;
                                                     self.sources.push(Source {
@@ -715,12 +718,13 @@ impl Console {
                                     }
                                     2 => self.broadcast_controls(ui),
                                     3 => {
-                                        ui.strong(crate::text::dp_slides(lang));
+                                panel_title(ui,crate::glyph::Icon::Pool,crate::text::dp_slides(lang),BLUE);
                                         ui.label(crate::text::dp_slides_note(lang));
                                         ui.small(crate::text::dp_slides_limits(lang));
                                         ui.checkbox(&mut self.jobs.legacy_office,crate::text::tr("仅本次运行允许用外部 Office 导入旧 PPT / PPS","Allow external Office for legacy PPT / PPS this session"));
-                                        ui.add_space(12.);
-                                        use crate::keys::Action;
+                                ui.separator();
+                                section(ui,crate::text::tr("翻页与切换","Navigation and switching"));
+                                use crate::keys::Action;
                                         let bindings = [Action::Take, Action::Cut, Action::Fade]
                                             .map(|a| self.keys.hint(a))
                                             .join(" / ");
@@ -740,7 +744,7 @@ impl Console {
                                             ("F12", crate::text::ka_emergency(lang)),
                                         ] {
                                             ui.horizontal(|ui| {
-                                                ui.add_sized([192., 27.], Label::new(a));
+                                        ui.add_sized([192., 27.], Label::new(RichText::new(a).monospace().color(BLUE)));
                                                 ui.label(b);
                                             });
                                         }

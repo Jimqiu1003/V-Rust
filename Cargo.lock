@@ -2859,7 +2859,7 @@ dependencies = [
 
 [[package]]
 name = "v-rust"
-version = "0.18.3"
+version = "0.18.4"
 dependencies = [
  "bytemuck",
  "cpal",

@@ -189,7 +189,12 @@ impl Console {
             }
             return;
         }
-        ui.strong(crate::text::en_local_record(self.prefs.lang));
+        crate::widgets::panel_title(
+            ui,
+            crate::glyph::Icon::Record,
+            crate::text::en_local_record(self.prefs.lang),
+            crate::widgets::RED,
+        );
         ui.small(crate::text::en_record_hint(self.prefs.lang));
         if ui
             .button(crate::text::en_pick_and_record(self.prefs.lang))
@@ -204,12 +209,18 @@ impl Console {
             });
         }
         ui.separator();
-        ui.strong(crate::text::en_rtmp_live(self.prefs.lang));
+        ui.add_space(6.);
+        crate::widgets::panel_title(
+            ui,
+            crate::glyph::Icon::Output,
+            crate::text::en_rtmp_live(self.prefs.lang),
+            crate::widgets::BLUE,
+        );
         ui.add(
             TextEdit::singleline(&mut self.studio.url)
                 .password(true)
                 .hint_text(crate::text::en_url_hint(self.prefs.lang))
-                .desired_width(406.),
+                .desired_width(ui.available_width()),
         );
         ui.small(crate::text::en_url_note(self.prefs.lang));
         if self.studio.confirm {

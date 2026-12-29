@@ -179,7 +179,13 @@ impl Console {
     }
 
     pub fn resume_settings(&mut self, ui: &mut Ui) -> bool {
-        ui.strong(tr("再次选择素材时", "When selecting an input again"));
+        crate::widgets::panel_title(
+            ui,
+            crate::glyph::Icon::Play,
+            tr("再次选择素材时", "When selecting an input again"),
+            crate::widgets::BLUE,
+        );
+        ui.spacing_mut().item_spacing.y = 10.;
         let old = self.prefs.resume;
         ui.radio_value(
             &mut self.prefs.resume,

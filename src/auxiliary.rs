@@ -253,6 +253,7 @@ impl Console {
 
 impl Console {
     pub fn dialogs(&mut self, ctx: &Context) {
+        use crate::{glyph::Icon, text::tr};
         let d = self.dialog;
         if matches!(d, Dialog::Cue | Dialog::Preflight) {
             use crate::{
@@ -261,9 +262,10 @@ impl Console {
             };
             let mut close = false;
             let response = Modal::new(Id::new("show-review")).show(ctx, |ui| {
-                ui.set_width(408.);
+                ui.set_width(if d == Dialog::Cue { 456. } else { 520. });
+                ui.spacing_mut().item_spacing.y = 7.;
                 if d == Dialog::Cue {
-                    ui.heading(tr("编辑节目", "Edit cue"));
+                    panel_title(ui, Icon::List, tr("编辑节目", "Edit cue"), BLUE);
                     if let Some(row) = self.sheet.current().cloned() {
                         let src = row
                             .source
@@ -271,12 +273,13 @@ impl Console {
                         let pages = src.and_then(|s| s.pages.as_ref().map(|p| p.count));
                         let timed = src.is_some_and(|s| s.length > 0.);
                         if let Some(s) = src {
-                            ui.label(&s.name);
+                            ui.add(Label::new(RichText::new(&s.name).strong()).truncate())
+                                .on_hover_text(&s.name);
                         }
                         let c = &mut self.sheet.cues[self.sheet.armed];
                         ui.add(
                             TextEdit::singleline(&mut c.note)
-                                .desired_width(390.)
+                                .desired_width(ui.available_width())
                                 .hint_text(tr("备注", "Notes"))
                                 .char_limit(160),
                         );
@@ -287,8 +290,8 @@ impl Console {
                                 ui.add(DragValue::new(&mut c.page).range(1..=count));
                             });
                         }
-                        ui.separator();
-                        ui.horizontal(|ui| {
+                        section(ui, tr("执行方式", "Trigger"));
+                        ui.horizontal_wrapped(|ui| {
                             ui.selectable_value(
                                 &mut c.trigger,
                                 Trigger::Manual,
@@ -305,6 +308,7 @@ impl Console {
                             "Requires Hold last and a ready preview.",
                         ));
                         if timed {
+                            section(ui, tr("播放结束后", "At end"));
                             ui.horizontal_wrapped(|ui| {
                                 for (v, label) in [
                                     (End::HoldLast, tr("保持末帧", "Hold last")),
@@ -318,80 +322,86 @@ impl Console {
                         }
                     }
                 } else {
-                    ui.heading(tr("彩排检查", "Rehearsal checks"));
-                    ui.label(format!(
-                        "{} · {}",
-                        self.stage_label(),
-                        if self.audio.available() {
-                            "WASAPI"
-                        } else {
-                            tr("音频不可用", "Audio unavailable")
-                        }
-                    ));
-                    if self.jobs.checking {
-                        ui.label(tr("正在核对文件路径…", "Checking media paths…"));
-                    }
-                    if let Some(t) = self.office_label() {
-                        ui.colored_label(WARN, t);
-                    }
-                    if self.bus.silent() {
-                        ui.colored_label(WARN, tr("主输出静音", "Master muted"));
-                    }
-                    if self.bus.dark() {
-                        ui.colored_label(WARN, tr("黑场", "Blackout"));
-                    }
-                    ui.label(format!(
-                        "{} {}   ·   {} {}",
-                        tr("输入", "Inputs"),
-                        self.sources.len(),
-                        tr("加载中", "Loading"),
-                        self.jobs.busy
-                    ));
-                    ScrollArea::vertical().max_height(238.).show(ui, |ui| {
-                        for s in &self.sources {
-                            if self.jobs.offline.contains(&s.id)
-                                || self.decks.iter().any(|d| d.id == s.id && d.error)
-                            {
-                                ui.colored_label(
-                                    RED,
-                                    format!(
-                                        "{} · {}",
-                                        s.name,
-                                        tr("离线或解码中断", "Offline / decode failure")
-                                    ),
-                                );
+                    panel_title(ui, Icon::Alert, tr("彩排检查", "Rehearsal checks"), WARN);
+                    surface().show(ui, |ui| {
+                        ui.set_min_width(ui.available_width());
+                        ui.label(format!(
+                            "{} · {}",
+                            self.stage_label(),
+                            if self.audio.available() {
+                                "WASAPI"
+                            } else {
+                                tr("音频不可用", "Audio unavailable")
                             }
+                        ));
+                        if self.jobs.checking {
+                            ui.label(tr("正在核对文件路径…", "Checking media paths…"));
                         }
-                        for (i, c) in self.sheet.cues.iter().enumerate() {
-                            if let Some(id) = c.source
-                                && (!self.available_input(id)
-                                    || c.page > 0
-                                        && self
-                                            .src(id)
-                                            .pages
-                                            .as_ref()
-                                            .is_none_or(|p| c.page > p.count))
-                            {
-                                ui.colored_label(
-                                    WARN,
-                                    format!(
-                                        "#{} · {}",
-                                        i + 1,
-                                        tr("检查输入和页码", "Check source and page")
-                                    ),
-                                );
-                            }
+                        if let Some(t) = self.office_label() {
+                            ui.colored_label(WARN, t);
                         }
-                        for msg in &self.errors {
-                            ui.colored_label(WARN, msg);
+                        if self.bus.silent() {
+                            ui.colored_label(WARN, tr("主输出静音", "Master muted"));
                         }
+                        if self.bus.dark() {
+                            ui.colored_label(WARN, tr("黑场", "Blackout"));
+                        }
+                        ui.label(format!(
+                            "{} {}   ·   {} {}",
+                            tr("输入", "Inputs"),
+                            self.sources.len(),
+                            tr("加载中", "Loading"),
+                            self.jobs.busy
+                        ));
                     });
+                    section(ui, tr("素材与节目单", "Inputs and cues"));
+                    ScrollArea::vertical()
+                        .max_height((ctx.screen_rect().height() - 328.).clamp(68., 260.))
+                        .show(ui, |ui| {
+                            for s in &self.sources {
+                                if self.jobs.offline.contains(&s.id)
+                                    || self.decks.iter().any(|d| d.id == s.id && d.error)
+                                {
+                                    ui.colored_label(
+                                        RED,
+                                        format!(
+                                            "{} · {}",
+                                            s.name,
+                                            tr("离线或解码中断", "Offline / decode failure")
+                                        ),
+                                    );
+                                }
+                            }
+                            for (i, c) in self.sheet.cues.iter().enumerate() {
+                                if let Some(id) = c.source
+                                    && (!self.available_input(id)
+                                        || c.page > 0
+                                            && self
+                                                .src(id)
+                                                .pages
+                                                .as_ref()
+                                                .is_none_or(|p| c.page > p.count))
+                                {
+                                    ui.colored_label(
+                                        WARN,
+                                        format!(
+                                            "#{} · {}",
+                                            i + 1,
+                                            tr("检查输入和页码", "Check source and page")
+                                        ),
+                                    );
+                                }
+                            }
+                            for msg in &self.errors {
+                                ui.colored_label(WARN, msg);
+                            }
+                        });
                     ui.small(tr(
                         "请现场确认实际投屏与声音。",
                         "Verify the physical screen and speakers.",
                     ));
                 }
-                close = ui.button(tr("完成", "Done")).clicked();
+                close = footer(ui, tr("完成", "Done"));
             });
             if close || response.should_close() {
                 self.dialog = Dialog::None;
@@ -408,17 +418,36 @@ impl Console {
             };
             let mut done = false;
             let modal = Modal::new(Id::new("input-options")).show(ctx, |ui| {
-                ui.set_width(390.);
+                ui.set_width(462.);
                 let s = self.src(id);
-                ui.heading(crate::text::dlg_input_settings(self.prefs.lang));
-                ui.label(&s.name);
-                ui.small(s.label(self.prefs.lang));
-                if let Some(path) = &s.path {
-                    ui.small(path.display().to_string());
-                }
-                ui.separator();
-                self.properties(ui, id);
-                done = ui.button(crate::text::dlg_done(self.prefs.lang)).clicked();
+                panel_title(
+                    ui,
+                    Icon::Sliders,
+                    crate::text::dlg_input_settings(self.prefs.lang),
+                    BLUE,
+                );
+                surface().show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    ui.add(Label::new(RichText::new(&s.name).strong()).truncate())
+                        .on_hover_text(&s.name);
+                    ui.small(s.label(self.prefs.lang));
+                    if let Some(path) = &s.path {
+                        ui.add(
+                            Label::new(
+                                RichText::new(path.display().to_string()).small().color(DIM),
+                            )
+                            .truncate(),
+                        )
+                        .on_hover_text(path.display().to_string());
+                    }
+                });
+                ScrollArea::vertical()
+                    .max_height((ctx.screen_rect().height() - 240.).clamp(150., 420.))
+                    .show(ui, |ui| {
+                        ui.spacing_mut().item_spacing.y = 7.;
+                        self.properties(ui, id);
+                    });
+                done = footer(ui, crate::text::dlg_done(self.prefs.lang));
             });
             if done || modal.should_close() {
                 self.dialog = Dialog::None;
@@ -435,9 +464,20 @@ impl Console {
         }
         let mut confirm = false;
         let modal = Modal::new(Id::new("confirm")).show(ctx, |ui| {
-            ui.set_width(if matches!(d,Dialog::Help|Dialog::SlideHelp|Dialog::Html(_)){520.}else{380.});
-            ui.add_space(10.);
-            ui.heading(match d {
+            let (width,icon,accent)=match d{
+                Dialog::Help=>(542.,Icon::Keyboard,BLUE),
+                Dialog::SlideHelp=>(548.,Icon::Pool,BLUE),
+                Dialog::Title=>(440.,Icon::Title,BLUE),
+                Dialog::Errors=>(526.,Icon::Alert,WARN),
+                Dialog::OfficeCapture|Dialog::Office|Dialog::Html(_)=>(492.,Icon::Screen,WARN),
+                Dialog::Mute=>(398.,Icon::Mute,WARN),
+                Dialog::Black=>(398.,Icon::Dark,WARN),
+                Dialog::Restore=>(456.,Icon::Alert,RED),
+                Dialog::Exit=>(412.,Icon::Close,RED),
+                _=>(428.,Icon::Folder,BLUE)};
+            ui.set_width(width);
+            ui.spacing_mut().item_spacing.y=6.;
+            let body=match d {
                 Dialog::Html(_) => crate::text::tr("播放 HTML 原生动画？","Play native HTML animations?"),
                 Dialog::OfficeCapture => crate::text::tr("仅捕获画面，声音仍由 Office 播放。启动可能短暂全屏，请先隔离观众屏。核对预览后再 TAKE。继续？","Video only. Office audio plays separately. Launch may briefly fill a screen. Isolate audience displays and check preview before TAKE. Continue?"),
                 Dialog::Office => crate::text::tr("Office 直出不进入节目合成、录制或直播。F12 只能请求退出，需检查大屏和声音。确认启动？","Office bypasses mixing, recording and streaming. F12 requests exit only. Check the stage and audio. Start?"),
@@ -452,24 +492,31 @@ impl Console {
                 Dialog::Help => crate::text::dlg_keys_help(self.prefs.lang),
                 Dialog::Errors => crate::text::dlg_import_errors(self.prefs.lang),
                 _ => "",
-            });
-            ui.add_space(12.);
+            };
+            let header=match d {
+                Dialog::New=>tr("新建工程","New project"), Dialog::Open=>tr("打开工程","Open project"),
+                Dialog::Exit=>tr("退出 V-Rust","Quit V-Rust"), Dialog::Mute=>tr("主输出静音","Master mute"),
+                Dialog::Black=>tr("节目黑场","Blackout"),Dialog::Restore=>tr("解除应急锁","Release emergency lock"),
+                Dialog::Office=>tr("Office 直出","Direct Office output"),Dialog::OfficeCapture=>tr("捕获放映画面","Capture slideshow"),_=>body};
+            panel_title(ui,icon,header,accent);
+            if header!=body {surface().show(ui,|ui|{ui.set_min_width(ui.available_width());ui.label(body);});}
+            ui.add_space(4.);
             if let Dialog::Html(id)=d && id==self.decks[0].id {
-                if let Some(path)=&self.src(id).path{ui.label(path.display().to_string());}
+                if let Some(path)=&self.src(id).path{ui.add(Label::new(RichText::new(path.display().to_string()).small()).truncate()).on_hover_text(path.display().to_string());}
                 ui.label(crate::text::tr("动态放映会运行本地脚本和配套资源，网页静音。请只信任来源可靠的课件。本次工程中再次选择该素材会沿用此选择。","Live playback runs local scripts and assets with audio muted. Only enable trusted decks. This choice lasts for the current project session."));
             }
             if d==Dialog::SlideHelp {
-                use crate::text::tr;
+                ScrollArea::vertical().max_height((ctx.screen_rect().height()-164.).clamp(200.,465.)).show(ui,|ui|{
                 for (title,body) in [
                     (tr("01    导入与预监","01    Prepare"),crate::text::dp_slides_note(self.prefs.lang)),
                     (tr("02    上屏与翻页","02    Present"),tr("切换到节目后用 Page Up / Page Down 翻页。按住 Shift 只翻预监。点击页码可直接跳转。","Take to program. Page Up / Down changes program, Shift targets preview. Edit the page number to jump.")),
                     (tr("03    动画与录制","03    Animation and recording"),tr("内置 PPT 与动态 HTML 画面可录制。网页声音关闭。Office 独立窗口不进入录制和推流。","Built-in slides and muted Live HTML enter recording. Direct Office playback bypasses recording and streaming.")),
                     (tr("紧急处理","Emergency"),tr("F12 使节目黑场并静音。原生放映时必须核对大屏和声音。","F12 blacks and mutes program. Verify external video and sound during native playback."))] {
-                    ui.separator();ui.add_space(4.);ui.strong(title);ui.label(body);ui.add_space(7.);
-                }
-            }
+                        surface().show(ui,|ui|{ui.set_min_width(ui.available_width());ui.colored_label(if title==tr("紧急处理","Emergency"){WARN}else{BLUE},title);ui.label(body);});
+                    }
+                });}
             if d == Dialog::Help {
-                ScrollArea::vertical().max_height((ctx.screen_rect().height()-148.).max(200.)).show(ui,|ui|{
+                ScrollArea::vertical().max_height((ctx.screen_rect().height()-184.).clamp(180.,500.)).show(ui,|ui|{
                 ui.spacing_mut().item_spacing.y=7.;
                 ui.collapsing(crate::text::tr("操作速查","Quick reference"),|ui|{
                 ui.label(crate::text::dlg_help_body(self.prefs.lang).replace("F8",&self.keys.hint(crate::keys::Action::Take)).replace("F9",&self.keys.hint(crate::keys::Action::Cut)).replace("F10",&self.keys.hint(crate::keys::Action::Fade)));
@@ -486,7 +533,7 @@ impl Console {
                             }
                             _ => self.keys.get(a).map(|b| b.text()).unwrap_or_default(),
                         };
-                        ui.add_sized([130., 22.], Label::new(text));
+                            ui.add_sized([168., 26.], Label::new(RichText::new(text).monospace().color(BLUE)));
                         if ui
                             .add_sized([70.,26.],Button::new(crate::text::dlg_rebind(self.prefs.lang)))
                             .clicked()
@@ -524,9 +571,10 @@ impl Console {
                 });
             });}
             if d == Dialog::Errors {
+                if self.errors.is_empty(){ui.weak(tr("没有导入错误","No import errors"));}
                 ScrollArea::vertical().max_height(240.).show(ui, |ui| {
                     for msg in &self.errors {
-                        ui.label(msg);
+                        ui.separator();ui.add(Label::new(msg).wrap());
                     }
                 });
             }
@@ -535,22 +583,22 @@ impl Console {
                     TextEdit::singleline(&mut self.title)
                         .hint_text(crate::text::dlg_title_hint(self.prefs.lang))
                         .char_limit(48)
-                        .desired_width(365.),
+                    .desired_width(ui.available_width()),
                 );
             }
-            ui.add_space(12.);
-            ui.horizontal(|ui| {
+            ui.add_space(6.);ui.separator();
+            ui.horizontal(|ui| {ui.spacing_mut().button_padding=vec2(16.,8.);
                 if ui.button(if matches!(d,Dialog::Html(_)){crate::text::tr("仅静态预览","Static only")}else{crate::text::dlg_close(self.prefs.lang)}).clicked() {
                     if let Dialog::Html(id)=d{self.remember_html(id,None);}
                     self.dialog = Dialog::None;
                 }
                 if !matches!(d,Dialog::Help|Dialog::SlideHelp)
-                    && ui
-                        .button(if matches!(d,Dialog::Html(_)){crate::text::tr("信任并播放动画","Trust and play")}else if d == Dialog::Errors {
+                && ui
+                    .add(Button::new(if matches!(d,Dialog::Html(_)){crate::text::tr("信任并播放动画","Trust and play")}else if d == Dialog::Errors {
                             crate::text::dlg_clear_log(self.prefs.lang)
                         } else {
-                            crate::text::dlg_confirm(self.prefs.lang)
-                        })
+                    crate::text::dlg_confirm(self.prefs.lang)
+                }).fill(if accent==RED{TALLY_PGM}else{ACCENT}))
                         .clicked()
                 {
                     confirm = true;

@@ -427,9 +427,17 @@ impl crate::Console {
     pub(crate) fn audio_settings(&mut self, ui: &mut eframe::egui::Ui) {
         use crate::text::tr;
         let ep = &mut self.endpoints;
-        ui.heading(tr("主输出 · HDMI / USB", "Master · HDMI / USB"));
+        crate::widgets::panel_title(
+            ui,
+            crate::glyph::Icon::Speaker,
+            tr("主输出 · HDMI / USB", "Master · HDMI / USB"),
+            crate::widgets::BLUE,
+        );
         if self.audio.available() {
-            ui.label(format!("{} · {} Hz", self.audio.name, self.audio.rate));
+            ui.colored_label(
+                crate::widgets::GREEN,
+                format!("{} · {} Hz", self.audio.name, self.audio.rate),
+            );
         } else {
             ui.colored_label(
                 eframe::egui::Color32::LIGHT_RED,

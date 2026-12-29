@@ -52,6 +52,18 @@ try {
     $settings.ShowWithAnimation = -1
     if ($env:VR_LOOP -eq '1') { $settings.LoopUntilStopped = $true }
     if ($env:VR_SCREEN) {
+        # PrintWindow copies physical pixels. Measure the client area in the
+        # same coordinate system even when the PowerShell host is DPI virtualized.
+        if ($env:VR_CAPTURE) {
+            Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+public static class CaptureDpi {
+    [DllImport("user32.dll")] public static extern IntPtr SetThreadDpiAwarenessContext(IntPtr value);
+}
+'@
+            try { [void][CaptureDpi]::SetThreadDpiAwarenessContext([IntPtr](-4)) } catch {}
+        }
         Add-Type -AssemblyName System.Windows.Forms
         $screens = [System.Windows.Forms.Screen]::AllScreens
         if ($env:VR_CAPTURE) { $target = [System.Windows.Forms.Screen]::PrimaryScreen }
@@ -66,6 +78,7 @@ using System.Drawing;
 using System.Drawing.Imaging;
 using System.Threading;
 public static class StagePlacement {
+    [DllImport("user32.dll")] static extern IntPtr SetThreadDpiAwarenessContext(IntPtr value);
     [DllImport("user32.dll")] static extern bool PrintWindow(IntPtr window, IntPtr dc, uint flags);
     [DllImport("user32.dll")] static extern bool GetClientRect(IntPtr window, out Rect bounds);
     [DllImport("user32.dll")] static extern bool IsIconic(IntPtr window);
@@ -82,6 +95,7 @@ public static class StagePlacement {
             !SetWindowPos(window, new IntPtr(1), 0,0,0,0, 19))
             throw new Exception("Cannot lower presentation window");
         var worker = new Thread(delegate() {
+            try { SetThreadDpiAwarenessContext(new IntPtr(-4)); } catch (EntryPointNotFoundException) {}
             try {
                 using (var pipe = Console.OpenStandardError())
                 using (var full = new Bitmap(r.right, r.bottom, PixelFormat.Format32bppRgb))
@@ -244,7 +258,14 @@ finally {
     if ($env:VR_CAPTURE -and ("StagePlacement" -as [type])) { [StagePlacement]::StopCapture() }
     $closed = $true
     try { if ($view -and $pres.SlideShowWindow) { $view.Exit() } } catch { $closed = $false }
-    try { if ($pres) { $pres.Close() } } catch { $closed = $false }
+    if ($pres) {
+        for ($attempt=0; $attempt -lt 5; $attempt++) {
+            try { $pres.Close(); break } catch {
+                if ($attempt -eq 4) { $closed = $false }
+                Start-Sleep -Milliseconds 150
+            }
+        }
+    }
     if ($closed) { Write-Output "stopped" } else { Write-Output "error exit-unconfirmed" }
     # Do not quit an Office instance shared with other presentations.
 }

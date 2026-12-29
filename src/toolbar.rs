@@ -79,9 +79,35 @@ impl Console {
                                     crate::text::menu_import_log(lang),
                                 ],
                             };
-                            ui.set_min_width(168.);
+                            menu_layout(ui, [228., 206., 232., 254., 238., 200.][i]);
+                            let icons: &[_] = match i {
+                                0 => &[Still, Folder, Save, Sliders, Close],
+                                1 => &[Left, Right, Sliders],
+                                2 => &[Import, Title, Video],
+                                3 => &[Screen, Record, Output, Pool, Start],
+                                4 => &[Screen, Output, Grid, Loop, Mixer, Pool, List, Alert, Still],
+                                _ => &[Keyboard, Play, List],
+                            };
                             for (j, text) in entries.iter().enumerate() {
-                                if ui.button(*text).clicked() {
+                                if matches!(
+                                    (i, j),
+                                    (0, 3 | 4) | (1, 2) | (2, 2) | (3, 2 | 3) | (4, 3 | 7) | (5, 2)
+                                ) {
+                                    ui.separator();
+                                }
+                                if let Some(title) = match (i, j) {
+                                    (3, 3) => Some(crate::text::tr("演示文稿", "Presentation")),
+                                    (4, 3) => Some(crate::text::tr("工作区", "Workspace")),
+                                    _ => None,
+                                } {
+                                    section(ui, title);
+                                }
+                                let tint = match (i, j) {
+                                    (0, 4) => RED,
+                                    (3, 4) => WARN,
+                                    _ => WHITE,
+                                };
+                                if menu_row(ui, icons[j], text, tint).clicked() {
                                     ui.close_menu();
                                     match (i, j) {
                                         (0, 0) => self.dialog = Dialog::New,

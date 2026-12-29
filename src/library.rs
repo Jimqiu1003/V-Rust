@@ -119,7 +119,9 @@ impl Console {
                         });
                     ui.add_enabled_ui(self.jobs.busy == 0, |ui| {
                         ui.menu_button(crate::text::pl_sort(self.prefs.lang), |ui| {
-                            ui.label(crate::text::pl_sort_hint(self.prefs.lang));
+                            menu_layout(ui, 222.);
+                            ui.small(crate::text::pl_sort_hint(self.prefs.lang));
+                            ui.separator();
                             for (i, n) in [
                                 crate::text::pl_name(self.prefs.lang),
                                 crate::text::pl_type(self.prefs.lang),
@@ -128,7 +130,7 @@ impl Console {
                             .iter()
                             .enumerate()
                             {
-                                if ui.button(*n).clicked() {
+                                if menu_row(ui, [List, Grid, Pool][i], n, WHITE).clicked() {
                                     match i {
                                         0 => self.sources.sort_by(|a, b| a.name.cmp(&b.name)),
                                         1 => self.sources.sort_by_key(|s| s.label(self.prefs.lang)),
@@ -398,6 +400,7 @@ impl Console {
                             }
                         }
                         res.context_menu(|ui| {
+                            menu_layout(ui, 246.);
                             if self.jobs.offline.contains(&s.id)
                                 && ui.button(crate::text::tr("重新定位…", "Relink…")).clicked()
                             {
@@ -410,20 +413,37 @@ impl Console {
                                 });
                                 ui.close_menu();
                             }
-                            ui.label(&s.name);
+                            ui.add(Label::new(RichText::new(&s.name).strong()).truncate())
+                                .on_hover_text(&s.name);
+                            if let Some(path) = &s.path {
+                                ui.add(
+                                    Label::new(
+                                        RichText::new(path.display().to_string())
+                                            .small()
+                                            .color(DIM),
+                                    )
+                                    .truncate(),
+                                )
+                                .on_hover_text(path.display().to_string());
+                            }
+                            ui.separator();
                             if s.pages.is_some() && self.available_input(s.id) {
                                 for (forward, label) in [
                                     (false, crate::text::tr("上一页", "Previous page")),
                                     (true, crate::text::tr("下一页", "Next page")),
                                 ] {
-                                    if ui
-                                        .button(label)
-                                        .on_hover_text(if self.bus.program == s.id {
-                                            crate::text::ctl_page_next(self.prefs.lang)
-                                        } else {
-                                            crate::text::ctl_page_preview(self.prefs.lang)
-                                        })
-                                        .clicked()
+                                    if menu_row(
+                                        ui,
+                                        if forward { Right } else { Left },
+                                        label,
+                                        WHITE,
+                                    )
+                                    .on_hover_text(if self.bus.program == s.id {
+                                        crate::text::ctl_page_next(self.prefs.lang)
+                                    } else {
+                                        crate::text::ctl_page_preview(self.prefs.lang)
+                                    })
+                                    .clicked()
                                     {
                                         quick =
                                             Some((s.id, crate::controls::Action::Page(forward)));
@@ -434,31 +454,43 @@ impl Console {
                             if s.kind != Kind::Music
                                 && !s.camera
                                 && self.available_input(s.id)
-                                && ui
-                                    .button(crate::text::tr("加入节目单", "Queue input"))
-                                    .clicked()
+                                && menu_row(
+                                    ui,
+                                    List,
+                                    crate::text::tr("加入节目单", "Queue input"),
+                                    WHITE,
+                                )
+                                .clicked()
                             {
                                 quick = Some((s.id, crate::controls::Action::Append));
                                 ui.close_menu();
                             }
-                            if ui
-                                .button(crate::text::ctl_input_settings(self.prefs.lang))
-                                .clicked()
+                            if menu_row(
+                                ui,
+                                Sliders,
+                                crate::text::ctl_input_settings(self.prefs.lang),
+                                WHITE,
+                            )
+                            .clicked()
                             {
                                 quick = Some((s.id, crate::controls::Action::Settings));
                                 ui.close_menu();
                             }
-                            if let Some(path) = &s.path {
-                                ui.label(path.display().to_string());
-                            }
-                            if ui.button(crate::text::pl_cue(self.prefs.lang)).clicked() {
+                            if menu_row(ui, Play, crate::text::pl_cue(self.prefs.lang), BLUE)
+                                .clicked()
+                            {
                                 action = Some(s.id);
                                 ui.close_menu();
                             }
+                            ui.separator();
                             if ui
                                 .add_enabled(
                                     self.removable(s.id),
-                                    Button::new(crate::text::pl_remove(self.prefs.lang)),
+                                    Button::new(
+                                        RichText::new(crate::text::pl_remove(self.prefs.lang))
+                                            .color(RED),
+                                    )
+                                    .min_size(vec2(230., 30.)),
                                 )
                                 .on_disabled_hover_text(self.remove_block(s.id).unwrap_or_default())
                                 .clicked()

@@ -26,6 +26,10 @@ pub enum Effect {
     Zoom,
     Move,
     Stripsdownleft,
+    Comb,
+    Combvertical,
+    Closex,
+    Closey,
 }
 #[derive(Clone, Copy, Debug, Default, serde::Serialize, serde::Deserialize)]
 pub struct Cue {
@@ -98,7 +102,12 @@ impl Motion {
                 ];
             }
         }
-        if bounds[2] == 0 || cue.effect == Effect::Wheel {
+        if bounds[2] == 0
+            || matches!(
+                cue.effect,
+                Effect::Wheel | Effect::Closex | Effect::Closey | Effect::Spin
+            )
+        {
             bounds = [0, 0, w, h];
         }
         Self {
@@ -110,6 +119,10 @@ impl Motion {
             start: Instant::now(),
             last: None,
         }
+    }
+    #[cfg(test)]
+    pub(crate) fn midpoint(&self) -> ColorImage {
+        self.sample(0.5)
     }
     fn sample(&self, t: f32) -> ColorImage {
         if t <= 0. {
@@ -127,6 +140,36 @@ impl Motion {
         let (bw, bh) = ((r - l) as f32, (d - u) as f32);
         let (cx, cy) = (l as f32 + bw / 2., u as f32 + bh / 2.);
         let fx = self.cue.effect;
+        // The WPS horizontal comb uses twenty alternating bands. Copy runs
+        // even when the source and target share the same background color.
+        if matches!(fx, Effect::Comb | Effect::Combvertical) {
+            let shift =
+                ((if fx == Effect::Comb { w } else { h }) as f32 * (1. - t)).round() as usize;
+            for y in 0..h {
+                if fx == Effect::Comb {
+                    let (to, from) = if y * 20 / h % 2 == 0 {
+                        (shift, 0)
+                    } else {
+                        (0, shift)
+                    };
+                    let n = w - shift;
+                    frame.pixels[y * w + to..y * w + to + n]
+                        .copy_from_slice(&self.to.pixels[y * w + from..y * w + from + n]);
+                } else {
+                    for x in 0..w {
+                        let sy = if x * 20 / w % 2 == 0 {
+                            y.checked_sub(shift)
+                        } else {
+                            Some(y + shift)
+                        };
+                        if let Some(sy) = sy.filter(|&v| v < h) {
+                            frame[(x, y)] = self.to[(x, sy)];
+                        }
+                    }
+                }
+            }
+            return frame;
+        }
         if matches!(fx, Effect::Spin | Effect::Zoom) {
             let (sin, cos) = (if fx == Effect::Zoom {
                 0.
@@ -161,6 +204,8 @@ impl Motion {
             let dest = match fx {
                 Effect::Barnx if (x as f32 - cx).abs() <= bw * t * 0.5 => i,
                 Effect::Barny if (y as f32 - cy).abs() <= bh * t * 0.5 => i,
+                Effect::Closex if (x as f32 + 0.5 - cx).abs() >= bw * (1. - t) * 0.5 => i,
+                Effect::Closey if (y as f32 + 0.5 - cy).abs() >= bh * (1. - t) * 0.5 => i,
                 Effect::Wipeleft if (r - x) as f32 <= bw * t => i,
                 Effect::Wiperight if ((x - l) as f32) < bw * t => i,
                 Effect::Wipeup if (d - y) as f32 <= bh * t => i,
@@ -171,7 +216,8 @@ impl Motion {
                     i
                 }
                 Effect::Wheel
-                    if (((x as f32 - cx).atan2(cy - y as f32) / std::f32::consts::TAU)
+                    // WPS aligns diagonal spokes with the corners of the slide.
+                    if ((((x as f32 - cx) / bw).atan2((cy - y as f32) / bh) / std::f32::consts::TAU)
                         * self.cue.spokes.max(1) as f32)
                         .rem_euclid(1.)
                         < t =>
@@ -263,6 +309,10 @@ mod tests {
             Effect::Wipeup,
             Effect::Wipedown,
             Effect::Stripsdownleft,
+            Effect::Closex,
+            Effect::Closey,
+            Effect::Comb,
+            Effect::Combvertical,
         ] {
             let m = Motion::new(
                 a.clone(),
@@ -277,6 +327,11 @@ mod tests {
             );
             assert_eq!(m.sample(0.), a);
             let mid = m.sample(0.5);
+            if fx == Effect::Wheel {
+                // Just clockwise of the top-right diagonal on a wide slide.
+                assert_eq!(mid[(90, 8)], Color32::WHITE);
+                assert_eq!(mid[(85, 7)], Color32::BLACK);
+            }
             assert!(mid != a && mid != b);
             assert_eq!(m.sample(1.), b);
         }

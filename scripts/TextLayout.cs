@@ -35,7 +35,7 @@ partial class Presentation {
         public string text;
         public Font font;
         public float advance,ascent,shift;
-        public Color color;
+        public XElement fill;
     }
     class Row {
         public List<Fragment> parts=new List<Fragment>();
@@ -160,7 +160,7 @@ partial class Presentation {
                         var fs=(bold=="1"||bold=="true"?FontStyle.Bold:FontStyle.Regular) |
                             (italic=="1"||italic=="true"?FontStyle.Italic:FontStyle.Regular) |
                             (First(chain,"u","none")!="none"?FontStyle.Underline:FontStyle.Regular);
-                        var color=Paint(FirstChild(chain,"solidFill"),Color.Black);
+                        var fill=chain.FirstOrDefault(e=>Child(e,A+"solidFill")!=null || Child(e,A+"gradFill")!=null);
                         string text=(string)r.Element(A+"t")??" ";
                         if(r==runs[0] && bullet!="") text=bullet+" "+text;
                         float shift=Number(chain,"baseline",0)*size/100000f;
@@ -195,7 +195,7 @@ partial class Presentation {
                             }
                             var family=font.FontFamily;
                             float ascent=size*family.GetCellAscent(fs)/family.GetEmHeight(fs);
-                            row.parts.Add(new Fragment{text=token,font=font,advance=advance,ascent=ascent,color=color,shift=shift});
+                            row.parts.Add(new Fragment{text=token,font=font,advance=advance,ascent=ascent,fill=fill,shift=shift});
                             row.width+=advance;
                             row.ascent=Math.Max(row.ascent,ascent);
                             row.height=Math.Max(row.height,size*1.2f);
@@ -236,8 +236,9 @@ partial class Presentation {
                     }
                     if(visible!=null && !visible(row.paragraph)) continue;
                     float x=box.X+row.left+column*pitch;
+                    var lineBox=new RectangleF(x,box.Y+row.top-origin,row.parts.Sum(p=>p.advance),row.height);
                     foreach(var part in row.parts) {
-                        using(var b=new SolidBrush(part.color))
+                        using(var b=FillBrush(part.fill,lineBox,Color.Black))
                             g.DrawString(part.text,part.font,b,new PointF(x,box.Y+row.top-origin+row.ascent-part.ascent-part.shift),fmt);
                         x+=part.advance;
                     }

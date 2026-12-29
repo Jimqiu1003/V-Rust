@@ -1142,6 +1142,89 @@ mod tests {
     use eframe::egui::{self, Context, Modifiers, PointerButton, RawInput, Rect, pos2, vec2};
 
     #[test]
+    fn menu_and_dialog_walkthrough() {
+        use crate::{Dialog, text::*};
+        let ctx = Context::default();
+        let mut app = Console::new(&ctx);
+        app.add_title("A long input title for layout checks".into());
+        app.cue(5);
+        app.sheet.push(crate::cue::Cue {
+            source: Some(5),
+            ..Default::default()
+        });
+        let render = |app: &mut Console, w: f32, h: f32| {
+            ctx.run(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(w, h))),
+                    ..Default::default()
+                },
+                |ctx| app.draw(ctx),
+            )
+        };
+        let lang = app.prefs.lang;
+        for (menu, first) in [
+            (menu_file(lang), menu_new(lang)),
+            (menu_edit(lang), menu_prev(lang)),
+            (menu_input(lang), menu_add_media(lang)),
+            (menu_output(lang), menu_screens(lang)),
+            (menu_view(lang), menu_max_preview(lang)),
+            (menu_help(lang), menu_keys(lang)),
+        ] {
+            let output = render(&mut app, 1340., 810.);
+            let pos = output
+                .shapes
+                .iter()
+                .find_map(|s| match &s.shape {
+                    egui::Shape::Text(t) if t.galley.text() == menu && t.pos.y < 34. => {
+                        Some(t.pos + vec2(4., 6.))
+                    }
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("missing menu {menu}"));
+            click(&ctx, &mut app, pos.x, pos.y);
+            let output = render(&mut app, 1340., 810.);
+            let label = first.split("    ").next().unwrap();
+            assert!(
+                output.shapes.iter().any(
+                    |s| matches!(&s.shape,egui::Shape::Text(t) if t.galley.text().trim()==label)
+                ),
+                "{menu} / {first}"
+            );
+            click(&ctx, &mut app, pos.x, pos.y);
+        }
+        for (w, h) in [(810., 510.), (1340., 810.)] {
+            for d in [
+                Dialog::Settings,
+                Dialog::Input,
+                Dialog::Cue,
+                Dialog::Preflight,
+                Dialog::New,
+                Dialog::Open,
+                Dialog::Office,
+                Dialog::OfficeCapture,
+                Dialog::Html(5),
+                Dialog::Restore,
+                Dialog::Exit,
+                Dialog::Mute,
+                Dialog::Black,
+                Dialog::Title,
+                Dialog::Help,
+                Dialog::SlideHelp,
+                Dialog::Errors,
+            ] {
+                app.controls.inspector = Some(5);
+                app.dialog = d;
+                for tab in 0..if d == Dialog::Settings { 8 } else { 1 } {
+                    app.studio.tab = tab;
+                    render(&mut app, w, h);
+                    let out = render(&mut app, w, h);
+                    assert!(app.dialog == d && !app.output && !out.shapes.is_empty());
+                }
+            }
+        }
+    }
+
+    #[test]
     fn studio_viewports_and_dpi() {
         let ctx = Context::default();
         let mut app = Console::new(&ctx);
