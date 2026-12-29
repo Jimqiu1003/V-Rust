@@ -2,7 +2,7 @@
 #
 #   pwsh -NoProfile -File scripts\package.ps1
 #
-# Expects a release build already present in target\x86_64-pc-windows-msvc\release.
+# Run scripts/build-portable.ps1 first.
 # Produces:
 #   dist\V-Rust-<version>-win64\             full offline package (FFmpeg + FFprobe)
 #   dist\V-Rust-<version>-win64.zip
@@ -27,8 +27,10 @@ foreach ($p in @($out, $liteOut, $zip, $liteZip)) {
     if (Test-Path $p) { throw "Package exists: $p" }
 }
 
-$exe = Join-Path $root 'target\x86_64-pc-windows-msvc\release\v-rust.exe'
+$target = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { Join-Path $root 'target' }
+$exe = Join-Path $target 'x86_64-pc-windows-msvc\release\v-rust.exe'
 if (-not (Test-Path $exe)) { throw "release binary missing: $exe" }
+& "$PSScriptRoot\check-runtime.ps1" -Binary $exe
 
 function Copy-Docs([string]$dest) {
     foreach ($doc in 'README.md', 'CHANGELOG.md', 'LICENSE-MIT', 'LICENSE-APACHE', 'THIRD_PARTY_NOTICES.md') {
@@ -82,6 +84,7 @@ $media = if ($env:VRUST_MEDIA_DIR) { $env:VRUST_MEDIA_DIR } else {
     } | Sort-Object LastWriteTime -Descending | Select-Object -First 1 -ExpandProperty FullName
 }
 if (!$media) { throw 'Set VRUST_MEDIA_DIR to the FFmpeg runtime directory' }
+& "$PSScriptRoot\check-runtime.ps1" -Binary @("$media\ffmpeg.exe", "$media\ffprobe.exe")
 foreach ($file in 'ffmpeg.exe', 'ffprobe.exe', 'FFmpeg-LICENSE.txt') {
     $src = Join-Path $media $file
     if (!(Test-Path $src)) { throw "missing runtime file: $src" }
