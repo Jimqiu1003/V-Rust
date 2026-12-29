@@ -52,27 +52,28 @@ try {
     $settings.ShowScrollbar = $false
     $settings.ShowWithAnimation = -1
     if ($env:VR_LOOP -eq '1') { $settings.LoopUntilStopped = $true }
-    if ($env:VR_SCREEN) {
-        # PrintWindow copies physical pixels. Measure the client area in the
-        # same coordinate system even when the PowerShell host is DPI virtualized.
-        if ($env:VR_CAPTURE) {
-            Add-Type -TypeDefinition @'
+    # Track the exact slideshow HWND even for the default single-screen
+    # host. Only an explicit target authorizes repositioning the window.
+    # PrintWindow copies physical pixels. Measure the client area in the
+    # same coordinate system even when the PowerShell host is DPI virtualized.
+    if ($env:VR_CAPTURE) {
+        Add-Type -TypeDefinition @'
 using System;
 using System.Runtime.InteropServices;
 public static class CaptureDpi {
     [DllImport("user32.dll")] public static extern IntPtr SetThreadDpiAwarenessContext(IntPtr value);
 }
 '@
-            try { [void][CaptureDpi]::SetThreadDpiAwarenessContext([IntPtr](-4)) } catch {}
-        }
-        Add-Type -AssemblyName System.Windows.Forms
-        $screens = [System.Windows.Forms.Screen]::AllScreens
-        if ($env:VR_CAPTURE) { $target = [System.Windows.Forms.Screen]::PrimaryScreen }
-        else {
-            $target = $screens | Where-Object { !$_.Primary -and $_.DeviceName -eq $env:VR_SCREEN }
-            if (!$target) { throw 'External display unavailable' }
-        }
-        Add-Type -ReferencedAssemblies System.Drawing -TypeDefinition @'
+        try { [void][CaptureDpi]::SetThreadDpiAwarenessContext([IntPtr](-4)) } catch {}
+    }
+    Add-Type -AssemblyName System.Windows.Forms
+    $screens = [System.Windows.Forms.Screen]::AllScreens
+    if ($env:VR_CAPTURE) { $target = [System.Windows.Forms.Screen]::PrimaryScreen }
+    elseif ($env:VR_SCREEN) {
+        $target = $screens | Where-Object { !$_.Primary -and $_.DeviceName -eq $env:VR_SCREEN }
+        if (!$target) { throw 'External display unavailable' }
+    }
+    Add-Type -ReferencedAssemblies System.Drawing -TypeDefinition @'
 using System;
 using System.Runtime.InteropServices;
 using System.Drawing;
@@ -95,6 +96,12 @@ public static class StagePlacement {
         uint pid;
         GetWindowThreadProcessId(window, out pid);
         return (int)pid;
+    }
+    public static bool ShowGone(IntPtr window, int waitMs) {
+        var clock = System.Diagnostics.Stopwatch.StartNew();
+        while (WindowProcess(window) != 0 && clock.ElapsedMilliseconds < waitMs)
+            Thread.Sleep(20);
+        return WindowProcess(window) == 0;
     }
     public static void Capture(IntPtr window, int width, int height) {
         uint pid;
@@ -181,43 +188,47 @@ public static class StagePlacement {
     public static extern bool SetWindowPos(IntPtr hwnd, IntPtr after, int x, int y, int width, int height, uint flags);
 }
 '@
-        $owner = [IntPtr]([long]$app.HWND)
-        $wpp = 0
-        if ($app.Path) {
-            $exe = Join-Path $app.Path 'wpp.exe'
-            $instances = @(Get-Process -Name wpp -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $exe })
-            if ($instances.Count -eq 1) { $wpp = $instances[0].Id }
-        }
-        $existing = [StagePlacement]::Shows($owner, $wpp)
+    # Reading Application.HWND on a hidden WPS presentation can stall
+    # until the host's own window timeout. Identify the unique process
+    # by the COM application's install directory before asking for HWND.
+    $owner = [IntPtr]::Zero
+    $wpp = 0
+    $appDir = $app.Path
+    if ($appDir) {
+        $exe = Join-Path $appDir 'wpp.exe'
+        $instances = @(Get-Process -Name wpp -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $exe })
+        if ($instances.Count -eq 1) { $wpp = $instances[0].Id }
     }
+    if (!$wpp) { $owner = [IntPtr]([long]$app.HWND) }
+    $existing = [StagePlacement]::Shows($owner, $wpp)
     $settings.Run() | Out-Null
     $window = $pres.SlideShowWindow
     $view = $window.View
-    if ($env:VR_SCREEN) {
-        $handle = [IntPtr]([long]$window.HWND)
-        # WPS can register as PowerPoint without exposing either HWND.
-        # Only consider a new, monitor-sized window of the unique matching host.
-        if ($handle -eq [IntPtr]::Zero) {
-            Start-Sleep -Milliseconds 300
-            for ($attempt = 0; $attempt -lt 20; $attempt++) {
-                $newShows = @([StagePlacement]::Shows($owner, $wpp) | Where-Object {
-                    if ($_ -in $existing) { return $false }
-                    if (!$wpp) { return $true }
-                    $bounds = [System.Windows.Forms.Screen]::FromHandle($_).Bounds
-                    return [StagePlacement]::FullScreen($_, $bounds.X, $bounds.Y, $bounds.Width, $bounds.Height)
-                })
-                if ($newShows.Count -gt 1) { throw 'Ambiguous slide show window' }
-                if ($newShows.Count -eq 1) { $handle = $newShows[0]; break }
-                Start-Sleep -Milliseconds 50
-            }
-            if ($handle -eq [IntPtr]::Zero) { throw 'Office did not report a slide show window' }
+    $handle = [IntPtr]([long]$window.HWND)
+    # WPS can register as PowerPoint without exposing either HWND.
+    # Only consider a new, monitor-sized window of the unique matching host.
+    if ($handle -eq [IntPtr]::Zero) {
+        Start-Sleep -Milliseconds 300
+        for ($attempt = 0; $attempt -lt 20; $attempt++) {
+            $newShows = @([StagePlacement]::Shows($owner, $wpp) | Where-Object {
+                if ($_ -in $existing) { return $false }
+                if (!$wpp) { return $true }
+                $bounds = [System.Windows.Forms.Screen]::FromHandle($_).Bounds
+                return [StagePlacement]::FullScreen($_, $bounds.X, $bounds.Y, $bounds.Width, $bounds.Height)
+            })
+            if ($newShows.Count -gt 1) { throw 'Ambiguous slide show window' }
+            if ($newShows.Count -eq 1) { $handle = $newShows[0]; break }
+            Start-Sleep -Milliseconds 50
         }
-        # Keep a handle to the actual slideshow host, never a process chosen
-        # by name. Some hosts terminate on Exit before Close can acknowledge it.
-        try {
-            $showProcess = [Diagnostics.Process]::GetProcessById([StagePlacement]::WindowProcess($handle))
-            [void]$showProcess.Handle
-        } catch { $showProcess = $null }
+        if ($handle -eq [IntPtr]::Zero) { throw 'Office did not report a slide show window' }
+    }
+    # Keep a handle to the actual slideshow host, never a process chosen
+    # by name. Some hosts terminate on Exit before Close can acknowledge it.
+    try {
+        $showProcess = [Diagnostics.Process]::GetProcessById([StagePlacement]::WindowProcess($handle))
+        [void]$showProcess.Handle
+    } catch { $showProcess = $null }
+    if ($env:VR_SCREEN) {
         $b = $target.Bounds
         if ([System.Windows.Forms.Screen]::FromHandle($handle).DeviceName -ne $target.DeviceName) {
             if (![StagePlacement]::SetWindowPos($handle,[IntPtr]::Zero,$b.X,$b.Y,$b.Width,$b.Height,4)) {
@@ -231,13 +242,22 @@ public static class StagePlacement {
     }
     $total = $pres.Slides.Count
     $first = [Math]::Max(1,[Math]::Min([int]$total,[int]$env:VR_FIRST))
-    if ($first -gt 1) { $view.GotoSlide($first); Start-Sleep -Milliseconds 180 }
-    if ($view.Slide.SlideIndex -ne $first) { throw 'Office did not reach the requested slide' }
+    if ($first -gt 1) { $view.GotoSlide($first) }
+    # The host can return from Run/GotoSlide before publishing its new
+    # position. Never issue the navigation twice or report a stale page.
+    $started = [Diagnostics.Stopwatch]::StartNew()
+    do {
+        $currentPage = 0
+        try { $currentPage = [int]$view.Slide.SlideIndex } catch {}
+        if ($currentPage -eq $first) { break }
+        Start-Sleep -Milliseconds 50
+    } while ($started.ElapsedMilliseconds -lt 1500)
+    if ($currentPage -ne $first) { throw 'Office did not reach the requested slide' }
     if ($env:VR_CAPTURE) {
         $dims = $env:VR_CAPTURE.Split('x')
         [StagePlacement]::Capture($handle,[int]$dims[0],[int]$dims[1])
     }
-    Write-Output "ready $total $($view.Slide.SlideIndex) $(Get-ClickProgress $view)"
+    Write-Output "ready $total $currentPage $(Get-ClickProgress $view)"
 
     while ($true) {
         $line = [Console]::In.ReadLine()
@@ -277,6 +297,9 @@ finally {
     if ($env:VR_CAPTURE -and ("StagePlacement" -as [type])) { [StagePlacement]::StopCapture() }
     $closed = $true
     try { if ($view -and $pres.SlideShowWindow) { $view.Exit() } } catch { $closed = $false }
+    # Exit is asynchronous on WPS. Let the actual show window retire
+    # before closing its presentation. Do not wait on other open decks.
+    if ($showProcess -and $closed) { [void][StagePlacement]::ShowGone($handle, 450) }
     if ($pres) {
         for ($attempt=0; $attempt -lt 5; $attempt++) {
             try { $pres.Close(); break } catch {
@@ -286,10 +309,19 @@ finally {
         }
     }
     if ($showProcess) {
-        if (!$closed) {
+        if ($closed) {
+            # Acknowledging the COM command does not mean the display has
+            # already gone. Confirm that the specific HWND no longer exists.
+            $closed = [StagePlacement]::ShowGone($handle, 900)
+        } else {
+            # On RPC disconnect, release only this helper's COM references.
+            # Require both process exit and HWND destruction as independent
+            # evidence. Never quit a shared host or silence a live display.
+            $view = $window = $settings = $pres = $app = $null
+            [GC]::Collect()
+            [GC]::WaitForPendingFinalizers()
             try {
-                # A disconnected COM object alone is not proof of shutdown.
-                $closed = $showProcess.WaitForExit(200) -and [StagePlacement]::WindowProcess($handle) -eq 0
+                $closed = $showProcess.WaitForExit(1200) -and [StagePlacement]::WindowProcess($handle) -eq 0
             } catch { $closed = $false }
         }
         $showProcess.Dispose()
