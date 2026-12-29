@@ -26,6 +26,7 @@ mod motion;
 mod pages;
 mod planes;
 mod project;
+mod resume;
 mod slides;
 mod stage;
 mod switcher;
@@ -314,7 +315,6 @@ impl Console {
         if self.manual > 0. {
             return;
         }
-        self.page_request = None;
         self.controls.queued = None;
         self.controls.focus = Some(id);
         self.controls.selected.clear();
@@ -327,7 +327,14 @@ impl Console {
             self.pending_music = Some(id);
             self.note = crate::text::mn_bgm_armed(self.prefs.lang).into();
         } else {
-            self.decks[0] = Deck::cue(s, 0., false, self.controls.repeat.contains(&id));
+            if self.bus.preview != self.bus.program || id == self.bus.preview {
+                self.remember(0);
+            }
+            self.page_request = None;
+            if id == self.bus.program && id != self.bus.preview {
+                self.remember(1);
+            }
+            self.decks[0] = self.library_deck(id);
             self.standby_zero = None;
             self.decks[0].fit = self
                 .controls
@@ -546,7 +553,8 @@ impl Console {
         })
     }
     pub(crate) fn ready(&self) -> bool {
-        !matches!(self.dialog, Dialog::Html(_))
+        self.page_request.is_none()
+            && !matches!(self.dialog, Dialog::Html(_))
             && !(self.slides_for == Some(self.bus.preview)
                 && self.slides.as_ref().is_some_and(|h| {
                     h.capture.as_ref().is_some_and(|c| {
@@ -573,6 +581,9 @@ impl Console {
         self.execute(fx, false)
     }
     fn execute(&mut self, fx: Fx, repeat_source: bool) -> TakeResult {
+        if self.page_request.is_some() {
+            return TakeResult::Pending;
+        }
         if matches!(self.dialog, Dialog::Html(_)) {
             return TakeResult::Rejected;
         }
@@ -603,6 +614,7 @@ impl Console {
         self.sheet.live = None;
         self.last_take = Some(Instant::now());
         self.standby_zero = None;
+        self.remember(1);
         self.decks.swap(0, 1);
         if fx != Fx::Cut {
             self.decks[0].pinned = true;
@@ -618,12 +630,17 @@ impl Console {
         }
         if self.slides_for != Some(self.decks[0].id) {
             self.decks[0].office_frame = None;
+            if let Some(page) = self.decks[0].office_page.take()
+                && self.resumes(self.bus.preview)
+            {
+                self.page_request = Some((self.bus.preview, page));
+            }
         }
         if self.decks[0].live || self.src(self.bus.preview).pages.is_some() {
             self.decks[0].playing = false;
         } else {
             let id = self.bus.preview;
-            self.decks[0] = Deck::cue(self.src(id), 0., false, false);
+            self.decks[0] = self.library_deck(id);
             self.decks[0].fit = self
                 .controls
                 .fit
@@ -688,7 +705,7 @@ impl Console {
         }
         self.route(i);
     }
-    /// GO and library quick cuts use the head of the clip. Manual TAKE
+    /// GO and library quick cuts respect the restart policy. Manual TAKE
     /// deliberately keeps the selected PVW position.
     fn preview_start(&mut self, repeat: bool) {
         let d = &self.decks[0];
@@ -696,6 +713,16 @@ impl Console {
             return;
         }
         let (id, fit) = (d.id, d.fit);
+        if self.resumes(id) && !d.error && d.pos < self.src(id).length {
+            if d.looped != repeat {
+                let pos = d.pos;
+                self.decks[0].repeat = repeat;
+                self.seek(0, pos, false);
+            }
+            self.decks[0].playing = false;
+            self.decks[0].repeat = repeat;
+            return;
+        }
         if d.pos != 0. || d.error || d.looped != repeat {
             let mut head = self
                 .standby_zero
@@ -757,12 +784,7 @@ impl Console {
                 self.seek(i, pos, play);
             }
         }
-        if let Some((id, page)) = self.page_request.take()
-            && self.bus.preview == id
-            && !self.bus.locked()
-        {
-            self.jump(0, page, ctx);
-        }
+        self.apply_page_request(ctx);
 
         if let Some(head) = &mut self.standby_zero
             && !head.ready()
@@ -884,6 +906,18 @@ impl Console {
                             " · 节目保持末帧，切换后释放",
                             " · Program holds last frame until TAKE",
                         ));
+                    }
+                }
+                if let Some(id) = self.slides_for
+                    && host.total > 0
+                    && host.page > 0
+                {
+                    let page = host.page - 1;
+                    if self.decks[1].id == id {
+                        self.decks[1].office_page = Some(page);
+                    }
+                    if self.decks[0].id == id && self.resumes(id) {
+                        self.page_request = Some((id, page));
                     }
                 }
                 self.slides = None;

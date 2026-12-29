@@ -26,6 +26,8 @@ pub enum Entry {
 }
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 struct InputOptions {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    resume: Option<bool>,
     fit: Option<crate::display::Fit>,
     #[serde(default)]
     gain: Option<f32>,
@@ -685,6 +687,7 @@ impl Console {
                 .iter()
                 .filter(|s| !s.camera)
                 .map(|s| InputOptions {
+                    resume: self.controls.resume.get(&s.id).copied(),
                     gain: self.controls.gain.get(&s.id).copied(),
                     fit: self.controls.fit.get(&s.id).copied(),
                     muted: self.controls.muted.contains(&s.id),
@@ -993,6 +996,9 @@ impl Console {
                         if let (Some(&id), Some(opts)) =
                             (restored.get(count), show.inputs.get(index))
                         {
+                            if let Some(resume) = opts.resume {
+                                self.controls.resume.insert(id, resume);
+                            }
                             if opts.muted {
                                 self.controls.muted.insert(id);
                             }
@@ -1072,6 +1078,7 @@ impl Console {
                             }
                         }
                         Ok(p) => {
+                            self.controls.positions.remove(&id);
                             self.jobs.offline.remove(&id);
                             self.sources.retain(|s| s.id != id);
                             self.sources.push(Source {
@@ -1605,7 +1612,7 @@ mod tests {
     #[test]
     #[ignore = "requires VRUST_FIXTURE"]
     fn go_from_zero_manual_take_from_preview() {
-        for scripted in [true, false] {
+        for (scripted, resume) in [(true, false), (false, false), (true, true)] {
             let ctx = Context::default();
             let _ = ctx.run(
                 eframe::egui::RawInput {
@@ -1615,6 +1622,10 @@ mod tests {
                 |_| {},
             );
             let mut app = Console::new(&ctx);
+            app.prefs.resume = None;
+            if resume {
+                app.controls.resume.insert(5, true);
+            }
             app.enqueue(vec![PathBuf::from(
                 std::env::var_os("VRUST_FIXTURE").unwrap(),
             )]);
@@ -1639,13 +1650,23 @@ mod tests {
                     std::thread::sleep(Duration::from_millis(3));
                 }
             }
+            if resume {
+                app.add_title("other".into());
+                app.cue(6);
+                app.prepare_row();
+                while !app.decks[0].ready() {
+                    app.tick(&ctx);
+                    assert!(t.elapsed().as_secs() < 15);
+                    std::thread::sleep(Duration::from_millis(3));
+                }
+            }
             if scripted {
                 app.cue_go();
             } else {
                 app.take(crate::Fx::Cut);
             }
             assert_eq!(app.bus.program, 5);
-            assert_eq!(app.decks[1].pos, if scripted { 0. } else { 1.5 });
+            assert_eq!(app.decks[1].pos, if scripted && !resume { 0. } else { 1.5 });
             assert!(app.decks[1].ready());
         }
     }
@@ -2151,6 +2172,7 @@ mod tests {
             workspace: Default::default(),
             cues: Vec::new(),
             inputs: vec![InputOptions {
+                resume: Some(true),
                 gain: None,
                 fit: Some(crate::display::Fit::Fill),
                 muted: true,
@@ -2173,6 +2195,10 @@ mod tests {
         assert_eq!(app.duration, 800);
         let first = app.sources[0].id;
         assert!(app.controls.muted.contains(&first));
+        assert_eq!(app.controls.resume.get(&first), Some(&true));
+        assert_eq!(app.snapshot().inputs[0].resume, Some(true));
+        let old: InputOptions = serde_json::from_str(r#"{"muted":false,"repeat":true}"#).unwrap();
+        assert_eq!(old.resume, None);
         assert!(app.controls.repeat.contains(&first));
         assert_eq!(app.controls.fit[&first], crate::display::Fit::Fill);
     }

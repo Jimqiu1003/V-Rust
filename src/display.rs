@@ -447,6 +447,7 @@ impl Console {
                             crate::text::tr("性能", "Performance"),
                             crate::text::tr("音频输出", "Audio output"),
                             crate::text::tr("舞台分区", "Stage layout"),
+                            crate::text::tr("素材播放", "Playback"),
                         ]
                         .iter()
                         .enumerate()
@@ -747,6 +748,11 @@ impl Console {
                                     4 => self.performance_panel(ui),
                                     5 => self.audio_settings(ui),
                                     6 => self.stage_settings(ui),
+                                    7 => {
+                                        if self.resume_settings(ui) {
+                                            self.prefs.save();
+                                        }
+                                    }
                                     _ => {}
                                 }
                             });
@@ -826,6 +832,7 @@ fn setting_for(query: &str) -> Option<usize> {
         "性能 卡顿 低配 卡 慢 lag performance fps",
         "音频 声音 没声音 无声 音响 声卡 输出设备 hdmi wasapi audio speaker usb sound",
         "舞台 大屏 主屏 耳屏 分区 海报 三屏 led stage poster layout",
+        "素材播放 记住位置 继续播放 从头开始 页码 进度 playback resume restart",
     ]
     .iter()
     .position(|keys| keys.contains(&q))
@@ -838,6 +845,7 @@ fn hall_settings_search() {
         ("卡顿", 4),
         ("没声音", 5),
         ("PPT", 3),
+        ("从头开始", 7),
     ] {
         assert_eq!(setting_for(keyword), Some(index));
     }

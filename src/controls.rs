@@ -13,6 +13,8 @@ pub struct Controls {
     pub gain: HashMap<usize, f32>,
     pub muted: HashSet<usize>,
     pub repeat: HashSet<usize>,
+    pub resume: HashMap<usize, bool>,
+    pub positions: HashMap<usize, crate::resume::Position>,
     pub fit: HashMap<usize, crate::display::Fit>,
     pub queued: Option<(usize, Fx, Instant)>,
     pub selected: HashSet<usize>,
@@ -98,6 +100,7 @@ impl Console {
             });
         }
         ui.add_enabled_ui(!self.bus.locked() && self.manual == 0., |ui| {
+            self.input_resume_ui(ui, id);
             let s = self.src(id);
             let (music, audio, loopable) = (s.kind == crate::Kind::Music, s.audio, s.length > 0.);
             if !s.caption.is_empty() {
@@ -297,6 +300,7 @@ impl Console {
             self.decks[1] = Deck::cue(self.src(0), 0., false, false);
         }
         if self.bus.preview == id || self.decks[0].id == id {
+            self.page_request = None;
             self.decks[0] = Deck::cue(self.src(0), 0., false, false);
             self.bus.preview = 0;
         }
@@ -318,6 +322,8 @@ impl Console {
         self.sources.retain(|s| s.id != id);
         self.order.retain(|&i| i != id);
         self.controls.fit.remove(&id);
+        self.controls.resume.remove(&id);
+        self.controls.positions.remove(&id);
         self.controls.muted.remove(&id);
         self.controls.gain.remove(&id);
         self.controls.repeat.remove(&id);
@@ -379,8 +385,7 @@ impl Console {
             Action::Play if music => {
                 self.pending_music = None;
                 if self.decks[2].id != id {
-                    self.decks[2] = Deck::cue(self.src(id), 0., false, false);
-                    self.decks[2].repeat = self.controls.repeat.contains(&id);
+                    self.load_music(id);
                 }
                 self.toggle(2);
             }

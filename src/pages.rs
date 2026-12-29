@@ -392,7 +392,18 @@ impl Console {
     /// Advance one animation step, crossing to the next page when exhausted.
     ///
     /// Absolute jumps always reset to the first state of a page.
+    pub(crate) fn apply_page_request(&mut self, ctx: &Context) {
+        if !self.bus.locked()
+            && let Some((id, page)) = self.page_request.take()
+            && self.bus.preview == id
+        {
+            self.jump(0, page, ctx);
+        }
+    }
     pub fn step_forward(&mut self, i: usize, ctx: &Context) {
+        if i == 0 {
+            self.apply_page_request(ctx);
+        }
         if self.html_command(i, -1) {
             return;
         }
@@ -415,6 +426,9 @@ impl Console {
     }
     /// Step back one animation step, crossing to the previous page's last step.
     pub fn step_back(&mut self, i: usize, ctx: &Context) {
+        if i == 0 {
+            self.apply_page_request(ctx);
+        }
         if self.html_command(i, -2) {
             return;
         }
@@ -455,6 +469,7 @@ impl Console {
         }
         let step = step.min(pages.steps.of(n) - 1);
         let deck = &mut self.decks[i];
+        deck.office_page = None;
         if deck.pending.is_some() {
             deck.target_page = Some((n, step));
             return;
@@ -468,12 +483,13 @@ impl Console {
             && deck
                 .previous_page
                 .as_ref()
-                .is_some_and(|(page, _)| *page == n)
+                .is_some_and(|(page, ..)| *page == n)
         {
-            let (_, tex) = deck.previous_page.take().unwrap();
+            let (_, tex, thumb) = deck.previous_page.take().unwrap();
+            let old_thumb = std::mem::replace(&mut deck.page_thumb, thumb);
             deck.office_frame = None;
             deck.size = tex.size();
-            deck.previous_page = deck.frame.replace(tex).map(|t| (deck.page, t));
+            deck.previous_page = deck.frame.replace(tex).map(|t| (deck.page, t, old_thumb));
             deck.page = n;
             deck.step = step;
             return;
@@ -544,6 +560,8 @@ impl Console {
                 }
                 match result {
                     Ok(img) => {
+                        let old_thumb = d.page_thumb.take();
+                        d.page_thumb = Some(crate::resume::thumbnail(ctx, &img));
                         d.office_frame = None;
                         d.size = img.size;
                         d.motion = None;
@@ -558,13 +576,16 @@ impl Console {
                             d.previous_page = d
                                 .frame
                                 .replace(media::texture(ctx, img))
-                                .map(|t| (d.page, t));
+                                .map(|t| (d.page, t, old_thumb));
                         }
                         d.page = n;
                         d.step = wanted;
                     }
                     Err(e) => {
                         d.auto_failed = true;
+                        if i == 0 {
+                            self.controls.queued = None;
+                        }
                         self.note = e;
                     }
                 }

@@ -45,6 +45,8 @@ pub struct Deck {
     pub pinned: bool,
     pub html: Option<crate::html::Live>,
     pub office_frame: Option<TextureHandle>,
+    /// Last confirmed native slide while program holds its captured image.
+    pub office_page: Option<usize>,
     /// FFmpeg is repeating this source inside its own process.
     pub looped: bool,
     pub id: usize,
@@ -58,7 +60,8 @@ pub struct Deck {
     /// Animation step within the current page, zero based.
     pub step: usize,
     pub target_page: Option<(usize, usize)>,
-    pub previous_page: Option<(usize, TextureHandle)>,
+    pub page_thumb: Option<TextureHandle>,
+    pub previous_page: Option<(usize, TextureHandle, Option<TextureHandle>)>,
     pub auto_failed: bool,
     pub motion: Option<crate::motion::Motion>,
     pub pending: Option<crate::pages::Pending>,

@@ -63,6 +63,8 @@ fn path() -> Option<PathBuf> {
 #[derive(Serialize, Deserialize, Default)]
 pub struct Prefs {
     #[serde(default)]
+    pub resume: Option<bool>,
+    #[serde(default)]
     pub lang: Lang,
     #[serde(default)]
     pub decode: crate::media::Policy,

@@ -377,8 +377,7 @@ impl Console {
         {
             if pending {
                 self.pending_music = None;
-                self.decks[2] = crate::Deck::cue(self.src(id), 0., false, false);
-                self.decks[2].repeat = self.controls.repeat.contains(&id);
+                self.load_music(id);
             }
             self.toggle(2);
         }

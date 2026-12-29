@@ -555,6 +555,7 @@ impl Console {
                             .rev()
                             .find(|d| d.id == s.id)
                             .and_then(|d| d.frame.as_ref())
+                            .or_else(|| self.saved_page_texture(s.id))
                             .or(s.poster.as_ref())
                         {
                             crate::display::Fit::Contain.paint(
@@ -642,7 +643,11 @@ impl Console {
                             }
                             if !short {
                                 let info = if let Some(p) = &s.pages {
-                                    crate::text::pl_pages(self.prefs.lang, p.count)
+                                    if let Some(page) = self.library_page(s.id) {
+                                        format!("{} / {}", page + 1, p.count)
+                                    } else {
+                                        crate::text::pl_pages(self.prefs.lang, p.count)
+                                    }
                                 } else if s.length > 0. {
                                     clock(s.length)
                                 } else {
