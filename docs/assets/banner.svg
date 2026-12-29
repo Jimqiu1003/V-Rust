@@ -8,7 +8,7 @@
   <text x="96" y="140" font-family="Segoe UI, Microsoft YaHei, sans-serif" font-size="78" font-weight="700" letter-spacing="6" fill="#e8eaed">V-RUST</text>
   <text x="99" y="184" font-family="Microsoft YaHei, Segoe UI, sans-serif" font-size="23" fill="#b0b3ba">离线导播台 · 舞台播控 · Windows x64</text>
   <text x="99" y="222" font-family="Segoe UI, Microsoft YaHei, sans-serif" font-size="15" letter-spacing="1.2" fill="#787e88">PVW / PGM · CUE SHEET · SLIDES · AUDIO · RECORD &amp; RTMP</text>
-  <text x="99" y="294" font-family="Segoe UI, Microsoft YaHei, sans-serif" font-size="13" letter-spacing="1.6" fill="#56c987">RUST 2024 · EGUI / GLOW · FFMPEG · NO WEBVIEW</text>
+  <text x="99" y="294" font-family="Segoe UI, Microsoft YaHei, sans-serif" font-size="13" letter-spacing="1.6" fill="#56c987">RUST 2024 · EGUI · DIRECT3D 11 · FFMPEG</text>
   <g transform="translate(820 82)">
     <rect x="0" y="0" width="176" height="100" rx="4" fill="#202126" stroke="#393b41"/>
     <rect x="0" y="0" width="176" height="22" rx="4" fill="#204939"/>
@@ -33,6 +33,6 @@
     <g fill="#393b41">
       <rect x="84" y="138" width="4" height="16"/><rect x="94" y="132" width="4" height="28"/><rect x="104" y="142" width="4" height="12"/>
     </g>
-    <text x="376" y="150" text-anchor="end" font-family="Segoe UI, Microsoft YaHei, sans-serif" font-size="12" letter-spacing="1.4" fill="#787e88">0.18.8 · OPEN SOURCE PREVIEW</text>
+    <text x="376" y="150" text-anchor="end" font-family="Segoe UI, Microsoft YaHei, sans-serif" font-size="12" letter-spacing="1.4" fill="#787e88">0.18.9 · OPEN SOURCE PREVIEW</text>
   </g>
 </svg>

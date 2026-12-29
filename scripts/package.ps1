@@ -27,20 +27,27 @@ foreach ($p in @($out, $liteOut, $zip, $liteZip)) {
     if (Test-Path $p) { throw "Package exists: $p" }
 }
 
+& "$PSScriptRoot\check-docs.ps1"
 $target = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { Join-Path $root 'target' }
 $exe = Join-Path $target 'x86_64-pc-windows-msvc\release\v-rust.exe'
 if (-not (Test-Path $exe)) { throw "release binary missing: $exe" }
 & "$PSScriptRoot\check-runtime.ps1" -Binary $exe
 
 function Copy-Docs([string]$dest) {
-    foreach ($doc in 'README.md', 'CHANGELOG.md', 'LICENSE-MIT', 'LICENSE-APACHE', 'THIRD_PARTY_NOTICES.md') {
-        if (Test-Path $doc) { Copy-Item $doc $dest }
+    $files = @(
+        'README.md', 'README.en.md', 'CHANGELOG.md', 'LICENSE-MIT', 'LICENSE-APACHE',
+        'THIRD_PARTY_NOTICES.md', 'CONTRIBUTING.md', 'SECURITY.md',
+        'docs/OPERATOR.md', 'docs/PRESENTATIONS.md', 'docs/COMPARISON.md',
+        'docs/HALL.md', 'docs/ARCHITECTURE.md', 'docs/TESTING.md',
+        'docs/LITE.md', 'docs/ROADMAP.md', 'docs/Live-Show.html', "docs/releases/$version.md",
+        'docs/assets/banner.svg', 'docs/assets/screenshot.png', 'docs/assets/console-en.png'
+    )
+    foreach ($doc in $files) {
+        $path = Join-Path $dest $doc
+        New-Item -ItemType Directory -Force -Path (Split-Path -Parent $path) | Out-Null
+        Copy-Item -LiteralPath $doc -Destination $path
     }
-    $docsOut = Join-Path $dest 'docs'
-    New-Item -ItemType Directory -Force -Path $docsOut | Out-Null
-    foreach ($doc in 'docs\HALL.md', 'docs\ARCHITECTURE.md', 'docs\LITE.md', 'docs\ROADMAP.md', 'docs\Live-Show.html') {
-        if (Test-Path $doc) { Copy-Item $doc (Join-Path $docsOut (Split-Path -Leaf $doc)) }
-    }
+    & "$PSScriptRoot\check-docs.ps1" -Root $dest
 }
 
 function Write-Sums([string]$dest) {

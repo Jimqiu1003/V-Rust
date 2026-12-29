@@ -9,20 +9,49 @@ $liteZip = "dist\V-Rust-$version-win64-lite.zip"
 if (Test-Path $setup) { throw "Already exists: $setup" }
 if (!(Test-Path $Compiler)) { $Compiler = (Get-Command makensis.exe -ErrorAction Stop).Source }
 
+Add-Type -AssemblyName System.IO.Compression.FileSystem
 foreach ($dir in @($bundle, $liteBundle)) {
+    & "$PSScriptRoot\check-docs.ps1" -Root $dir
+    $zip = "$dir.zip"
+    if (!(Test-Path -LiteralPath $zip -PathType Leaf)) { throw "Missing ZIP: $zip" }
+    $prefix = (Resolve-Path -LiteralPath $dir).Path
+    $expected = @{}
+    Get-ChildItem -LiteralPath $prefix -Force -File -Recurse | ForEach-Object {
+        $name = $_.FullName.Substring($prefix.Length + 1).Replace('\', '/')
+        $expected[$name] = (Get-FileHash -LiteralPath $_.FullName).Hash
+    }
     $sums = Join-Path $dir 'SHA256SUMS.txt'
     if (!(Test-Path $sums)) { throw "Missing checksum manifest: $sums" }
+    $listed = @{}
     foreach ($line in (Get-Content $sums)) {
         if ([string]::IsNullOrWhiteSpace($line)) { continue }
         $digest, $filename = $line -split '  ', 2
-        $actual = (Get-FileHash -LiteralPath (Join-Path $dir $filename) -Algorithm SHA256).Hash.ToLower()
+        if (!$filename -or !$expected.ContainsKey($filename) -or $filename -eq 'SHA256SUMS.txt' -or $listed.ContainsKey($filename)) {
+            throw "Invalid or duplicate manifest entry: $filename"
+        }
+        $listed[$filename] = $true
+        $actual = $expected[$filename]
         if ($actual -ne $digest) { throw "Checksum mismatch: $dir\$filename" }
     }
+    if ($listed.Count -ne $expected.Count - 1) { throw "Files missing from manifest: $dir" }
+    $archive = [IO.Compression.ZipFile]::OpenRead((Resolve-Path -LiteralPath $zip).Path)
+    try {
+        foreach ($entry in $archive.Entries) {
+            $name = $entry.FullName
+            if (!$expected.ContainsKey($name)) { throw "Unexpected ZIP entry: $name" }
+            $stream = $entry.Open()
+            try { $actual = (Get-FileHash -InputStream $stream -Algorithm SHA256).Hash }
+            finally { $stream.Dispose() }
+            if ($actual -ne $expected[$name]) { throw "ZIP mismatch: $name" }
+            $expected.Remove($name)
+        }
+        if ($expected.Count) { throw "Files missing from ZIP: $zip" }
+    } finally { $archive.Dispose() }
 }
 
 & $Compiler /V2 /INPUTCHARSET UTF8 "/DVERSION=$version" scripts\setup.nsi
 if ($LASTEXITCODE -or !(Test-Path $setup)) { throw 'NSIS build failed' }
-$artifacts = @($setup, "$bundle.zip", $liteZip) | Where-Object { Test-Path $_ }
+$artifacts = @($setup, "$bundle.zip", $liteZip)
 Get-FileHash -LiteralPath $artifacts -Algorithm SHA256 | ForEach-Object {
     "$($_.Hash.ToLower())  $(Split-Path -Leaf $_.Path)"
 } | Set-Content "dist\V-Rust-$version-SHA256SUMS.txt" -Encoding ascii

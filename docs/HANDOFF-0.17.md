@@ -41,7 +41,7 @@
 
 ## 人工验收步骤
 
-1. 运行 `D:\01_MyProjects\V-Rust\target\release\v-rust.exe`（0.16.0 本地验收构建，已含修复）。
+1. 运行 `target\release\v-rust.exe`（0.16.0 本地验收构建，已含修复）。
 2. 按平时方式打开外屏输出，播放《展演二 歌曲 传奇.mp4》及一份学校实际课件，观察画面流畅度与状态栏“跳帧”。
 3. 再测一次录制中播放。
 4. 满意后按上面的命令合并本分支；未合并前 `codex/stage-reliability` 不变。

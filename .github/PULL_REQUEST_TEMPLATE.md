@@ -1,16 +1,18 @@
-## 变更
+## 变更与使用场景
 
-<!-- 说明修复/实现的问题，以及为什么这样改。 -->
+<!-- 关联 Issue，说明问题如何触发、修改后操作员会看到什么。 -->
 
 ## 验证
 
-- [ ] `cargo fmt --check`
-- [ ] `cargo clippy --locked --release --all-targets -- -D warnings`
-- [ ] `cargo test --locked --release --all-targets`
-- [ ] 如涉及 FFmpeg/PDF/Office/录制，运行对应夹具或说明未覆盖风险
+- [ ] `cargo fmt --all --check` 和 `./scripts/check-docs.ps1`
+- [ ] `cargo clippy --locked --workspace --release --all-targets -- -D warnings`
+- [ ] `cargo test --locked --workspace --release --all-targets` 和工作区文档测试
+- [ ] 按 [TESTING.md](../docs/TESTING.md) 记录相关素材、设备和对照结果
+- [ ] 已说明未覆盖的现场场景及回退办法
 
-## 检查
+## 交付检查
 
-- [ ] 未加入真实活动素材、个人路径、密钥或未授权内容
-- [ ] 更新了受影响的 README / CHANGELOG / 双语文案
+- [ ] 已检查旧工程、双语界面和输出安全相关影响
+- [ ] 没有私人素材、个人路径、凭据或未授权截图
+- [ ] 已更新相关说明与 CHANGELOG
 - [ ] 新贡献按 MIT OR Apache-2.0 提供

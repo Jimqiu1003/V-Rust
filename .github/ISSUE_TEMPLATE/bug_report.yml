@@ -10,7 +10,7 @@ body:
     id: version
     attributes:
       label: 版本
-      placeholder: "例如 0.6.0 / 安装版或便携版"
+      placeholder: "例如 0.18.9 / 安装版、完整便携包或 Lite 包"
     validations:
       required: true
   - type: textarea
@@ -31,6 +31,11 @@ body:
     attributes:
       label: 环境
       placeholder: "Windows 版本、CPU/显卡、音频设备、是否使用硬件解码"
+  - type: textarea
+    id: context
+    attributes:
+      label: 素材与播出条件
+      description: 例如编码、分辨率、帧率，或 PPT 页码、自动步骤与点击顺序。请说明是否连接扩展屏、录制或推流，以及能否用内置素材复现。
   - type: textarea
     id: logs
     attributes:
