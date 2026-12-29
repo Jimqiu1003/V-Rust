@@ -39,6 +39,7 @@ if (-not $app) { Write-Output 'error no-office'; exit 1 }
 
 $pres = $null
 $view = $null
+$showProcess = $null
 try {
     $auto = $app.AutomationSecurity
     try {
@@ -83,7 +84,18 @@ public static class StagePlacement {
     [DllImport("user32.dll")] static extern bool GetClientRect(IntPtr window, out Rect bounds);
     [DllImport("user32.dll")] static extern bool IsIconic(IntPtr window);
     static volatile bool stopping;
-    public static void StopCapture() { stopping = true; }
+    static Thread captureThread;
+    public static void StopCapture() {
+        stopping = true;
+        // Do not call Exit while the capture worker is inside PrintWindow.
+        // Bound the wait because a stalled host must not block emergency stop.
+        if (captureThread != null) captureThread.Join(180);
+    }
+    public static int WindowProcess(IntPtr window) {
+        uint pid;
+        GetWindowThreadProcessId(window, out pid);
+        return (int)pid;
+    }
     public static void Capture(IntPtr window, int width, int height) {
         uint pid;
         GetWindowThreadProcessId(window, out pid);
@@ -130,6 +142,7 @@ public static class StagePlacement {
             } catch (Exception) { /* Rust detects loss of the frame heartbeat. */ }
         });
         worker.IsBackground = true;
+        captureThread = worker;
         worker.Start();
     }
     delegate bool Visitor(IntPtr window, IntPtr data);
@@ -199,6 +212,12 @@ public static class StagePlacement {
             }
             if ($handle -eq [IntPtr]::Zero) { throw 'Office did not report a slide show window' }
         }
+        # Keep a handle to the actual slideshow host, never a process chosen
+        # by name. Some hosts terminate on Exit before Close can acknowledge it.
+        try {
+            $showProcess = [Diagnostics.Process]::GetProcessById([StagePlacement]::WindowProcess($handle))
+            [void]$showProcess.Handle
+        } catch { $showProcess = $null }
         $b = $target.Bounds
         if ([System.Windows.Forms.Screen]::FromHandle($handle).DeviceName -ne $target.DeviceName) {
             if (![StagePlacement]::SetWindowPos($handle,[IntPtr]::Zero,$b.X,$b.Y,$b.Width,$b.Height,4)) {
@@ -265,6 +284,15 @@ finally {
                 Start-Sleep -Milliseconds 150
             }
         }
+    }
+    if ($showProcess) {
+        if (!$closed) {
+            try {
+                # A disconnected COM object alone is not proof of shutdown.
+                $closed = $showProcess.WaitForExit(200) -and [StagePlacement]::WindowProcess($handle) -eq 0
+            } catch { $closed = $false }
+        }
+        $showProcess.Dispose()
     }
     if ($closed) { Write-Output "stopped" } else { Write-Output "error exit-unconfirmed" }
     # Do not quit an Office instance shared with other presentations.

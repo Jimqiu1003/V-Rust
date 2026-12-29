@@ -40,7 +40,7 @@ partial class Presentation {
     }
     class Row {
         public List<Fragment> parts=new List<Fragment>();
-        public float width,height,ascent,top,left,alignment;
+        public float width,height,ascent,top,left,alignment,leading;
         public int paragraph;
     }
     static float Spacing(XElement sp,float line,float fallback) {
@@ -163,7 +163,36 @@ partial class Presentation {
                             (First(chain,"u","none")!="none"?FontStyle.Underline:FontStyle.Regular);
                         var fill=chain.FirstOrDefault(e=>Child(e,A+"solidFill")!=null || Child(e,A+"gradFill")!=null);
                         string text=(string)r.Element(A+"t")??" ";
-                        if(r==runs[0] && bullet!="") text=bullet+" "+text;
+                        if(r==runs[0] && bullet!=""){
+                            // The marker has its own font and alignment. In a hanging
+                            // list the first run begins at marL, like the wrapped lines.
+                            var markerFace=Attr(FirstChild(styles,"buFont"),"typeface");
+                            if(markerFace=="" || markerFace.StartsWith("+"))markerFace=Face(chain,false);
+                            var markerStyle=FontStyle.Regular;
+                            float markerSize=Math.Max(1,Math.Min(600,
+                                Num(FirstChild(styles,"buSzPts"),"val",0)>0
+                                ? Num(FirstChild(styles,"buSzPts"),"val")*127f*scale
+                                : size*Num(FirstChild(styles,"buSzPct"),"val",100000)/100000f));
+                            var markerKey=Tuple.Create(markerFace,markerSize,markerStyle,false);
+                            Font marker;
+                            if(!fonts.TryGetValue(markerKey,out marker)){
+                                marker=new Font(markerFace,markerSize,markerStyle,GraphicsUnit.Pixel);
+                                fonts[markerKey]=marker;
+                            }
+                            var symbol=bullet;
+                            if(markerFace.Equals("Wingdings",StringComparison.OrdinalIgnoreCase)){
+                                if(marker.Name=="Wingdings" && symbol.Length==1 && symbol[0]<256)
+                                    symbol=((char)(0xf000+symbol[0])).ToString();
+                                else if(marker.Name!="Wingdings")
+                                    symbol=bullet=="ü"?"✓":bullet=="p"?"□":bullet;
+                            }
+                            float spaceForMarker=firstOffset<0?-firstOffset:g.MeasureString(symbol+" ",marker,PointF.Empty,fmt).Width;
+                            var markerColor=FirstChild(styles,"buClr");
+                            row.parts.Add(new Fragment{text=symbol,font=marker,advance=spaceForMarker,
+                                ascent=markerSize*marker.FontFamily.GetCellAscent(markerStyle)/marker.FontFamily.GetEmHeight(markerStyle),
+                                fill=markerColor==null?fill:new XElement(A+"rPr",new XElement(A+"solidFill",markerColor.Elements()))});
+                            row.width+=spaceForMarker;
+                        }
                         float shift=Number(chain,"baseline",0)*size/100000f;
                         float tracking=Number(chain,"spc",0)*127f*scale;
                         if(shift!=0)size*=0.65f;
@@ -176,7 +205,7 @@ partial class Presentation {
                                 font=new Font(face,size,fs,GraphicsUnit.Pixel);
                                 if(font.Name=="Microsoft Sans Serif" && face!=font.Name && face.StartsWith("汉仪",StringComparison.Ordinal)){
                                     font.Dispose();
-                                    font=new Font(east?"SimSun":"Times New Roman",size,fs,GraphicsUnit.Pixel);
+                                    font=new Font("SimSun",size,fs,GraphicsUnit.Pixel);
                                 } else if(font.Name=="Microsoft Sans Serif" && face!=font.Name &&
                                    (east || face.StartsWith("Helvetica",StringComparison.OrdinalIgnoreCase) ||
                                     face.StartsWith("PingFang",StringComparison.OrdinalIgnoreCase))){
@@ -202,8 +231,16 @@ partial class Presentation {
                             row.parts.Add(new Fragment{text=token,font=font,advance=advance,ascent=ascent,fill=fill,
                                 outline=FirstChild(chain,"ln"),shift=shift});
                             row.width+=advance;
-                            row.ascent=Math.Max(row.ascent,ascent);
+                            // Classic Windows CJK faces share a low GDI ascent. Align mixed
+                            // Latin/CJK runs to the paragraph baseline, 80% of a 1.2 em line.
+                            bool classic=font.Name=="SimSun" || font.Name=="宋体" ||
+                                font.Name=="KaiTi" || font.Name=="楷体" || font.Name=="SimHei" ||
+                                font.Name=="黑体" || font.Name=="FangSong" || font.Name=="仿宋";
+                            row.ascent=Math.Max(row.ascent,classic?Math.Max(ascent,size*0.96f):ascent);
                             row.height=Math.Max(row.height,size*1.2f);
+                            if(font.Name=="Microsoft YaHei" || font.Name=="微软雅黑"){
+                                row.leading=Math.Max(row.leading,size*(family.GetLineSpacing(fs)/(float)family.GetEmHeight(fs)-1.2f));
+                            }
                         }
                     }
                     finish(false);
@@ -243,8 +280,8 @@ partial class Presentation {
                     float x=box.X+row.left+column*pitch;
                     // GDI+ includes internal leading in YaHei's cell ascent.
                     // Anchor the baseline at the em box for presentation text.
-                    float leading=cell==null && row.parts.All(p=>p.font.Name=="Microsoft YaHei" || p.font.Name=="微软雅黑")
-                        ? Math.Max(0,row.ascent-row.height/1.2f) : 0;
+                    float leading=cell==null && row.leading>0
+                        ? Math.Max(0,row.ascent-row.height/1.2f)+row.leading*(anchor=="b"?1:anchor=="ctr"?0.5f:0) : 0;
                     var lineBox=new RectangleF(x,box.Y+row.top-origin-leading,row.parts.Sum(p=>p.advance),row.height);
                     foreach(var part in row.parts) {
                         var point=new PointF(x,box.Y+row.top-origin-leading+row.ascent-part.ascent-part.shift);

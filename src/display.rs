@@ -419,355 +419,457 @@ impl Console {
     }
 
     pub fn settings(&mut self, ctx: &Context) {
+        use crate::text::{self, tr};
+        let lang = text::current();
+        let bounds = ctx.screen_rect().size();
+        let width = (bounds.x - 56.).clamp(548., 730.);
+        let height = (bounds.y - 132.).clamp(170., 494.);
+        let compact = width < 684. || height < 306.;
+        let tabs = settings_tabs(lang);
         let modal = Modal::new(Id::new("studio"))
             .frame(Frame::window(&ctx.style()).fill(PANEL).inner_margin(14))
             .show(ctx, |ui| {
-                let lang = crate::text::current();
-            ui.set_width(710.);
-                ui.spacing_mut().item_spacing = vec2(8., 7.);
+                ui.set_width(width);
+                ui.spacing_mut().item_spacing = vec2(10., 7.);
                 ui.horizontal(|ui| {
-                panel_title(ui,crate::glyph::Icon::Sliders,crate::text::dp_settings(lang),BLUE);
-                    let search=ui.add(TextEdit::singleline(&mut self.studio.find_setting).desired_width(270.).hint_text(crate::text::tr("搜索设置 · HDMI / 卡顿 / 耳屏","Find · HDMI / lag / posters")));
-                    if search.changed() && let Some(tab)=setting_for(&self.studio.find_setting){
-                        self.studio.tab=tab;self.studio.confirm=false;
+                    if compact {
+                        ComboBox::from_id_salt("setting_sections")
+                            .width(157.)
+                            .selected_text(tabs[self.studio.tab].1)
+                            .show_ui(ui, |ui| {
+                                for (i, &(_, title)) in tabs.iter().enumerate() {
+                                    if ui.selectable_label(i == self.studio.tab, title).clicked() {
+                                        self.switch_settings(i);
+                                    }
+                                }
+                            });
+                    } else {
+                        panel_title(
+                            ui,
+                            crate::glyph::Icon::Sliders,
+                            text::dp_settings(lang),
+                            BLUE,
+                        );
                     }
-                    if !self.studio.find_setting.is_empty() && ui.small_button("×").clicked(){self.studio.find_setting.clear();}
+                    let search = ui.add(
+                        TextEdit::singleline(&mut self.studio.find_setting)
+                            .desired_width((width - 348.).clamp(155., 296.))
+                            .hint_text(tr(
+                                "搜索设置 · HDMI / 卡顿 / 耳屏",
+                                "Find · HDMI / lag / posters",
+                            )),
+                    );
+                    if !self.studio.find_setting.is_empty() {
+                        if let Some(tab) = setting_for(&self.studio.find_setting) {
+                            if search.changed() {
+                                self.studio.tab = tab;
+                                self.studio.confirm = false;
+                            }
+                        } else {
+                            ui.colored_label(WARN, tr("未找到", "No match"));
+                        }
+                        if ui
+                            .small_button("×")
+                            .on_hover_text(tr("清空搜索", "Clear search"))
+                            .clicked()
+                        {
+                            self.studio.find_setting.clear();
+                        }
+                    }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if ui.button(crate::text::dp_done(lang)).clicked() {
+                        if ui
+                            .add_sized([74., 30.], Button::new(text::dp_done(lang)).fill(ACCENT))
+                            .clicked()
+                        {
                             self.dialog = Dialog::None;
                         }
                     });
                 });
-                ui.add_space(10.);
                 ui.separator();
+
+                // Horizontal frames inherit their parent's layout. Keep the two columns
+                // independent, with the navigation and the close action outside scrolling.
                 ui.horizontal_top(|ui| {
-                Frame::new().fill(BG).corner_radius(7).inner_margin(6).show(ui,|ui| {
-                    ui.set_width(162.);
-                    ui.spacing_mut().item_spacing.y=3.;
-                        for (i, t) in [
-                            crate::text::dp_screens(lang),
-                            crate::text::dp_camera(lang),
-                            crate::text::dp_record(lang),
-                            crate::text::dp_slides_keys(lang),
-                            crate::text::tr("性能", "Performance"),
-                            crate::text::tr("音频输出", "Audio output"),
-                            crate::text::tr("舞台分区", "Stage layout"),
-                    crate::text::tr("素材播放", "Input playback"),
-                        ]
-                        .iter()
-                        .enumerate()
-                        {
-                            let selected = self.studio.tab == i;
-                        if i==3 || i==5 {ui.separator();}
-                        let r=ui.add_sized([162.,35.],Button::new(*t).fill(if selected { ACCENT } else {BG}).stroke(Stroke::NONE));
-                        if selected {fill(ui,rect(r.rect.left()+2.,r.rect.top()+7.,3.,21.),1,BLUE);}
-                        if r.clicked(){
-                                self.studio.tab = i;
-                                self.studio.confirm = false;
-                            }
-                        }
-                    });
-                surface().show(ui,|ui| {
-                    ui.set_width(492.);
-                    ui.spacing_mut().item_spacing.y=7.;
-                        ScrollArea::vertical()
-                            .id_salt(("settings", self.studio.tab))
-                        .auto_shrink([false,false]).max_height((ctx.screen_rect().height() - 154.).clamp(238., 480.))
+                    if !compact {
+                        Frame::new()
+                            .fill(BG)
+                            .corner_radius(7)
+                            .inner_margin(6)
                             .show(ui, |ui| {
-                                ui.add_space(8.);
-                                match self.studio.tab {
-                                    0 => {
-                                section(ui,crate::text::tr("视频解码", "Video decoding"));
-                                        ui.horizontal(|ui| {
-                                            use crate::{media::Policy, text::tr};
-                                            ui.label(tr("新载入视频", "New videos"));
-                                            for (policy, label) in [
-                                                (Policy::Auto, tr("自动回退", "Auto retry")),
-                                                (Policy::Hardware, tr("硬件优先", "Prefer GPU")),
-                                                (Policy::Software, tr("软件", "CPU")),
-                                            ] {
-                                                if ui
-                                                    .selectable_value(
-                                                        &mut self.prefs.decode,
-                                                        policy,
-                                                        label,
-                                                    )
-                                                    .changed()
-                                                {
-                                                    policy.apply();
-                                                    self.prefs.save();
-                                                }
-                                            }
-                                        });
-                                        ui.small(crate::hardware::summary());
-                                        use crate::text::tr;
-                                        ui.add_space(8.);
-                                        ui.horizontal(|ui| {
-                                            ui.label(tr(
-                                                "输出 / 录制帧率",
-                                                "Output / recording FPS",
-                                            ));
-                                            let selected = self.studio.fps.map(|f| f.label()).unwrap_or_else(|| {
-                                                tr("自动", "Auto").to_owned()
-                                            });
-                                            ComboBox::from_id_salt("output_fps")
-                                                .width(96.)
-                                                .selected_text(selected)
-                                                .show_ui(ui, |ui| {
-                                                    for choice in output_rate_choices() {
-                                                        let label = match choice {
-                                                            Some(f) => f.label(),
-                                                            None => tr(
-                                                                "自动（跟随节目源）",
-                                                                "Auto (follow program)",
-                                                            )
-                                                            .to_owned(),
-                                                        };
-                                                        ui.selectable_value(
-                                                            &mut self.studio.fps,
-                                                            choice,
-                                                            label,
-                                                        );
-                                                    }
-                                                });
-                                        });
-                                        ui.horizontal_wrapped(|ui| {
-                                            ui.label(tr(
-                                                "录制 / 推流高度",
-                                                "Recording / streaming height",
-                                            ));
-                                            for (value, label) in [
-                                                (0u16, tr("自动", "Auto")),
-                                                (720, "720p"),
-                                                (1080, "1080p"),
-                                                (1440, "1440p"),
-                                                (2160, "2160p"),
-                                            ] {
-                                                ui.selectable_value(
-                                                    &mut self.studio.out_height,
-                                                    value,
-                                                    label,
-                                                );
-                                            }
-                                        });
-                                        ui.small(tr(
-                                            "自动帧率跟随当前节目源；自动高度使用输出窗口尺寸，固定高度时宽度按输出比例计算；录制开始后保持启动时的帧率和高度。",
-                                            "Auto FPS follows the program source; Auto height uses the output window, fixed heights derive width from its aspect. A running recording keeps its starting FPS and height.",
-                                        ));
-                                        ui.add_space(6.);
-                                        let d = &self.decks[1];
-                                        if d.decoded() > 0 {
-                                            ui.small(format!(
-                                                "{}   {} {}   {} {}   {} {}   {} ms",
-                                                tr("节目", "PGM"),
-                                                tr("解码", "Read"),
-                                                d.decoded(),
-                                                tr("提交", "Submitted"),
-                                                d.submitted,
-                                                tr("跳帧", "Skipped"),
-                                                d.dropped,
-                                                d.first_ms.unwrap_or_default()
-                                            ));
+                                ui.set_width(158.);
+                                ui.vertical(|ui| {
+                                    ui.set_min_height(height + 14.);
+                                    ui.spacing_mut().item_spacing.y = 3.;
+                                    ui.spacing_mut().button_padding.x = 29.;
+                                    ui.visuals_mut().widgets.inactive.weak_bg_fill =
+                                        Color32::TRANSPARENT;
+                                    for (i, &(icon, title)) in tabs.iter().enumerate() {
+                                        if i == 3 || i == 5 {
+                                            ui.separator();
                                         }
-                                        ui.separator();
-                                        ui.horizontal(|ui| {
-                                            ui.strong(crate::text::dp_ratio(lang));
-                                            if ui
-                                                .button(crate::text::dp_reset(lang))
-                                                .on_hover_text(crate::text::dp_reset_hint(lang))
-                                                .clicked()
-                                            {
-                                                self.workspace = Default::default();
-                                            }
-                                        });
-                                        ui.add_space(5.);
-                                        ui.horizontal(|ui| {
-                                            for (i, t) in [
-                                                crate::text::dp_follow_window(lang),
-                                                "16:9",
-                                                "4:3",
-                                                "16:10",
-                                                "21:9",
-                                                "9:16",
-                                            ]
-                                            .iter()
-                                            .enumerate()
-                                            {
-                                                if ui
-                                                    .selectable_label(self.studio.ratio == i, *t)
-                                                    .clicked()
-                                                {
-                                                    self.studio.ratio = i;
-                                                }
-                                            }
-                                        });
-                                        ui.small(crate::text::dp_ratio_note(lang));
-                                        ui.add_space(14.);
-                                        ui.separator();
-                                        ui.add_space(10.);
-                                        ui.strong(crate::text::dp_fit(lang));
-                                        ui.add_space(6.);
-                                        for (i, title) in [
-                                            crate::text::dp_fit_preview(lang),
-                                            crate::text::dp_fit_program(lang),
-                                            crate::text::dp_fit_default(lang),
-                                        ]
-                                        .iter()
-                                        .enumerate()
-                                        {
-                                            ui.horizontal(|ui| {
-                                                ui.add_sized([96., 28.], Label::new(*title));
-                                                let mode = if i == 2 {
-                                                    &mut self.studio.fit
-                                                } else {
-                                                    &mut self.decks[i].fit
-                                                };
-                                                ComboBox::from_id_salt(i)
-                                                    .width(87.)
-                                                    .selected_text(fits(lang)[*mode as usize].1)
-                                                    .show_ui(ui, |ui| {
-                                                        for (value, label, _) in fits(lang) {
-                                                            ui.selectable_value(mode, value, label);
-                                                        }
-                                                    });
-                                                ui.small(fits(lang)[*mode as usize].2);
-                                            });
+                                        let selected = self.studio.tab == i;
+                                        let mut button = Button::new(title)
+                                            .min_size(vec2(158., 34.))
+                                            .stroke(Stroke::NONE);
+                                        if selected {
+                                            button = button.fill(ACCENT);
                                         }
-                                        ui.add_space(10.);
-                                        ui.small(crate::text::dp_fit_note(lang));
-                                    }
-                                    1 => {
-                                let refresh=ui.horizontal(|ui|{
-                                    panel_title(ui,crate::glyph::Icon::Video,crate::text::dp_devices(lang),BLUE);
-                                    ui.with_layout(Layout::right_to_left(Align::Center),|ui|ui.button(crate::text::dp_refresh(lang)).clicked()).inner
-                                }).inner;
-                                if refresh {
-                                            self.jobs.run(ctx, || {
-                                                let mut cmd = crate::media::command("ffmpeg");
-                                                let Ok(output) = cmd
-                                                    .args([
-                                                        "-v",
-                                                        "info",
-                                                        "-list_devices",
-                                                        "true",
-                                                        "-f",
-                                                        "dshow",
-                                                        "-i",
-                                                        "dummy",
-                                                    ])
-                                                    .stderr(std::process::Stdio::piped())
-                                                    .output()
-                                                else {
-                                                    return Some(crate::project::Event::Note(
-                                                        crate::text::dp_no_ffmpeg(
-                                                            crate::text::current(),
-                                                        )
-                                                        .into(),
-                                                    ));
-                                                };
-                                                let names: Vec<String> =
-                                                    String::from_utf8_lossy(&output.stderr)
-                                                        .lines()
-                                                        .filter(|l| l.contains("(video)"))
-                                                        .filter_map(|l| {
-                                                            l.split('"').nth(1).map(str::to_string)
-                                                        })
-                                                        .collect();
-                                                Some(if names.is_empty() {
-                                                    crate::project::Event::Note(
-                                                        crate::text::dp_no_device(
-                                                            crate::text::current(),
-                                                        )
-                                                        .into(),
-                                                    )
-                                                } else {
-                                                    crate::project::Event::Devices(names)
-                                                })
-                                            });
-                                        }
-                                        ui.small(crate::text::dp_device_note(lang));
-                                        if self.studio.cameras.is_empty() {
-                                    ui.add_space(16.);ui.vertical_centered(|ui|{ui.weak(crate::text::dp_device_empty(lang));});
-                                        }
-                                        ScrollArea::vertical().max_height(177.).show(ui, |ui| {
-                                            for name in self.studio.cameras.clone() {
-                                        if menu_row(ui,crate::glyph::Icon::Video,&name,WHITE).clicked() {
-                                                    let id = self.next;
-                                                    self.next += 1;
-                                                    self.sources.push(Source {
-                                                        matrix: None,
-                                                        id,
-                                                        name,
-                                                        camera: true,
-                                                        pages: None,
-                                                        size: [1280, 720],
-                                                        path: None,
-                                                        kind: Kind::Still,
-                                                        fps: Fps::default(),
-                                                        poster: None,
-                                                        length: 0.,
-                                                        audio: false,
-                                                        caption: String::new(),
-                                                    });
-                                                    self.order.push(id);
-                                                    self.cue(id);
-                                                    self.dialog = Dialog::None;
-                                                }
-                                            }
-                                        });
-                                    }
-                                    2 => self.broadcast_controls(ui),
-                                    3 => {
-                                panel_title(ui,crate::glyph::Icon::Pool,crate::text::dp_slides(lang),BLUE);
-                                        ui.label(crate::text::dp_slides_note(lang));
-                                        ui.small(crate::text::dp_slides_limits(lang));
-                                        ui.checkbox(&mut self.jobs.legacy_office,crate::text::tr("本次允许 Office / WPS 导入旧 PPT、PPS、DPS、DPT 和 ODP","Allow Office / WPS for legacy PPT, PPS, DPS, DPT and ODP this session"));
-                                ui.separator();
-                                section(ui,crate::text::tr("翻页与切换","Navigation and switching"));
-                                use crate::keys::Action;
-                                        let bindings = [Action::Take, Action::Cut, Action::Fade]
-                                            .map(|a| self.keys.hint(a))
-                                            .join(" / ");
-                                        for (a, b) in [
-                                            ("Page Up / Down", crate::text::dp_pgm_page(lang)),
-                                            (
-                                                "Shift + Page Up / Down",
-                                                crate::text::dp_pvw_page(lang),
-                                            ),
-                                            (
-                                                bindings.as_str(),
-                                                crate::text::tr(
-                                                    "执行 / 切换 / 淡化",
-                                                    "GO / Cut / Fade",
-                                                ),
-                                            ),
-                                            ("F12", crate::text::ka_emergency(lang)),
-                                        ] {
-                                            ui.horizontal(|ui| {
-                                        ui.add_sized([192., 27.], Label::new(RichText::new(a).monospace().color(BLUE)));
-                                                ui.label(b);
-                                            });
+                                        let r = ui.add(button);
+                                        let c = if selected {
+                                            WHITE
+                                        } else if r.hovered() {
+                                            BLUE
+                                        } else {
+                                            DIM
+                                        };
+                                        crate::glyph::draw(
+                                            ui,
+                                            icon,
+                                            r.rect.left_center() + vec2(15., 0.),
+                                            16.,
+                                            c,
+                                        );
+                                        if r.clicked() {
+                                            self.switch_settings(i);
                                         }
                                     }
-                                    4 => self.performance_panel(ui),
-                                    5 => self.audio_settings(ui),
-                                    6 => self.stage_settings(ui),
-                                    7 => {
-                                        let changed = self.resume_settings(ui);
-                                        if changed {
-                                            self.prefs.save();
-                                        }
-                                    }
-                                    _ => {}
-                                }
+                                });
                             });
+                    }
+                    surface().show(ui, |ui| {
+                        ui.set_width(width - if compact { 26. } else { 206. });
+                        ui.vertical(|ui| {
+                            ui.set_height(height);
+                            ui.spacing_mut().item_spacing.y = 7.;
+                            ScrollArea::vertical()
+                                .id_salt(("settings", self.studio.tab))
+                                .auto_shrink([false, false])
+                                .max_height(height)
+                                .show(ui, |ui| {
+                                    ui.add_space(2.);
+                                    let tab = self.studio.tab;
+                                    match tab {
+                                        0 => self.picture_settings(ui),
+                                        1 => self.camera_settings(ui, ctx),
+                                        2 => self.broadcast_controls(ui),
+                                        3 => self.slide_settings(ui),
+                                        4 => self.performance_panel(ui),
+                                        5 => self.audio_settings(ui),
+                                        6 => self.stage_settings(ui),
+                                        7 if self.resume_settings(ui) => self.prefs.save(),
+                                        _ => {}
+                                    }
+                                    ui.add_space(6.);
+                                });
+                        });
                     });
                 });
             });
         if modal.should_close() {
             self.dialog = Dialog::None;
         }
+        if self.dialog != Dialog::Settings {
+            self.studio.confirm = false;
+            self.studio.find_setting.clear();
+        }
     }
+
+    fn switch_settings(&mut self, tab: usize) {
+        self.studio.tab = tab;
+        self.studio.confirm = false;
+        self.studio.find_setting.clear();
+    }
+
+    fn picture_settings(&mut self, ui: &mut Ui) {
+        use crate::{media::Policy, text::tr};
+        let lang = crate::text::current();
+        panel_title(
+            ui,
+            crate::glyph::Icon::Screen,
+            crate::text::dp_screens(lang),
+            BLUE,
+        );
+        ui.horizontal_wrapped(|ui| {
+            ui.label(tr("视频解码", "Video decoding"));
+            for (policy, label) in [
+                (Policy::Auto, tr("自动回退", "Auto retry")),
+                (Policy::Hardware, tr("硬件优先", "Prefer GPU")),
+                (Policy::Software, tr("软件", "CPU")),
+            ] {
+                if ui
+                    .selectable_value(&mut self.prefs.decode, policy, label)
+                    .changed()
+                {
+                    policy.apply();
+                    self.prefs.save();
+                }
+            }
+        });
+        ui.small(crate::hardware::summary());
+        section(ui, tr("输出与录制", "Output and recording"));
+        ui.horizontal_wrapped(|ui| {
+            ui.label(tr("输出 / 录制帧率", "Output / recording FPS"));
+            let selected = self
+                .studio
+                .fps
+                .map(|f| f.label())
+                .unwrap_or_else(|| tr("自动", "Auto").to_owned());
+            ComboBox::from_id_salt("output_fps")
+                .width(96.)
+                .selected_text(selected)
+                .show_ui(ui, |ui| {
+                    for choice in output_rate_choices() {
+                        let label = match choice {
+                            Some(f) => f.label(),
+                            None => tr("自动（跟随节目源）", "Auto (follow program)").to_owned(),
+                        };
+                        ui.selectable_value(&mut self.studio.fps, choice, label);
+                    }
+                });
+        });
+        ui.horizontal_wrapped(|ui| {
+            ui.label(tr("录制 / 推流高度", "Recording / streaming height"));
+            for (value, label) in [
+                (0u16, tr("自动", "Auto")),
+                (720, "720p"),
+                (1080, "1080p"),
+                (1440, "1440p"),
+                (2160, "2160p"),
+            ] {
+                ui.selectable_value(&mut self.studio.out_height, value, label);
+            }
+        });
+        ui.small(tr(
+                                            "自动帧率跟随节目源，自动高度跟随输出窗口。指定高度后，宽度按画幅计算。录制过程中帧率与高度保持不变。",
+                                            "Auto follows the program frame rate and output window height. Fixed heights preserve the aspect ratio. A recording keeps its starting rate and height.",
+                                        ));
+        ui.add_space(6.);
+        let d = &self.decks[1];
+        if d.decoded() > 0 {
+            ui.small(format!(
+                "{}   {} {}   {} {}   {} {}   {} ms",
+                tr("节目", "PGM"),
+                tr("解码", "Read"),
+                d.decoded(),
+                tr("提交", "Submitted"),
+                d.submitted,
+                tr("漏帧", "Dropped"),
+                d.dropped,
+                d.first_ms.unwrap_or_default()
+            ));
+        }
+        ui.separator();
+        ui.horizontal_wrapped(|ui| {
+            ui.strong(crate::text::dp_ratio(lang));
+            if ui
+                .button(crate::text::dp_reset(lang))
+                .on_hover_text(crate::text::dp_reset_hint(lang))
+                .clicked()
+            {
+                self.workspace = Default::default();
+            }
+        });
+        ui.add_space(5.);
+        ui.horizontal_wrapped(|ui| {
+            for (i, t) in [
+                crate::text::dp_follow_window(lang),
+                "16:9",
+                "4:3",
+                "16:10",
+                "21:9",
+                "9:16",
+            ]
+            .iter()
+            .enumerate()
+            {
+                if ui.selectable_label(self.studio.ratio == i, *t).clicked() {
+                    self.studio.ratio = i;
+                }
+            }
+        });
+        ui.small(crate::text::dp_ratio_note(lang));
+        ui.add_space(14.);
+        ui.separator();
+        ui.add_space(10.);
+        section(ui, crate::text::dp_fit(lang));
+        ui.add_space(6.);
+        for (i, title) in [
+            crate::text::dp_fit_preview(lang),
+            crate::text::dp_fit_program(lang),
+            crate::text::dp_fit_default(lang),
+        ]
+        .iter()
+        .enumerate()
+        {
+            ui.horizontal_wrapped(|ui| {
+                ui.add_sized([96., 28.], Label::new(*title));
+                let mode = if i == 2 {
+                    &mut self.studio.fit
+                } else {
+                    &mut self.decks[i].fit
+                };
+                ComboBox::from_id_salt(i)
+                    .width(87.)
+                    .selected_text(fits(lang)[*mode as usize].1)
+                    .show_ui(ui, |ui| {
+                        for (value, label, _) in fits(lang) {
+                            ui.selectable_value(mode, value, label);
+                        }
+                    });
+                ui.small(fits(lang)[*mode as usize].2);
+            });
+        }
+        ui.add_space(10.);
+        ui.small(crate::text::dp_fit_note(lang));
+    }
+
+    fn camera_settings(&mut self, ui: &mut Ui, ctx: &Context) {
+        let lang = crate::text::current();
+        let refresh = ui
+            .horizontal(|ui| {
+                panel_title(
+                    ui,
+                    crate::glyph::Icon::Video,
+                    crate::text::dp_devices(lang),
+                    BLUE,
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.button(crate::text::dp_refresh(lang)).clicked()
+                })
+                .inner
+            })
+            .inner;
+        if refresh {
+            self.jobs.run(ctx, || {
+                let mut cmd = crate::media::command("ffmpeg");
+                let Ok(output) = cmd
+                    .args([
+                        "-v",
+                        "info",
+                        "-list_devices",
+                        "true",
+                        "-f",
+                        "dshow",
+                        "-i",
+                        "dummy",
+                    ])
+                    .stderr(std::process::Stdio::piped())
+                    .output()
+                else {
+                    return Some(crate::project::Event::Note(
+                        crate::text::dp_no_ffmpeg(crate::text::current()).into(),
+                    ));
+                };
+                let names: Vec<String> = String::from_utf8_lossy(&output.stderr)
+                    .lines()
+                    .filter(|l| l.contains("(video)"))
+                    .filter_map(|l| l.split('"').nth(1).map(str::to_string))
+                    .collect();
+                Some(if names.is_empty() {
+                    crate::project::Event::Note(
+                        crate::text::dp_no_device(crate::text::current()).into(),
+                    )
+                } else {
+                    crate::project::Event::Devices(names)
+                })
+            });
+        }
+        ui.small(crate::text::dp_device_note(lang));
+        if self.studio.cameras.is_empty() {
+            ui.add_space(24.);
+            ui.vertical_centered(|ui| {
+                let (r, _) = ui.allocate_exact_size(vec2(40., 38.), Sense::hover());
+                crate::glyph::draw(ui, crate::glyph::Icon::Video, r.center(), 30., DIM);
+                ui.label(crate::text::dp_device_empty(lang));
+            });
+        }
+        for name in self.studio.cameras.clone() {
+            if menu_row(ui, crate::glyph::Icon::Video, &name, WHITE).clicked() {
+                let id = self.next;
+                self.next += 1;
+                self.sources.push(Source {
+                    matrix: None,
+                    id,
+                    name,
+                    camera: true,
+                    pages: None,
+                    size: [1280, 720],
+                    path: None,
+                    kind: Kind::Still,
+                    fps: Fps::default(),
+                    poster: None,
+                    length: 0.,
+                    audio: false,
+                    caption: String::new(),
+                });
+                self.order.push(id);
+                self.cue(id);
+                self.dialog = Dialog::None;
+            }
+        }
+    }
+
+    fn slide_settings(&mut self, ui: &mut Ui) {
+        let lang = crate::text::current();
+        panel_title(
+            ui,
+            crate::glyph::Icon::Pool,
+            crate::text::dp_slides(lang),
+            BLUE,
+        );
+        ui.label(crate::text::dp_slides_note(lang));
+        ui.small(crate::text::dp_slides_limits(lang));
+        ui.checkbox(
+            &mut self.jobs.legacy_office,
+            crate::text::tr(
+                "本次允许 Office / WPS 导入旧 PPT、PPS、DPS、DPT 和 ODP",
+                "Allow Office / WPS for legacy PPT, PPS, DPS, DPT and ODP this session",
+            ),
+        );
+        ui.separator();
+        section(
+            ui,
+            crate::text::tr("翻页与切换", "Navigation and switching"),
+        );
+        use crate::keys::Action;
+        let bindings = [Action::Take, Action::Cut, Action::Fade]
+            .map(|a| self.keys.hint(a))
+            .join(" / ");
+        for (a, b) in [
+            ("Page Up / Down", crate::text::dp_pgm_page(lang)),
+            ("Shift + Page Up / Down", crate::text::dp_pvw_page(lang)),
+            (
+                bindings.as_str(),
+                crate::text::tr("执行 / 切换 / 淡化", "GO / Cut / Fade"),
+            ),
+            ("F12", crate::text::ka_emergency(lang)),
+        ] {
+            ui.horizontal_wrapped(|ui| {
+                ui.add_sized(
+                    [192., 27.],
+                    Label::new(RichText::new(a).monospace().color(BLUE)),
+                );
+                ui.label(b);
+            });
+        }
+    }
+}
+
+pub(crate) fn settings_tabs(lang: crate::text::Lang) -> [(crate::glyph::Icon, &'static str); 8] {
+    use crate::{
+        glyph::Icon,
+        text::{self, tr},
+    };
+    [
+        (Icon::Screen, text::dp_screens(lang)),
+        (Icon::Video, text::dp_camera(lang)),
+        (Icon::Record, text::dp_record(lang)),
+        (Icon::Pool, text::dp_slides_keys(lang)),
+        (Icon::Clock, tr("性能", "Performance")),
+        (Icon::Speaker, tr("音频输出", "Audio output")),
+        (Icon::Grid, tr("舞台分区", "Stage layout")),
+        (Icon::Play, tr("素材播放", "Input playback")),
+    ]
 }
 #[test]
 fn physical_canvas() {
@@ -830,17 +932,17 @@ fn setting_for(query: &str) -> Option<usize> {
         return None;
     }
     [
-        "屏幕 显示器 分辨率 比例 解码 screen display resolution decode",
+        "屏幕 显示器 分辨率 比例 解码 画面与投屏 帧率 画幅 硬件 缩放 screen display picture resolution decode decoding aspect ratio gpu",
         "相机 摄像机 camera",
-        "推流 录制 直播 record stream",
-        "动画 翻页 幻灯片 快捷键 ppt office keys slides",
+        "推流 录制 直播 recording stream live rtmp",
+        "动画 翻页 放映操作 幻灯片 快捷键 ppt office wps html keys slides controls",
         "性能 卡顿 低配 卡 慢 lag performance fps",
-        "音频 声音 没声音 无声 音响 声卡 输出设备 hdmi wasapi audio speaker usb sound",
+        "音频输出 声音 没声音 无声 音响 声卡 输出设备 hdmi wasapi audio output speaker usb sound",
         "舞台 大屏 主屏 耳屏 分区 海报 三屏 led stage poster layout",
         "素材播放 记住位置 继续播放 从头开始 页码 进度 playback resume restart",
     ]
     .iter()
-    .position(|keys| keys.contains(&q))
+    .position(|keys| q.split_whitespace().all(|word| keys.contains(word)))
 }
 #[test]
 fn hall_settings_search() {
@@ -851,7 +953,12 @@ fn hall_settings_search() {
         ("没声音", 5),
         ("PPT", 3),
         ("从头开始", 7),
+        ("解码 硬件", 0),
+        ("audio HDMI", 5),
+        ("wps slides", 3),
     ] {
         assert_eq!(setting_for(keyword), Some(index));
     }
+    assert_eq!(setting_for("   "), None);
+    assert_eq!(setting_for("hdmi slides"), None);
 }

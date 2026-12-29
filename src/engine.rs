@@ -4,6 +4,7 @@ use crate::media::{self, Fps, Matrix, Policy};
 use crossbeam_channel::{Receiver, Sender, TryRecvError, bounded};
 use eframe::egui::{Color32, ColorImage, Context, TextureHandle, TextureId};
 use stage_gpu::{Device, Reader, VideoFrame};
+use std::sync::Arc;
 use std::{cell::RefCell, collections::HashMap, path::Path, thread};
 
 #[derive(Default)]
@@ -31,12 +32,37 @@ pub fn active() -> bool {
     LINK.with_borrow(|link| link.device.is_some())
 }
 
+/// Keep one CPU upload buffer per active RGB decoder. Never overwrite a
+/// texture delta still owned by egui or a frame held by another viewport.
+#[derive(Default)]
+pub struct Upload(Option<Arc<ColorImage>>);
+impl Upload {
+    fn prepare(&mut self, size: [usize; 2], rgb: &[u8]) -> Arc<ColorImage> {
+        if let Some(buffer) = self.0.as_mut()
+            && let Some(image) = Arc::get_mut(buffer)
+            && image.size == size
+        {
+            stage_gpu::expand_rgb(&mut image.pixels, rgb);
+            return buffer.clone();
+        }
+        let image = Arc::new(ColorImage::from_rgb(size, rgb));
+        self.0 = (image.pixels.len() <= 4096 * 2160).then(|| image.clone());
+        image
+    }
+}
+
 pub enum Frame {
     Gpu(VideoFrame),
     Rgb(media::Rgb),
 }
 impl Frame {
-    pub fn publish(self, ctx: &Context, slot: &mut Option<TextureHandle>, size: [usize; 2]) {
+    pub fn publish(
+        self,
+        ctx: &Context,
+        slot: &mut Option<TextureHandle>,
+        size: [usize; 2],
+        upload: &mut Upload,
+    ) {
         match self {
             Frame::Gpu(frame) => {
                 // No placeholder pixels are drawn. Native textures replace
@@ -47,11 +73,15 @@ impl Frame {
                 LINK.with_borrow_mut(|link| link.pending.insert(handle.id(), frame));
             }
             Frame::Rgb(rgb) => {
-                let image = ColorImage::from_rgb(size, &rgb);
+                let image = upload.prepare(size, &rgb);
                 if let Some(f) = slot {
                     f.set(image, eframe::egui::TextureOptions::LINEAR);
                 } else {
-                    *slot = Some(media::texture(ctx, image))
+                    *slot = Some(ctx.load_texture(
+                        "source",
+                        image,
+                        eframe::egui::TextureOptions::LINEAR,
+                    ))
                 }
             }
         }
@@ -194,6 +224,22 @@ impl Cadence {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn released_rgb_storage_is_reused_and_held_frames_remain_immutable() {
+        let mut upload = Upload::default();
+        let first = upload.prepare([1, 1], &[1, 2, 3]);
+        let second = upload.prepare([1, 1], &[4, 5, 6]);
+        assert_ne!(first.pixels.as_ptr(), second.pixels.as_ptr());
+        let saved = second.pixels.as_ptr();
+        drop(second);
+        let third = upload.prepare([1, 1], &[7, 8, 9]);
+        assert_eq!(saved, third.pixels.as_ptr());
+        assert_eq!(first.pixels[0], Color32::from_rgb(1, 2, 3));
+        assert_eq!(third.pixels[0], Color32::from_rgb(7, 8, 9));
+        drop(third);
+        let resized = upload.prepare([2, 1], &[7, 8, 9, 10, 11, 12]);
+        assert_eq!(resized.pixels[1], Color32::from_rgb(10, 11, 12));
+    }
     #[test]
     fn seek_discards_preroll_and_preserves_ntsc_phase() {
         let fps = Fps::new(30000, 1001);

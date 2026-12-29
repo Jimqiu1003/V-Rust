@@ -126,9 +126,9 @@ impl Console {
                         .add_enabled(
                             !text.trim().is_empty() && *text != original,
                             Button::new(if live {
-                                "更新播出字幕"
+                                crate::text::tr("更新播出字幕", "Update on air")
                             } else {
-                                "应用字幕"
+                                crate::text::tr("应用字幕", "Apply title")
                             }),
                         )
                         .clicked()

@@ -79,6 +79,7 @@ pub struct Deck {
     pub gpu_video: bool,
     requested: Option<Instant>,
     stream: Option<Stream>,
+    upload: crate::engine::Upload,
     base: f64,
     last: Option<Instant>,
     shown: i64,
@@ -329,7 +330,7 @@ impl Deck {
                     if std::mem::take(&mut self.pinned) {
                         self.frame = None;
                     }
-                    bytes.publish(ctx, &mut self.frame, self.frame_size);
+                    bytes.publish(ctx, &mut self.frame, self.frame_size, &mut self.upload);
                 }
             }
             if self.live || self.shown < 0 {
@@ -522,6 +523,7 @@ mod tests {
         let ctx = Context::default();
         let path = PathBuf::from(std::env::var_os("VRUST_EMBEDDED_VIDEO").unwrap());
         let p = media::probe(path.clone()).unwrap();
+        println!("Video {:?} {} {:?}", p.size, p.fps.ffmpeg(), p.matrix);
         assert_eq!(p.kind, Kind::Clip);
         assert!(p.audio && p.length > 1.);
         let audio = std::thread::spawn(move || {
@@ -542,15 +544,58 @@ mod tests {
         clip.length = p.length;
         clip.path = Some(p.path);
         clip.matrix = p.matrix;
+        let mut monitor = std::env::var_os("VRUST_TEST_NATIVE").map(|_| {
+            let renderer = stage_gpu::Renderer::new().unwrap();
+            let gpu = renderer.device();
+            println!("Adapter: {}", gpu.name().unwrap());
+            let surface = stage_gpu::Surface::offscreen(&gpu, p.size.map(|n| n as u32)).unwrap();
+            (renderer, surface, crate::engine::Connection::install(gpu))
+        });
         let mut deck = Deck::cue(&clip, 0., true, false);
         let start = Instant::now();
         let mut next = 0.;
-        let mut last = 0;
+        let mut native = 0;
+        let mut worst_lag = 0;
+        let captures = std::env::var_os("VRUST_VIDEO_FRAMES").map(PathBuf::from);
+        let mut capture_count = 0;
         loop {
             let mut tick = Tick::Idle;
+            let before = deck.submitted;
             let output = ctx.run(Default::default(), |ctx| tick = deck.tick(ctx, p.length));
+            if let Some((renderer, surface, connection)) = monitor.as_mut() {
+                for (id, delta) in &output.textures_delta.set {
+                    renderer.upload(*id, delta).unwrap();
+                }
+                for (id, frame) in connection.drain() {
+                    renderer.bind_video(id, frame).unwrap();
+                    native += 1;
+                }
+                if deck.submitted != before {
+                    use eframe::egui::{
+                        ClippedPrimitive, Color32, Rect,
+                        epaint::{Mesh, Primitive},
+                        pos2,
+                    };
+                    let rect =
+                        Rect::from_min_max(pos2(0., 0.), pos2(p.size[0] as f32, p.size[1] as f32));
+                    let uv = Rect::from_min_max(pos2(0., 0.), pos2(1., 1.));
+                    let mut mesh = Mesh::with_texture(deck.frame.as_ref().unwrap().id());
+                    mesh.add_rect_with_uv(rect, uv, Color32::WHITE);
+                    let quad = ClippedPrimitive {
+                        clip_rect: rect,
+                        primitive: Primitive::Mesh(mesh),
+                    };
+                    assert!(renderer.draw(surface, 1., vec![quad], false).unwrap());
+                }
+                for id in &output.textures_delta.free {
+                    renderer.free(*id);
+                }
+            }
+            if deck.ready() {
+                worst_lag = worst_lag.max(due_frame(deck.pos, p.fps.as_f64()) + 1 - deck.decoded());
+            }
             assert_ne!(tick, Tick::Failed);
-            if deck.pos >= next && deck.submitted > last {
+            if deck.pos >= next && deck.submitted != before {
                 println!(
                     "pos {:.3} submitted {} dropped {} decoded {}",
                     deck.pos,
@@ -558,26 +603,39 @@ mod tests {
                     deck.dropped,
                     deck.decoded()
                 );
-                if let Some(dir) = std::env::var_os("VRUST_VIDEO_FRAMES") {
-                    for (_, delta) in &output.textures_delta.set {
-                        let eframe::egui::ImageData::Color(img) = &delta.image else {
-                            continue;
-                        };
-                        if img.size == deck.frame_size {
-                            let rgb = image::RgbImage::from_fn(480, 270, |x, y| {
-                                let c = img[(
-                                    x as usize * img.width() / 480,
-                                    y as usize * img.height() / 270,
-                                )];
-                                image::Rgb([c.r(), c.g(), c.b()])
-                            });
-                            rgb.save(PathBuf::from(&dir).join(format!("{:03}.png", next as u32)))
-                                .unwrap();
-                        }
-                    }
+                if let Some(dir) = &captures {
+                    let readback;
+                    let img = if let Some((_, surface, _)) = monitor.as_mut() {
+                        readback = surface.read().unwrap();
+                        &readback
+                    } else {
+                        output
+                            .textures_delta
+                            .set
+                            .iter()
+                            .find_map(|(id, delta)| match &delta.image {
+                                eframe::egui::ImageData::Color(img)
+                                    if *id == deck.frame.as_ref().unwrap().id() =>
+                                {
+                                    Some(img.as_ref())
+                                }
+                                _ => None,
+                            })
+                            .expect("missing uploaded video image")
+                    };
+                    assert_eq!(img.size, deck.frame_size);
+                    let rgb = image::RgbImage::from_fn(480, 270, |x, y| {
+                        let c = img[(
+                            x as usize * img.width() / 480,
+                            y as usize * img.height() / 270,
+                        )];
+                        image::Rgb([c.r(), c.g(), c.b()])
+                    });
+                    rgb.save(dir.join(format!("{:03}.png", next as u32)))
+                        .unwrap();
+                    capture_count += 1;
                 }
                 next += 15.;
-                last = deck.submitted;
             }
             if tick == Tick::End {
                 break;
@@ -586,6 +644,10 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(4));
         }
         let (duration, peak) = audio.join().unwrap();
+        println!("Native frames {native}, max lag {worst_lag} frames, captures {capture_count}");
+        if captures.is_some() {
+            assert_eq!(capture_count, (p.length / 15.).ceil() as usize);
+        }
         println!(
             "elapsed {:?} video {} audio {} peak {} submitted {} dropped {} decoded {}",
             start.elapsed(),

@@ -11,12 +11,29 @@ pub fn menu_layout(ui: &mut Ui, width: f32) {
 }
 
 pub fn menu_row(ui: &mut Ui, icon: Icon, label: &str, tint: Color32) -> Response {
+    menu_choice(ui, icon, label, tint, false)
+}
+
+pub fn menu_choice(
+    ui: &mut Ui,
+    icon: Icon,
+    label: &str,
+    tint: Color32,
+    selected: bool,
+) -> Response {
     let (title, key) = label.split_once("    ").unwrap_or((label, ""));
+    // Reserve a real gutter for the glyph, independent of the font's space width.
+    let padding = ui.spacing().button_padding.x;
+    ui.spacing_mut().button_padding.x = 29.;
     let r = ui.add(
-        Button::new(RichText::new(format!("      {title}")).color(tint))
+        Button::new(RichText::new(title).color(tint))
+            .selected(selected)
+            .corner_radius(RADIUS)
             .min_size(vec2(ui.available_width(), 31.))
+            .truncate()
             .shortcut_text(RichText::new(key).monospace().size(11.).color(DIM)),
     );
+    ui.spacing_mut().button_padding.x = padding;
     let color = if !ui.is_enabled() {
         MID
     } else if tint != WHITE {

@@ -1070,6 +1070,79 @@ mod tests {
     }
 
     #[test]
+    fn drawingml_stops_corners_soft_edges_and_ordered_alpha() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("drawing.pptx");
+        std::fs::write(
+            &path,
+            include_bytes!("../tests/fixtures/drawing-motion.zip"),
+        )
+        .unwrap();
+        let pages = media::probe(path).unwrap().pages.unwrap();
+        pages.wait_render().unwrap();
+        let img = pages.read(0).unwrap();
+        assert_eq!(img.size, [1600, 900]);
+        assert_eq!(img[(102, 102)], Color32::RED); // explicit adj=0
+        assert_eq!(img[(170, 200)], Color32::RED); // 25% stop
+        assert!(img[(300, 200)].r().abs_diff(127) <= 2);
+        assert_eq!(img[(430, 200)], Color32::BLUE); // 75% stop
+        assert_eq!(img[(603, 103)], Color32::WHITE);
+        assert_eq!(img[(650, 103)], Color32::BLUE);
+        let gray = img[(1000, 200)];
+        assert!((126..=129).contains(&gray.r()) && gray.r() == gray.b());
+        assert_eq!(img[(1195, 200)], Color32::WHITE);
+        assert!(img[(1202, 200)].r() > img[(1220, 200)].r());
+        assert!(img[(1220, 200)].r() > img[(1260, 200)].r());
+        assert_eq!(img[(1260, 200)], Color32::BLACK);
+        assert_eq!(img[(320, 500)], Color32::BLACK);
+        assert!(img[(200, 610)].g() < img[(200, 725)].g());
+        assert!(img[(200, 725)].g() < 255);
+    }
+
+    #[test]
+    fn behavior_timing_relative_path_and_exit_survive_export() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("motion.pptx");
+        std::fs::write(
+            &path,
+            include_bytes!("../tests/fixtures/drawing-motion.zip"),
+        )
+        .unwrap();
+        let pages = media::probe(path).unwrap().pages.unwrap();
+        pages.wait_render().unwrap();
+        let scene = |i| pages.scene(1, i, [1600, 900]).unwrap();
+        assert_eq!(pages.steps.of(1), 4);
+        assert_eq!(pages.effects[1][1].spokes, 4);
+        let wheel = scene(1);
+        assert_eq!(wheel.duration, 500);
+        let mid = wheel.sample(250.);
+        assert!((6900..7500).contains(&mid.pixels.iter().filter(|&&c| c == Color32::RED).count()));
+        let movement = scene(2);
+        assert_eq!(movement.duration, 1100);
+        for (ms, x) in [
+            (0., 100),
+            (100., 100),
+            (350., 150),
+            (600., 300),
+            (850., 450),
+            (1100., 500),
+        ] {
+            let img = movement.sample(ms);
+            assert_eq!(img[(x - 3, 150)], Color32::WHITE, "time {ms}");
+            assert_eq!(img[(x + 3, 150)], Color32::RED, "time {ms}");
+        }
+        assert_eq!(pages.read_step(1, 2).unwrap()[(555, 150)], Color32::RED);
+        let exit = scene(3);
+        assert_eq!(exit.duration, 850);
+        assert_eq!(exit.sample(49.)[(555, 150)], Color32::RED);
+        let mid = exit.sample(450.)[(555, 150)];
+        assert_eq!(mid.r(), 255);
+        assert!(mid.g().abs_diff(170) <= 1);
+        assert_eq!(exit.sample(850.)[(555, 150)], Color32::WHITE);
+        assert_eq!(pages.read_step(1, 3).unwrap()[(555, 150)], Color32::WHITE);
+    }
+
+    #[test]
     fn strict_percent_and_integer_scale_render_identically() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("percent.pptx");

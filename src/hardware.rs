@@ -44,7 +44,10 @@ pub fn cores() -> usize {
 /// three threads pushes the paint loop onto the slow cores. Pure big-core hosts
 /// past sixteen threads are the only ones with threads to spare.
 pub fn decoder_threads() -> usize {
-    budget(cores()).0
+    decode_budget(cores())
+}
+pub fn decode_budget(cores: usize) -> usize {
+    budget(cores).0
 }
 
 /// x264 threads. ultrafast with sliced threads stops gaining past a handful of

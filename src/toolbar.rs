@@ -21,152 +21,7 @@ impl Console {
             |ui| {
                 ui.visuals_mut().widgets.inactive.weak_bg_fill = Color32::TRANSPARENT;
                 ui.spacing_mut().item_spacing.x = 2.;
-                ui.horizontal(|ui| {
-                    let lang = self.prefs.lang;
-                    let menus = [
-                        crate::text::menu_file(lang),
-                        crate::text::menu_edit(lang),
-                        crate::text::menu_input(lang),
-                        crate::text::menu_output(lang),
-                        crate::text::menu_view(lang),
-                        crate::text::menu_help(lang),
-                    ];
-                    for (i, menu) in menus.iter().enumerate() {
-                        ui.menu_button(*menu, |ui| {
-                            let entries: Vec<&str> = match i {
-                                0 => vec![
-                                    crate::text::menu_new(lang),
-                                    crate::text::menu_open(lang),
-                                    crate::text::menu_save_as(lang),
-                                    crate::text::menu_settings(lang),
-                                    crate::text::menu_exit(lang),
-                                ],
-                                1 => vec![
-                                    crate::text::menu_prev(lang),
-                                    crate::text::menu_next(lang),
-                                    crate::text::menu_input_props(lang),
-                                ],
-                                2 => vec![
-                                    crate::text::menu_add_media(lang),
-                                    crate::text::menu_add_title(lang),
-                                    crate::text::menu_camera(lang),
-                                ],
-                                3 => vec![
-                                    crate::text::menu_screens(lang),
-                                    crate::text::menu_record(lang),
-                                    crate::text::menu_show_output(lang),
-                                    crate::text::tr("PPT 捕获合成 / 停止", "PPT capture / stop"),
-                                    crate::text::tr("Office 直出 / 停止", "Office direct / stop"),
-                                ],
-                                4 => vec![
-                                    crate::text::menu_max_preview(lang),
-                                    crate::text::menu_max_program(lang),
-                                    crate::text::menu_restore_view(lang),
-                                    crate::text::menu_reset_ws(lang),
-                                    crate::text::tr("专业工作区", "Studio"),
-                                    crate::text::tr("活动工作区", "Event"),
-                                    crate::text::tr("紧凑工作区", "Compact"),
-                                    crate::text::tr("彩排检查", "Preflight"),
-                                    if !self.sources.iter().any(|s| s.id < 5) {
-                                        crate::text::menu_show_builtin(lang)
-                                    } else {
-                                        crate::text::menu_hide_builtin(lang)
-                                    },
-                                ],
-                                _ => vec![
-                                    crate::text::menu_keys(lang),
-                                    crate::text::menu_slide_help(lang),
-                                    crate::text::menu_import_log(lang),
-                                ],
-                            };
-                            menu_layout(ui, [228., 206., 232., 254., 238., 200.][i]);
-                            let icons: &[_] = match i {
-                                0 => &[Still, Folder, Save, Sliders, Close],
-                                1 => &[Left, Right, Sliders],
-                                2 => &[Import, Title, Video],
-                                3 => &[Screen, Record, Output, Pool, Start],
-                                4 => &[Screen, Output, Grid, Loop, Mixer, Pool, List, Alert, Still],
-                                _ => &[Keyboard, Play, List],
-                            };
-                            for (j, text) in entries.iter().enumerate() {
-                                if matches!(
-                                    (i, j),
-                                    (0, 3 | 4) | (1, 2) | (2, 2) | (3, 2 | 3) | (4, 3 | 7) | (5, 2)
-                                ) {
-                                    ui.separator();
-                                }
-                                if let Some(title) = match (i, j) {
-                                    (3, 3) => Some(crate::text::tr("演示文稿", "Presentation")),
-                                    (4, 3) => Some(crate::text::tr("工作区", "Workspace")),
-                                    _ => None,
-                                } {
-                                    section(ui, title);
-                                }
-                                let tint = match (i, j) {
-                                    (0, 4) => RED,
-                                    (3, 4) => WARN,
-                                    _ => WHITE,
-                                };
-                                if menu_row(ui, icons[j], text, tint).clicked() {
-                                    ui.close_menu();
-                                    match (i, j) {
-                                        (0, 0) => self.dialog = Dialog::New,
-                                        (0, 1) => self.request_open(ui.ctx()),
-                                        (0, 2) => self.save(ui.ctx()),
-                                        (0, 4) => self.dialog = Dialog::Exit,
-                                        (1, 0) => self.step(-1),
-                                        (1, 1) => self.step(1),
-                                        (1, 2) => {
-                                            self.controls.focus = Some(self.bus.preview);
-                                            self.workspace.inspect = true;
-                                        }
-                                        (2, 0) => self.jobs.pick(ui.ctx()),
-                                        (2, 1) => self.dialog = Dialog::Title,
-                                        (3, 2) => {
-                                            if !self.output {
-                                                self.open_display(None);
-                                            }
-                                        }
-                                        (3, 3 | 4) => {
-                                            if self.slides.is_some() {
-                                                self.stop_office();
-                                            } else if !self.bus.locked() {
-                                                self.dialog = if j == 3 {
-                                                    Dialog::OfficeCapture
-                                                } else {
-                                                    Dialog::Office
-                                                };
-                                            }
-                                        }
-                                        (4, 4..=6) => self.preset(j - 4),
-                                        (4, 7) => self.preflight(ui.ctx()),
-                                        (4, 8) => {
-                                            self.toggle_plates();
-                                        }
-                                        (4, 0) | (4, 1) => self.zoomed = Some(j),
-                                        (4, 2) => self.zoomed = None,
-                                        (4, 3) => {
-                                            self.zoomed = None;
-                                            self.workspace = Default::default();
-                                        }
-                                        (5, 1) => self.dialog = Dialog::SlideHelp,
-                                        (5, 0) => self.dialog = Dialog::Help,
-                                        (5, 2) => self.dialog = Dialog::Errors,
-                                        _ => {
-                                            self.studio.tab = match (i, j) {
-                                                (2, 2) => 1,
-                                                (3, 1) => 2,
-
-                                                _ => 0,
-                                            };
-                                            self.dialog = Dialog::Settings;
-                                        }
-                                    }
-                                }
-                            }
-                        });
-                    }
-                });
+                ui.horizontal(|ui| self.menu_bar(ui));
             },
         );
         let y = 35.;
@@ -293,9 +148,9 @@ impl Console {
             },
             Align2::CENTER_CENTER,
         );
-        let x = w - if compact { 243. } else { 273. };
-        let size = if compact { 64. } else { 74. };
-        let width = 116.;
+        let x = w - if compact { 262. } else { 280. };
+        let size = if compact { 74. } else { 82. };
+        let width = 140.;
         let ox = x - width - 14.;
         if self.output {
             fill(
@@ -348,89 +203,100 @@ impl Console {
             );
         }
         popup_below_widget(ui, id, &menu, PopupCloseBehavior::CloseOnClick, |ui| {
-            ui.set_min_width(170.);
+            use crate::text::{self, tr};
+            let lang = self.prefs.lang;
+            menu_layout(ui, 246.);
             let free = self.studio.session.is_none();
-            for (pv, name) in [
-                (false, crate::text::out_pgm(self.prefs.lang)),
-                (true, crate::text::out_pvw(self.prefs.lang)),
-            ] {
-                if ui
-                    .add_enabled(
-                        free,
-                        SelectableLabel::new(self.controls.preview_out == pv, name),
+            section(ui, tr("输出内容", "Feed"));
+            ui.add_enabled_ui(free, |ui| {
+                for (pv, icon, name) in [
+                    (false, Output, text::out_pgm(lang)),
+                    (true, Screen, text::out_pvw(lang)),
+                ] {
+                    if menu_choice(
+                        ui,
+                        icon,
+                        name,
+                        if pv { GREEN } else { WHITE },
+                        self.controls.preview_out == pv,
                     )
                     .clicked()
-                {
-                    self.controls.preview_out = pv;
-                    if !self.output {
-                        self.open_display(None);
+                    {
+                        self.controls.preview_out = pv;
+                        if !self.output {
+                            self.open_display(None);
+                        }
                     }
                 }
-            }
-            ui.separator();
-            if ui
-                .add_enabled(
-                    free,
-                    Button::new(if self.full {
-                        crate::text::out_exit_full(self.prefs.lang)
-                    } else {
-                        crate::text::out_full(self.prefs.lang)
-                    }),
-                )
-                .clicked()
-            {
-                if !self.output {
-                    self.open_display(None);
+                ui.separator();
+                let full = if self.full {
+                    text::out_exit_full(lang)
                 } else {
-                    self.full = !self.full;
+                    text::out_full(lang)
+                };
+                if menu_row(ui, Grid, full, WHITE).clicked() {
+                    if !self.output {
+                        self.open_display(None);
+                    } else {
+                        self.full = !self.full;
+                    }
                 }
-            }
-            if ui
-                .add_enabled(free, Button::new(crate::text::out_refresh(self.prefs.lang)))
-                .clicked()
-            {
-                self.note = crate::text::out_scanning(self.prefs.lang).into();
-                self.jobs.run(ui.ctx(), || {
-                    Some(crate::project::Event::Screens(
-                        crate::display::scan_screens(),
-                    ))
-                });
-            }
-            let mut chosen_screen = None;
-            let control = stage_window::control(self.control_hwnd);
-            for (index, screen) in self.studio.screens.iter().enumerate() {
-                if ui
-                    .add_enabled(
-                        free && screen.external(control),
-                        Button::new(crate::text::display_row(
-                            self.prefs.lang,
-                            index + 1,
-                            screen.width(),
-                            screen.height(),
-                        )),
-                    )
-                    .clicked()
-                {
-                    chosen_screen = Some(*screen);
+                if menu_row(ui, Loop, text::out_refresh(lang), WHITE).clicked() {
+                    self.note = text::out_scanning(lang).into();
+                    self.jobs.run(ui.ctx(), || {
+                        Some(crate::project::Event::Screens(
+                            crate::display::scan_screens(),
+                        ))
+                    });
                 }
-            }
-            if let Some(bounds) = chosen_screen {
-                self.open_display(Some(bounds));
-            }
-            if ui
-                .button(crate::text::out_picture(self.prefs.lang))
-                .clicked()
-            {
+                let mut chosen = None;
+                let control = stage_window::control(self.control_hwnd);
+                if !self.studio.screens.is_empty() {
+                    ScrollArea::vertical()
+                        .id_salt("screen_list")
+                        .max_height(96.)
+                        .show(ui, |ui| {
+                            for (index, screen) in self.studio.screens.iter().enumerate() {
+                                let label = text::display_row(
+                                    lang,
+                                    index + 1,
+                                    screen.width(),
+                                    screen.height(),
+                                );
+                                if ui
+                                    .add_enabled_ui(screen.external(control), |ui| {
+                                        menu_choice(
+                                            ui,
+                                            Screen,
+                                            &label,
+                                            WHITE,
+                                            self.output_target.as_ref() == Some(screen),
+                                        )
+                                    })
+                                    .inner
+                                    .clicked()
+                                {
+                                    chosen = Some(*screen);
+                                }
+                            }
+                        });
+                }
+                if let Some(bounds) = chosen {
+                    self.open_display(Some(bounds));
+                }
+            });
+            ui.separator();
+            if menu_row(ui, Sliders, text::out_picture(lang), WHITE).clicked() {
                 self.studio.tab = 0;
                 self.dialog = Dialog::Settings;
             }
-            if ui
-                .button(if self.identify {
-                    crate::text::out_confirm(self.prefs.lang)
-                } else {
-                    crate::text::out_identify(self.prefs.lang)
-                })
-                .on_hover_text(crate::text::out_identify_hint(self.prefs.lang))
+            let identity = if self.identify {
+                text::out_confirm(lang)
+            } else {
+                text::out_identify(lang)
+            };
+            if menu_row(ui, Alert, identity, WARN)
+                .on_hover_text(text::out_identify_hint(lang))
                 .clicked()
             {
                 if !self.output && !self.open_display(None) {
@@ -439,7 +305,7 @@ impl Console {
                 if self.identify {
                     self.identify = false;
                     self.armed = true;
-                    self.note = crate::text::out_armed(self.prefs.lang).into();
+                    self.note = text::out_armed(lang).into();
                 } else {
                     self.identify = true;
                     self.armed = false;

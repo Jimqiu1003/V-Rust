@@ -129,15 +129,21 @@ partial class Presentation {
             if(key.Length!=6 || !Int32.TryParse(key,System.Globalization.NumberStyles.HexNumber,null,out v)) return fallback;
             col=Color.FromArgb(255,Color.FromArgb(v));
         }
+        // DrawingML color transforms are ordered. Some WPS drawings contain
+        // two alpha elements in clrTo (opaque followed by transparent).
+        double opacity=col.A;
         foreach(var transform in c.Elements()){
             double v=Num(transform,"val")/100000.0;
+            if(transform.Name==A+"alpha"){opacity=ByteValue(255*v);continue;}
+            if(transform.Name==A+"alphaMod"){opacity=ByteValue(opacity*v);continue;}
+            if(transform.Name==A+"alphaOff"){opacity=ByteValue(opacity+255*v);continue;}
             if(transform.Name==A+"lumMod"){col=Lightness(col,v,0);continue;}
             if(transform.Name==A+"lumOff"){col=Lightness(col,1,v);continue;}
             if(transform.Name!=A+"shade" && transform.Name!=A+"tint")continue;
             Func<byte,int> apply=b=>Math.Max(0,Math.Min(255,(int)Math.Round(b*v+(transform.Name==A+"tint"?255*(1-v):0))));
             col=Color.FromArgb(apply(col.R),apply(col.G),apply(col.B));
         }
-        return Color.FromArgb(Math.Min(255,Math.Max(0,(int)(Num(c.Element(A+"alpha"),"val",100000)*0.00255+0.5))),col);
+        return Color.FromArgb(ByteValue(opacity),col);
     }
     // WIC downsamples large assets before handing the raster to GDI+.
     static Bitmap lastLarge;
@@ -200,7 +206,8 @@ partial class Presentation {
                         if(change!=null){
                             var from=Paint(change.Element(A+"clrFrom"),Color.White);
                             var to=Paint(change.Element(A+"clrTo"),Color.Transparent);
-                            attrs.SetRemapTable(new[]{new ColorMap{OldColor=from,NewColor=to}});
+                            if(from.A==255 && to.A==0) attrs.SetColorKey(from,from);
+                            else attrs.SetRemapTable(new[]{new ColorMap{OldColor=from,NewColor=to}});
                         }
                         var alpha=shape.Descendants(A+"alphaModFix").FirstOrDefault();
                         var lum=shape.Descendants(A+"lum").FirstOrDefault();
@@ -293,6 +300,14 @@ partial class Presentation {
         }
         return path.PointCount>0;
     }
+    static float Adjustment(XElement props,RectangleF box,string name,int fallback){
+        var geometry=Child(props,A+"prstGeom");
+        var guide=geometry==null ? null : geometry.Descendants(A+"gd").FirstOrDefault(n=>Attr(n,"name")==name);
+        string formula=Attr(guide,"fmla").Trim();
+        int amount=formula.StartsWith("val ",StringComparison.Ordinal)
+            ? DrawingNumber(formula.Substring(4).Trim(),fallback) : fallback;
+        return Math.Min(box.Width,box.Height)*Math.Max(0,Math.Min(50000,amount))/100000f;
+    }
     static GraphicsPath Outline(XElement props,RectangleF box){
         var path=new GraphicsPath();
         var geometry=Child(Child(props,A+"custGeom"),A+"pathLst");
@@ -305,11 +320,19 @@ partial class Presentation {
         if(geom=="ellipse") path.AddEllipse(box);
         else if(geom=="triangle") path.AddPolygon(new[]{new PointF(cx,y),new PointF(r,b),new PointF(x,b)});
         else if(geom=="diamond") path.AddPolygon(new[]{new PointF(cx,y),new PointF(r,cy),new PointF(cx,b),new PointF(x,cy)});
+        else if(geom=="snip2DiagRect"){
+            float s=Adjustment(props,box,"adj1",16667),t=Adjustment(props,box,"adj2",0);
+            path.AddPolygon(new[]{new PointF(x+s,y),new PointF(r-t,y),new PointF(r,y+t),new PointF(r,b-s),
+                                   new PointF(r-s,b),new PointF(x+t,b),new PointF(x,b-t),new PointF(x,y+s)});
+        }
         else if(geom=="roundRect"){
-            float size=Math.Min(box.Width,box.Height)/3;
-            path.AddArc(x,y,size,size,180,90); path.AddArc(r-size,y,size,size,270,90);
-            path.AddArc(r-size,b-size,size,size,0,90); path.AddArc(x,b-size,size,size,90,90);
-            path.CloseFigure();
+            float size=2*Adjustment(props,box,"adj",16667);
+            if(size<0.01f)path.AddRectangle(box);
+            else {
+                path.AddArc(x,y,size,size,180,90); path.AddArc(r-size,y,size,size,270,90);
+                path.AddArc(r-size,b-size,size,size,0,90); path.AddArc(x,b-size,size,size,90,90);
+                path.CloseFigure();
+            }
         }else path.AddRectangle(box);
         return path;
     }
@@ -319,11 +342,40 @@ partial class Presentation {
             var stops=gradient.Descendants(A+"gs").OrderBy(s=>Num(s,"pos")).ToArray();
             if(stops.Length>=2){
                 var angle=Num(gradient.Element(A+"lin"),"ang")/60000f;
-                var brush=new LinearGradientBrush(area,Paint(stops.First(),fallback),Paint(stops.Last(),fallback),angle);
-                var positions=stops.Select(s=>Num(s,"pos")/100000f).ToArray();
-                if(positions[0]==0 && positions.Last()==1 && positions.Skip(1).Select((v,i)=>v>positions[i]).All(ok=>ok)){
-                    brush.InterpolationColors=new ColorBlend {Colors=stops.Select(s=>Paint(s,fallback)).ToArray(),Positions=positions};
+                // GDI+ needs explicit endpoints. Extend the first and last
+                // colors to the edges instead of stretching the authored ramp.
+                var positions=new List<float>();
+                var colors=new List<Color>();
+                foreach(var stop in stops){
+                    float pos=Math.Min(100000,Math.Max(0,Num(stop,"pos")))/100000f;
+                    Color color=Paint(stop,fallback);
+                    if(positions.Count>0 && positions.Last()==pos){
+                        // Coincident stops encode a sharp boundary.
+                        if(pos>0 && (positions.Count==1 || positions[positions.Count-2]<pos-0.000005f))
+                            positions[positions.Count-1]=pos-0.000005f;
+                        else {colors[colors.Count-1]=color;continue;}
+                    }
+                    positions.Add(pos); colors.Add(color);
                 }
+                if(positions[0]>0){positions.Insert(0,0); colors.Insert(0,colors[0]);}
+                if(positions.Last()<1){positions.Add(1); colors.Add(colors.Last());}
+                var radial=gradient.Element(A+"path");
+                if(radial!=null && (Attr(radial,"path")=="circle" || Attr(Child(props,A+"prstGeom"),"prst")=="ellipse")){
+                    using(var path=new GraphicsPath()){
+                        path.AddEllipse(area);
+                        var fade=new PathGradientBrush(path);
+                        // DrawingML measures outwards from the focus, GDI+ from the perimeter.
+                        var focus=radial.Element(A+"fillToRect");
+                        fade.CenterPoint=new PointF(area.Left+area.Width*(1+(Num(focus,"l")-Num(focus,"r"))/100000f)*0.5f,
+                                                    area.Top+area.Height*(1+(Num(focus,"t")-Num(focus,"b"))/100000f)*0.5f);
+                        colors.Reverse();positions.Reverse();
+                        fade.InterpolationColors=new ColorBlend {Colors=colors.ToArray(),Positions=positions.Select(v=>1-v).ToArray()};
+                        return fade;
+                    }
+                }
+                var brush=new LinearGradientBrush(area,colors.First(),colors.Last(),angle,
+                    Num(gradient.Element(A+"lin"),"scaled")==1);
+                brush.InterpolationColors=new ColorBlend {Colors=colors.ToArray(),Positions=positions.ToArray()};
                 return brush;
             }
         }
@@ -371,7 +423,38 @@ partial class Presentation {
             }
         }
     }
-    static void CompositeEffects(Graphics g,Bitmap image,int x,int y,XElement shadow,XElement mirror){
+    // Measure the inward distance from transparent pixels in two linear passes.
+    // A soft edge feathers the original alpha without leaking the fill outside.
+    static void Feather(byte[] rgba,byte[] mask,int w,int h,int radius){
+        int limit=radius*3;
+        var dist=new ushort[mask.Length];
+        for(int i=0;i<mask.Length;i++){
+            if(mask[i]==0)continue;
+            int d=limit;
+            if(i%w!=0)d=Math.Min(d,dist[i-1]+3);
+            if(i>=w){
+                d=Math.Min(d,dist[i-w]+3);
+                if(i%w!=0)d=Math.Min(d,dist[i-w-1]+4);
+                if(i%w!=w-1)d=Math.Min(d,dist[i-w+1]+4);
+            }
+            dist[i]=(ushort)d;
+        }
+        for(int i=mask.Length-1;i>=0;i--){
+            if(mask[i]==0)continue;
+            int d=dist[i];
+            if(i%w!=w-1)d=Math.Min(d,dist[i+1]+3);
+            if(i<mask.Length-w){
+                d=Math.Min(d,dist[i+w]+3);
+                if(i%w!=0)d=Math.Min(d,dist[i+w-1]+4);
+                if(i%w!=w-1)d=Math.Min(d,dist[i+w+1]+4);
+            }
+            dist[i]=(ushort)d;
+            if(d>=limit)continue;
+            float t=(d-1.5f)/limit;
+            mask[i]=rgba[4*i+3]=(byte)ByteValue(mask[i]*t*t*(3-2*t));
+        }
+    }
+    static void CompositeEffects(Graphics g,Bitmap image,int x,int y,XElement shadow,XElement mirror,int feather){
         int w=image.Width,h=image.Height;
         var bounds=new Rectangle(0,0,w,h);
         byte[] rgba=new byte[w*h*4];
@@ -385,23 +468,51 @@ partial class Presentation {
             if(mask[i]>0){top=Math.Min(top,i/w);bottom=i/w;}
         }
         if(bottom<top)return;
+        if(feather>0){
+            Feather(rgba,mask,w,h,feather);
+            WritePixels(image,bounds,rgba);
+        }
         g.ResetTransform();
+        if(shadow==null && mirror==null){g.DrawImageUnscaled(image,x,y);return;}
         using(var effect=new Bitmap(w,h,PixelFormat.Format32bppArgb)){
             var buffer=new byte[rgba.Length];
             if(mirror!=null){
                 float from=Num(mirror,"stA",100000)/100000f,to=Num(mirror,"endA")/100000f;
                 float start=Num(mirror,"stPos")/100000f,stop=Num(mirror,"endPos",100000)/100000f;
-                int gap=(int)Math.Round(Num(mirror,"dist")*scale);
+                double direction=Num(mirror,"dir",5400000)*Math.PI/10800000;
+                double distance=Num(mirror,"dist")*scale;
+                int gap=(int)Math.Round(distance*Math.Sin(direction));
+                int shift=(int)Math.Round(distance*Math.Cos(direction));
+                // Leave room above the reflected image to blur its leading edge.
+                int blur=Math.Min(32,(int)Math.Round(Math.Max(0,Num(mirror,"blurRad")*scale)*0.6));
+                int pad=Math.Min(blur,h-1-(bottom-top));
                 for(int row=0;row<=bottom-top;row++){
                     float pct=row/(float)(bottom-top+1);
                     if(pct>stop)break;
                     float alpha=from+(to-from)*Math.Max(0,pct-start)/Math.Max(0.00001f,stop-start);
                     int source=(bottom-row)*w*4;
-                    Buffer.BlockCopy(rgba,source,buffer,row*w*4,w*4);
-                    for(int j=0;j<w;j++)buffer[(row*w+j)*4+3]=(byte)ByteValue(rgba[source+j*4+3]*alpha);
+                    int target=(row+pad)*w*4;
+                    Buffer.BlockCopy(rgba,source,buffer,target,w*4);
+                    for(int j=0;j<w;j++)buffer[target+j*4+3]=(byte)ByteValue(rgba[source+j*4+3]*alpha);
+                }
+                if(blur>0){
+                    // Filter premultiplied components to avoid dark/colored halos.
+                    var channel=new byte[w*h];var tmp=new byte[w*h];
+                    for(int c=0;c<4;c++){
+                        for(int i=0;i<channel.Length;i++)
+                            channel[i]=c==3?buffer[4*i+3]:(byte)((buffer[4*i+c]*buffer[4*i+3]+127)/255);
+                        BlurAlpha(channel,tmp,w,h,blur,true);
+                        BlurAlpha(tmp,channel,w,h,blur,false);
+                        for(int i=0;i<channel.Length;i++)buffer[4*i+c]=channel[i];
+                    }
+                    for(int i=0;i<buffer.Length;i+=4){
+                        int a=buffer[i+3];
+                        if(a>0 && a<255)for(int c=0;c<3;c++)
+                            buffer[i+c]=(byte)Math.Min(255,(buffer[i+c]*255+a/2)/a);
+                    }
                 }
                 WritePixels(effect,bounds,buffer);
-                g.DrawImage(effect,new Rectangle(x,y+bottom+1+gap,w,h),bounds,GraphicsUnit.Pixel);
+                g.DrawImageUnscaled(effect,x+shift,y+bottom+1+gap-pad);
             }
             if(shadow!=null){
                 double angle=Num(shadow,"dir")*Math.PI/10800000;
@@ -435,20 +546,24 @@ partial class Presentation {
         if(props==null)return false;
         var shadow=shape.Descendants(A+"outerShdw").FirstOrDefault();
         var mirror=shape.Descendants(A+"reflection").FirstOrDefault();
-        if(shadow==null && mirror==null)return false;
+        int feather=Math.Min(256,(int)Math.Round(Math.Max(0,Num(Child(Child(props,A+"effectLst"),A+"softEdge"),"rad")*scale)));
+        if(shadow==null && mirror==null && feather==0)return false;
         var xf=props.Element(A+"xfrm");
         var off=Child(xf,A+"off");var ext=Child(xf,A+"ext");
-        if(off==null || ext==null || Num(xf,"rot")!=0)return false;
-        var corners=new[]{new PointF(Num(off,"x")*scale,Num(off,"y")*scale),
-            new PointF((Num(off,"x")+(float)Num(ext,"cx"))*scale,(Num(off,"y")+(float)Num(ext,"cy"))*scale)};
+        if(off==null || ext==null)return false;
+        float l=Num(off,"x")*scale,t=Num(off,"y")*scale,r=l+Num(ext,"cx")*scale,b=t+Num(ext,"cy")*scale;
+        var corners=new[]{new PointF(l,t),new PointF(r,t),new PointF(l,b),new PointF(r,b)};
         using(var transform=g.Transform){
-            if(transform.Elements[1]!=0 || transform.Elements[2]!=0)return false;
+            if(Num(xf,"rot")!=0)using(var turn=new Matrix()){
+                turn.RotateAt(Num(xf,"rot")/60000f,new PointF((l+r)*0.5f,(t+b)*0.5f));
+                turn.TransformPoints(corners);
+            }
             transform.TransformPoints(corners);
             int padding=32+(int)Math.Min(128,Math.Max(0,Num(shadow,"blurRad")*scale));
-            float left=Math.Min(corners[0].X,corners[1].X),upper=Math.Min(corners[0].Y,corners[1].Y);
+            float left=corners.Min(p=>p.X),upper=corners.Min(p=>p.Y);
             int x=(int)Math.Floor(left)-padding,y=(int)Math.Floor(upper)-padding;
-            int w=(int)Math.Ceiling(Math.Abs(corners[1].X-corners[0].X))+padding*2;
-            int h=(int)Math.Ceiling(Math.Abs(corners[1].Y-corners[0].Y))+padding*2;
+            int w=(int)Math.Ceiling(corners.Max(p=>p.X)-left)+padding*2;
+            int h=(int)Math.Ceiling(corners.Max(p=>p.Y)-upper)+padding*2;
             if(w<1 || h<1 || w>4800 || h>4800 || w*h>6000000)return false;
             using(var image=new Bitmap(w,h,PixelFormat.Format32bppArgb)){
                 using(var canvas=Graphics.FromImage(image)){
@@ -457,7 +572,7 @@ partial class Presentation {
                     canvas.Transform=transform;
                     render(canvas);
                 }
-                CompositeEffects(g,image,x,y,shadow,mirror);
+                CompositeEffects(g,image,x,y,shadow,mirror,feather);
             }
         }
         return true;
@@ -465,6 +580,9 @@ partial class Presentation {
     static void Draw(Graphics g,XElement shape,Dictionary<string,string> links,XElement layout,Dictionary<string,int> show,int step,int depth,int onlyFirst=-1,int onlyLast=-1) {
         var state=g.Save();
         try {
+            var id=Attr(shape.Descendants(P+"cNvPr").FirstOrDefault(),"id");
+            int dx,dy;
+            if(show.TryGetValue(id+":x",out dx)&&show.TryGetValue(id+":y",out dy))g.TranslateTransform(dx,dy);
             Action<Graphics> render=canvas=>DrawCore(canvas,shape,links,layout,show,step,depth,onlyFirst,onlyLast);
             if(!DrawWithEffects(g,shape,render))render(g);
         }
@@ -500,8 +618,6 @@ partial class Presentation {
         var off=xf.Element(A+"off"); var ext=xf.Element(A+"ext");
         var box=new RectangleF(Num(off,"x")*scale,Num(off,"y")*scale,Num(ext,"cx")*scale,Num(ext,"cy")*scale);
 
-        int dx,dy;
-        if(show.TryGetValue(id+":x",out dx)&&show.TryGetValue(id+":y",out dy)) g.TranslateTransform(dx,dy);
         bool flipH=Attr(xf,"flipH")=="true"||Num(xf,"flipH")==1;
         bool flipV=Attr(xf,"flipV")=="true"||Num(xf,"flipV")==1;
         if(Num(xf,"rot")!=0 || flipH || flipV){
@@ -529,11 +645,26 @@ partial class Presentation {
             }
         } else if(shape.Name==P+"cxnSp"){
             var line=Child(props,A+"ln");
-            using(var pen=new Pen(Paint(Child(line,A+"solidFill"),Color.Black),Math.Max(1,Num(line,"w")*scale))) g.DrawLine(pen,box.Left,box.Top,box.Right,box.Bottom);
+            if(Child(line,A+"noFill")!=null)return;
+            var area=new RectangleF(box.X,box.Y,Math.Max(1,box.Width),Math.Max(1,box.Height));
+            using(var brush=FillBrush(line,area,Color.Black))
+            using(var pen=new Pen(brush,Math.Max(1,Num(line,"w")*scale))){
+                if(Attr(line,"cap")=="rnd")pen.StartCap=pen.EndCap=LineCap.Round;
+                g.DrawLine(pen,box.Left,box.Top,box.Right,box.Bottom);
+            }
         } else if(shape.Name==P+"pic") {
             if(box.Width>0 && box.Height>0){
-                using(var outline=Outline(props,box)) g.SetClip(outline,CombineMode.Intersect);
-                Picture(g,shape,links,box);
+                using(var outline=Outline(props,box)){
+                    var state=g.Save();
+                    g.SetClip(outline,CombineMode.Intersect);
+                    Picture(g,shape,links,box);
+                    g.Restore(state);
+                    var line=Child(props,A+"ln");
+                    if(Num(line,"w")>0 && Child(line,A+"noFill")==null){
+                        using(var brush=FillBrush(line,box,Color.Transparent))
+                        using(var pen=new Pen(brush,Num(line,"w")*scale))g.DrawPath(pen,outline);
+                    }
+                }
             }
         } else if(shape.Name==P+"sp" && props!=null) {
 
@@ -544,7 +675,8 @@ partial class Presentation {
             if(onlyFirst<0 && box.Width>0 && box.Height>0)
             using(var outline=Outline(props,box))
             using(var b=FillBrush(props,box,fallback))
-            using(var pen=new Pen(Paint(Child(ln,A+"solidFill"),Color.Transparent),Math.Max(1,Num(ln,"w")*scale))){
+            using(var stroke=FillBrush(ln,box,Color.Transparent))
+            using(var pen=new Pen(stroke,Math.Max(1,Num(ln,"w")*scale))){
                 if(props.Element(A+"blipFill")!=null){
                     var state=g.Save();
                     g.SetClip(outline,CombineMode.Intersect);
@@ -568,7 +700,18 @@ partial class Presentation {
                     }
                 }
             }
-            if(body!=null) Text(g,body,box,Attr(ph,"type").ToLowerInvariant().Contains("title"),inherited,null,i=>onlyFirst>=0?(i>=onlyFirst && i<=onlyLast):(!show.ContainsKey(id+":"+i)||show[id+":"+i]==0));
+            if(body!=null){
+                // Shape text rectangles precede the authored body insets.
+                var geometry=Attr(Child(props,A+"prstGeom"),"prst");
+                if(geometry=="snip2DiagRect"){
+                    float inset=Math.Max(Adjustment(props,box,"adj1",16667),Adjustment(props,box,"adj2",0))/2;
+                    box.Inflate(-inset,-inset);
+                }else if(geometry=="roundRect"){
+                    float inset=Adjustment(props,box,"adj",16667)*0.2928932f;
+                    box.Inflate(-inset,-inset);
+                }
+                Text(g,body,box,Attr(ph,"type").ToLowerInvariant().Contains("title"),inherited,null,i=>onlyFirst>=0?(i>=onlyFirst && i<=onlyLast):(!show.ContainsKey(id+":"+i)||show[id+":"+i]==0));
+            }
         }
 
     }

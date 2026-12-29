@@ -56,7 +56,9 @@ pub fn bands(pixels: &mut [Color32], width: usize, f: impl Fn(usize, &mut [Color
         f(0, pixels);
         return;
     }
-    let rows = (pixels.len() / width).div_ceil(*WORKERS * 2);
+    // Smaller bands let faster cores take more of a mixed P/E-core job,
+    // including frames where only a small part of the image is changing.
+    let rows = (pixels.len() / width).div_ceil(*WORKERS * 4);
     let queue = Mutex::new(pixels.chunks_mut(rows * width).enumerate());
     let failed = AtomicBool::new(false);
     dispatch(

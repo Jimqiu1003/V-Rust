@@ -21,6 +21,7 @@ mod keys;
 mod layout;
 mod library;
 mod media;
+mod menus;
 mod mixer;
 mod motion;
 mod pages;
@@ -29,6 +30,8 @@ mod project;
 mod resume;
 mod slides;
 mod stage;
+#[cfg(test)]
+mod studio_gallery;
 mod switcher;
 mod text;
 mod theme;
@@ -162,13 +165,8 @@ struct Console {
 impl Console {
     fn new(ctx: &Context) -> Self {
         widgets::style(ctx);
-        let faces = [
-            (1, "晨曦"),
-            (4, "深海"),
-            (2, "测试彩条"),
-            (3, "校准网格"),
-            (0, "黑场"),
-        ];
+        let prefs = text::Prefs::load();
+        let faces = [1, 4, 2, 3, 0].map(|id| (id, text::plate_name(prefs.lang, id)));
         // Each plate is a megapixel of per-pixel arithmetic and none of them
         // depend on another, so they are painted side by side. Serially this
         // was the longest part of the launch on a four-core host.
@@ -211,7 +209,6 @@ impl Console {
             Deck::default(),
         ];
         let keys = keys::Keys::load();
-        let prefs = text::Prefs::load();
         prefs.decode.apply();
         media::set_low_end(prefs.low_end);
         let prefs_lang = prefs.lang;
@@ -300,6 +297,17 @@ impl Console {
         }
         app
     }
+    fn set_language(&mut self, lang: text::Lang) {
+        let old = self.prefs.lang;
+        self.prefs.lang = lang;
+        text::set_current(lang);
+        for plate in self.plates.iter_mut().chain(&mut self.sources) {
+            if plate.id < 5 && plate.name == text::plate_name(old, plate.id) {
+                plate.name = text::plate_name(lang, plate.id).to_owned();
+            }
+        }
+    }
+
     fn src(&self, id: usize) -> &Source {
         self.sources
             .iter()
@@ -956,6 +964,10 @@ impl Console {
                     .any(|e| matches!(e,Event::Key{key,pressed:true,repeat:false,..} if *key==k))
             })
         };
+        // A modal replaced by a close request must not capture the operator's next key.
+        if self.dialog != Dialog::Help {
+            self.capturing = None;
+        }
         // A pending rebind swallows the next keystroke instead of acting on it.
         if let Some(a) = self.capturing {
             let pressed = ctx.input(|i| {

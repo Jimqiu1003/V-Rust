@@ -403,9 +403,17 @@ impl Console {
                             }
                         }
                         res.context_menu(|ui| {
-                            menu_layout(ui, 246.);
+                            menu_layout(ui, 254.);
+                            ui.add(Label::new(RichText::new(&s.name).strong()).truncate())
+                                .on_hover_text(&s.name);
                             if self.jobs.offline.contains(&s.id)
-                                && ui.button(crate::text::tr("重新定位…", "Relink…")).clicked()
+                                && menu_row(
+                                    ui,
+                                    Folder,
+                                    crate::text::tr("重新定位…", "Relink…"),
+                                    WARN,
+                                )
+                                .clicked()
                             {
                                 let id = s.id;
                                 self.jobs.run(ui.ctx(), move || {
@@ -416,8 +424,6 @@ impl Console {
                                 });
                                 ui.close_menu();
                             }
-                            ui.add(Label::new(RichText::new(&s.name).strong()).truncate())
-                                .on_hover_text(&s.name);
                             if let Some(path) = &s.path {
                                 ui.add(
                                     Label::new(
@@ -487,14 +493,15 @@ impl Console {
                             }
                             ui.separator();
                             if ui
-                                .add_enabled(
-                                    self.removable(s.id),
-                                    Button::new(
-                                        RichText::new(crate::text::pl_remove(self.prefs.lang))
-                                            .color(RED),
+                                .add_enabled_ui(self.removable(s.id), |ui| {
+                                    menu_row(
+                                        ui,
+                                        Close,
+                                        crate::text::pl_remove(self.prefs.lang),
+                                        RED,
                                     )
-                                    .min_size(vec2(230., 30.)),
-                                )
+                                })
+                                .inner
                                 .on_disabled_hover_text(self.remove_block(s.id).unwrap_or_default())
                                 .clicked()
                             {

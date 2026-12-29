@@ -1221,6 +1221,23 @@ mod tests {
                     render(&mut app, w, h);
                     let out = render(&mut app, w, h);
                     assert!(app.dialog == d && !app.output && !out.shapes.is_empty());
+                    if d == Dialog::Settings {
+                        let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(w, h));
+                        for label in [dp_done(lang), dp_camera(lang)] {
+                            assert!(
+                                out.shapes.iter().any(|s| {
+                                    let egui::Shape::Text(t) = &s.shape else {
+                                        return false;
+                                    };
+                                    let rect = Rect::from_min_size(t.pos, t.galley.size());
+                                    t.galley.text().trim() == label
+                                        && screen.contains_rect(rect)
+                                        && s.clip_rect.contains_rect(rect)
+                                }),
+                                "{label} clipped on tab {tab} at {w}x{h}"
+                            );
+                        }
+                    }
                 }
             }
         }

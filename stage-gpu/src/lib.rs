@@ -10,6 +10,8 @@ pub use blend::rotate_slide;
 mod tests;
 mod video;
 pub use video::{Reader, VideoFrame};
+mod transfer;
+pub use transfer::{decoder_pipe, expand_rgb};
 
 use egui::{ColorImage, ImageData, TextureId};
 use pipeline::{Pipeline, Scene};

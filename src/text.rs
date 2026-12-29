@@ -40,17 +40,20 @@ pub fn current() -> Lang {
     }
 }
 
+pub fn plate_name(lang: Lang, id: usize) -> &'static str {
+    match lang {
+        Lang::Zh => ["黑场", "晨曦", "测试彩条", "校准网格", "深海"][id],
+        Lang::En => ["Black", "Dawn", "Colour bars", "Alignment grid", "Deep sea"][id],
+    }
+}
+
 impl Lang {
+    pub const ALL: [Self; 2] = [Self::Zh, Self::En];
+
     pub fn label(self) -> &'static str {
         match self {
             Lang::Zh => "中文",
             Lang::En => "English",
-        }
-    }
-    pub fn toggle(self) -> Self {
-        match self {
-            Lang::Zh => Lang::En,
-            Lang::En => Lang::Zh,
         }
     }
 }
@@ -243,7 +246,7 @@ pair!(
     "应急锁定 · 黑场并静音",
     "Panic latched · black and silent"
 );
-pair!(out_closed, "外部关闭", "Closed externally");
+pair!(out_closed, "输出未开启", "Output off");
 pair!(out_starting, "窗口启动中", "Starting window");
 pair!(audio_missing, "音频不可用", "Audio unavailable");
 
@@ -1005,10 +1008,10 @@ pub fn mn_sheet_pos(l: Lang, n: usize, total: usize) -> String {
 // ---- display settings --------------------------------------------------
 pair!(dp_settings, "设置", "Settings");
 pair!(dp_done, "完成", "Done");
-pair!(dp_screens, "画面与投屏", "Picture and screens");
+pair!(dp_screens, "画面与投屏", "Picture & output");
 pair!(dp_camera, "摄像机", "Camera");
-pair!(dp_record, "录制与直播", "Recording and streaming");
-pair!(dp_slides_keys, "放映操作", "Playback");
+pair!(dp_record, "录制与直播", "Record & live");
+pair!(dp_slides_keys, "放映操作", "Slide controls");
 pair!(dp_ratio, "输出画幅", "Output aspect");
 pair!(dp_reset, "重置工作区", "Reset workspace");
 pair!(
@@ -1096,9 +1099,13 @@ mod tests {
     }
 
     #[test]
-    fn toggling_round_trips() {
-        assert_eq!(Lang::Zh.toggle().toggle(), Lang::Zh);
+    fn language_picker_covers_every_plate() {
         assert_eq!(Lang::default(), Lang::Zh);
+        assert_eq!(Lang::ALL.map(Lang::label), ["中文", "English"]);
+        for id in 0..5 {
+            let [zh, en] = Lang::ALL.map(|lang| plate_name(lang, id));
+            assert!(!zh.is_empty() && !en.is_empty() && zh != en);
+        }
     }
 }
 pair!(

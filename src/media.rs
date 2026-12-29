@@ -179,8 +179,11 @@ pub fn command(name: &str) -> Command {
 }
 // Request D3D11VA only on video attempts. Retry is controlled by video_reader.
 fn input(path: &Path, start: f64, gpu: bool, looped: bool) -> Command {
+    input_with_budget(path, start, gpu, looped, crate::hardware::decoder_threads())
+}
+fn input_with_budget(path: &Path, start: f64, gpu: bool, looped: bool, threads: usize) -> Command {
     let mut cmd = command("ffmpeg");
-    let threads = crate::hardware::decoder_threads().to_string();
+    let threads = threads.to_string();
     cmd.args([
         "-nostdin",
         "-threads",
@@ -350,7 +353,7 @@ pub fn probe_with_legacy(path: PathBuf, legacy_office: bool) -> Result<Probe, St
     let info = import_output(command("ffprobe")
         .args([
             "-show_entries",
-            "stream=codec_type,codec_name,width,height,avg_frame_rate,r_frame_rate,pix_fmt,color_space,color_range,color_transfer,field_order,start_time:stream_side_data=rotation:format=duration",
+            "stream=codec_type,codec_name,width,height,avg_frame_rate,r_frame_rate,time_base,duration_ts,nb_frames,pix_fmt,color_space,color_range,color_transfer,field_order,start_time:stream_side_data=rotation:format=duration",
             "-of",
             "json",
         ])
@@ -391,7 +394,8 @@ pub fn probe_with_legacy(path: PathBuf, legacy_office: bool) -> Result<Probe, St
         if kind == Kind::Clip && rotation == 0 {
             matrix = video_matrix(v);
         }
-        fps = parse_rate(&v["avg_frame_rate"])
+        fps = constant_rate(v)
+            .or_else(|| parse_rate(&v["avg_frame_rate"]))
             .or_else(|| parse_rate(&v["r_frame_rate"]))
             .unwrap_or_default();
     }
@@ -457,6 +461,30 @@ pub enum Matrix {
     Bt709,
 }
 
+// Some MP4 muxers round the end of a CFR stream to the next timestamp tick.
+// Accept that rounding only with a matching frame count and a fine timebase.
+// The native reader still validates every presentation timestamp.
+fn constant_rate(v: &serde_json::Value) -> Option<Fps> {
+    let avg = parse_rate(&v["avg_frame_rate"])?;
+    let rate = parse_rate(&v["r_frame_rate"])?;
+    if avg == rate {
+        return Some(rate);
+    }
+    let frames = v["nb_frames"].as_str()?.parse::<u64>().ok()? as f64;
+    let ticks = v["duration_ts"].as_u64()? as f64;
+    let (n, d) = v["time_base"].as_str()?.split_once('/')?;
+    let tick = n.parse::<u32>().ok()? as f64 / d.parse::<u32>().ok()? as f64;
+    if frames < 1. || ticks < 1. || !(tick > 0. && tick <= 0.001) {
+        return None;
+    }
+    let duration = ticks * tick;
+    let ideal = frames / rate.as_f64();
+    ((duration - ideal).abs() <= tick + f64::EPSILON * duration
+        && (avg.as_f64() - rate.as_f64()).abs() * duration <= 0.001
+        && (avg.as_f64() * duration - frames).abs() <= 0.001)
+        .then_some(rate)
+}
+
 // Match libswscale's BT.601 default for untagged SDR. Other transfer
 // functions, variable rates, edit offsets and rotations stay with FFmpeg.
 fn video_matrix(v: &serde_json::Value) -> Option<Matrix> {
@@ -472,7 +500,7 @@ fn video_matrix(v: &serde_json::Value) -> Option<Matrix> {
         || attr("start_time")
             .parse::<f64>()
             .is_ok_and(|s| s.abs() > 0.001)
-        || parse_rate(&v["avg_frame_rate"])? != parse_rate(&v["r_frame_rate"])?
+        || constant_rate(v).is_none()
     {
         return None;
     }
@@ -511,31 +539,64 @@ pub fn camera(name: &str) -> Frames {
     cmd.args(["-an","-vf","fps=30,scale=1280:720:force_original_aspect_ratio=decrease,pad=1280:720:(ow-iw)/2:(oh-ih)/2,setsar=1","-pix_fmt","rgb24","-f","rawvideo"]);
     video_reader(cmd, None, 2, [W, H])
 }
+
+// This is only the FFmpeg RGB bridge. Native MF/DXGI gets first refusal
+// in Stream::open, without a GPU -> CPU readback. At high frame rates that
+// extra readback can dominate when the compositor is also busy. Keep small
+// CPUs on the original hardware-first budget and respect manual overrides.
+fn rgb_strategy(
+    policy: Policy,
+    hardware: bool,
+    cores: usize,
+    size: [usize; 2],
+    fps: Fps,
+) -> (bool, Option<bool>, usize) {
+    let pixels = size[0].saturating_mul(size[1]);
+    let high_rate =
+        cores >= 16 && pixels <= 2560 * 1440 && pixels as f64 * fps.as_f64() >= 1920. * 1080. * 50.;
+    let threads = if high_rate {
+        4
+    } else {
+        crate::hardware::decode_budget(cores)
+    };
+    let (first_gpu, retry_gpu) = match policy {
+        Policy::Hardware => (true, None),
+        Policy::Software => (false, None),
+        Policy::Auto if !hardware => (false, None),
+        Policy::Auto => (!high_rate, Some(high_rate)),
+    };
+    (first_gpu, retry_gpu, threads)
+}
+
 pub fn video(path: &Path, start: f64, looped: bool, frame_size: [usize; 2], fps: Fps) -> Frames {
-    let policy = Policy::current();
+    let (first, retry, threads) = rgb_strategy(
+        Policy::current(),
+        crate::hardware::hardware_decode(),
+        crate::hardware::cores(),
+        frame_size,
+        fps,
+    );
     let attempt = |gpu| {
-        let mut cmd = input(path, start, gpu, looped);
+        let mut cmd = if gpu {
+            input(path, start, true, looped)
+        } else {
+            input_with_budget(path, start, false, looped, threads)
+        };
         picture(&mut cmd, false, frame_size, fps);
+        // Raw output does not require another frame-parallel encoder pool.
+        cmd.args(["-threads:v", "1"]);
         cmd
     };
-    // Auto follows what the machine reported. Without a listed accelerator the
-    // GPU attempt can only fail, and a failed attempt costs a decoder start
-    // before the retry runs.
-    let gpu = match policy {
-        Policy::Hardware => true,
-        Policy::Software => false,
-        Policy::Auto => crate::hardware::hardware_decode(),
-    };
     video_reader(
-        attempt(gpu),
-        (policy == Policy::Auto && gpu).then(|| attempt(false)),
+        attempt(first),
+        retry.map(|gpu| (attempt(gpu), !gpu)),
         3,
         frame_size,
     )
 }
 fn video_reader(
     first: Command,
-    retry: Option<Command>,
+    retry: Option<(Command, bool)>,
     depth: usize,
     frame_size: [usize; 2],
 ) -> Frames {
@@ -543,12 +604,22 @@ fn video_reader(
     thread::spawn(move || {
         let (pool, free) = bounded::<Vec<u8>>(depth + 1);
         let bytes_len = frame_size[0] * frame_size[1] * 3;
-        for (index, mut cmd) in std::iter::once(first).chain(retry).enumerate() {
-            let Ok(mut child) = cmd.arg("pipe:1").stdout(Stdio::piped()).spawn() else {
+        for (mut cmd, fallback) in std::iter::once((first, false)).chain(retry) {
+            let (reader, output) = match stage_gpu::decoder_pipe() {
+                Ok((read, write)) => (Some(read), Stdio::from(write)),
+                Err(_) => (None, Stdio::piped()),
+            };
+            let Ok(mut child) = cmd.arg("pipe:1").stdout(output).spawn() else {
                 continue;
             };
+            // Drop the parent's copy of the writer before attempting the
+            // first read. Failed decoder starts must still reach EOF and retry.
+            drop(cmd);
             let mut received = false;
-            if let Some(mut pipe) = child.stdout.take() {
+            let pipe = reader
+                .map(|p| Box::new(p) as Box<dyn Read>)
+                .or_else(|| child.stdout.take().map(|p| Box::new(p) as Box<dyn Read>));
+            if let Some(mut pipe) = pipe {
                 loop {
                     let mut bytes = free.try_recv().unwrap_or_else(|_| vec![0; bytes_len]);
                     if pipe.read_exact(&mut bytes).is_err() {
@@ -559,7 +630,7 @@ fn video_reader(
                         .send(Rgb {
                             bytes,
                             pool: pool.clone(),
-                            fallback: index > 0,
+                            fallback,
                         })
                         .is_err()
                     {
@@ -659,6 +730,48 @@ mod tests {
         assert_eq!(decode_bounds(true), [960, 540]);
     }
     #[test]
+    fn rgb_readback_preserves_small_cpu_and_explicit_decoder_choices() {
+        let plan = |policy, hardware, cores, size, hz| {
+            rgb_strategy(policy, hardware, cores, size, Fps::new(hz, 1))
+        };
+        let hd = [1920, 1080];
+        assert_eq!(plan(Policy::Auto, true, 4, hd, 60), (true, Some(false), 1));
+        assert_eq!(plan(Policy::Auto, true, 8, hd, 60), (true, Some(false), 2));
+        assert_eq!(plan(Policy::Auto, true, 24, hd, 60), (false, Some(true), 4));
+        assert_eq!(plan(Policy::Auto, true, 24, hd, 30), (true, Some(false), 3));
+        assert_eq!(
+            plan(Policy::Auto, true, 24, [3840, 2160], 60),
+            (true, Some(false), 3)
+        );
+        assert_eq!(plan(Policy::Hardware, true, 24, hd, 60).1, None);
+        assert!(plan(Policy::Hardware, true, 24, hd, 60).0);
+        assert_eq!(plan(Policy::Software, true, 24, hd, 60), (false, None, 4));
+        assert_eq!(plan(Policy::Auto, false, 4, hd, 60), (false, None, 1));
+    }
+    #[test]
+    fn timestamp_rounding_does_not_disable_native_cfr() {
+        let v = serde_json::json!({
+            "codec_name":"hevc","pix_fmt":"yuv420p","color_range":"tv",
+            "color_space":"bt709","avg_frame_rate":"999149997/16652500",
+            "r_frame_rate":"60/1","time_base":"1/1000000",
+            "duration_ts":222033334,"nb_frames":"13322"
+        });
+        assert_eq!(constant_rate(&v), Some(Fps::new(60, 1)));
+        assert_eq!(video_matrix(&v), Some(Matrix::Bt709));
+        for (key, value) in [
+            ("nb_frames", serde_json::json!("13321")),
+            ("nb_frames", serde_json::Value::Null),
+            ("duration_ts", serde_json::json!(222033336)),
+            ("time_base", serde_json::json!("0/0")),
+            ("time_base", serde_json::json!("1/0")),
+            ("avg_frame_rate", serde_json::json!("60000/1001")),
+        ] {
+            let mut changed = v.clone();
+            changed[key] = value;
+            assert_eq!(video_matrix(&changed), None, "{key}");
+        }
+    }
+    #[test]
     fn parses_frame_rates() {
         assert_eq!(
             parse_rate(&serde_json::json!("25/1")),
@@ -692,7 +805,7 @@ mod tests {
         picture(&mut sw, false, [W, H], Fps::default());
         let retry = video_reader(
             Command::new("invalid-vrust-test-command.exe"),
-            Some(sw),
+            Some((sw, true)),
             1,
             [W, H],
         );

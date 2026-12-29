@@ -23,8 +23,8 @@ pub fn rotate_slide(
         || dst.pixels.len() != w * h
         || !t.is_finite()
         || t < 0.0001
-        || !sin.is_finite()
-        || !cos.is_finite()
+        || !(-1.0..=1.0).contains(&sin)
+        || !(-1.0..=1.0).contains(&cos)
     {
         return false;
     }
@@ -32,8 +32,8 @@ pub fn rotate_slide(
     if std::is_x86_feature_detected!("avx2") && w.is_multiple_of(8) {
         // SAFETY: Complete eight-pixel groups, checked sizes, AVX2 present.
         crate::bands(&mut dst.pixels, w, |first, rows| unsafe {
-            rows.copy_from_slice(&backdrop.pixels[first * w..first * w + rows.len()]);
-            rotate8(rows, first, src, t, sin, cos)
+            let back = &backdrop.pixels[first * w..first * w + rows.len()];
+            rotate8(rows, back, first, src, t, sin, cos)
         });
         return true;
     }
@@ -44,6 +44,7 @@ pub fn rotate_slide(
 #[target_feature(enable = "avx2")]
 unsafe fn rotate8(
     dst: &mut [Color32],
+    back: &[Color32],
     first: usize,
     src: &egui::ColorImage,
     t: f32,
@@ -53,10 +54,6 @@ unsafe fn rotate8(
     use std::arch::x86_64::*;
     let [w, h] = src.size;
     let (cx, cy) = ((w - 1) as f32 * 0.5, (h - 1) as f32 * 0.5);
-    let rx = ((w as f32 * cos.abs() + h as f32 * sin.abs()) * t * 0.5).ceil() + 1.;
-    let radius = ((h as f32 * cos.abs() + w as f32 * sin.abs()) * t * 0.5).ceil() + 1.;
-    let left = ((cx - rx) as usize) / 8;
-    let right = ((cx + rx) as usize).min(w).div_ceil(8);
     let scale = _mm256_set1_ps(t);
     let zero = _mm256_setzero_si256();
     let width = _mm256_set1_epi32(w as i32);
@@ -73,14 +70,36 @@ unsafe fn rotate8(
             _mm256_castps_si256(_mm256_cmp_ps::<_CMP_LE_OQ>(x, _mm256_set1_ps(-0.5))),
         )
     };
-    for y in first.max((cy - radius) as usize)..(first + dst.len() / w).min((cy + radius) as usize)
+    // Intersect each scanline with both axes of the rotated rectangle.
+    // The extra fraction of a pixel absorbs floating-point error. The
+    // vector mask still determines exact edge pixels and ties.
+    for (i, (row, bg)) in dst
+        .chunks_exact_mut(w)
+        .zip(back.chunks_exact(w))
+        .enumerate()
     {
-        let dy = y as f32 - cy;
+        let dy = (first + i) as f32 - cy;
+        let mut lo = 0.;
+        let mut hi = w as f32;
+        for (slope, offset, size) in [(cos, dy * sin, w), (-sin, dy * cos, h)] {
+            if slope.abs() > 0.00001 {
+                let center = cx - offset / slope;
+                let radius = (size as f32 * t * 0.5 + 0.03125) / slope.abs();
+                lo = f32::max(lo, center - radius);
+                hi = f32::min(hi, center + radius);
+            }
+        }
+        if lo > hi {
+            row.copy_from_slice(bg);
+            continue;
+        }
+        let left = (lo as usize) / 8;
+        let right = (hi as usize + 1).min(w).div_ceil(8);
+        row[..left * 8].copy_from_slice(&bg[..left * 8]);
+        row[right * 8..].copy_from_slice(&bg[right * 8..]);
         let ys = _mm256_set1_ps(dy * sin);
         let yc = _mm256_set1_ps(dy * cos);
-        for (i, pixels) in dst[(y - first) * w..(y - first + 1) * w]
-            .as_chunks_mut::<8>()
-            .0[left..right]
+        for (i, pixels) in row.as_chunks_mut::<8>().0[left..right]
             .iter_mut()
             .enumerate()
         {
@@ -105,15 +124,19 @@ unsafe fn rotate8(
             let valid =
                 _mm256_and_si256(_mm256_cmpgt_epi32(width, x), _mm256_cmpgt_epi32(height, y));
             let mask = _mm256_andnot_si256(_mm256_cmpgt_epi32(zero, _mm256_or_si256(x, y)), valid);
-            if _mm256_testz_si256(mask, mask) != 0 {
-                continue;
-            }
             let index = _mm256_and_si256(mask, _mm256_add_epi32(_mm256_mullo_epi32(y, width), x));
             // SAFETY: Every index is either zero or y*w+x within the
             // validated image. Color32 is four bytes. Output has 8 pixels.
             unsafe {
                 let values = _mm256_i32gather_epi32::<4>(src.pixels.as_ptr().cast(), index);
-                _mm256_maskstore_epi32(pixels.as_mut_ptr().cast(), mask, values);
+                if _mm256_movemask_epi8(mask) == -1 {
+                    _mm256_storeu_si256(pixels.as_mut_ptr().cast(), values);
+                } else {
+                    let start = (left + i) * 8;
+                    let original = _mm256_loadu_si256(bg[start..start + 8].as_ptr().cast());
+                    let result = _mm256_blendv_epi8(original, values, mask);
+                    _mm256_storeu_si256(pixels.as_mut_ptr().cast(), result);
+                }
             }
         }
     }
@@ -170,6 +193,28 @@ unsafe fn over8(dst: &mut [Color32], src: &[Color32]) {
     over_scalar(tail, rest);
 }
 #[test]
+fn rotate_keeps_uncovered_pixels_and_rejects_invalid_angles() {
+    let src = egui::ColorImage::new([128, 32], Color32::WHITE);
+    let back = egui::ColorImage::new(src.size, Color32::BLUE);
+    let mut dst = egui::ColorImage::new(src.size, Color32::RED);
+    assert!(!rotate_slide(&mut dst, &back, &src, 0.5, f32::NAN, 1.));
+    if rotate_slide(&mut dst, &back, &src, 0.5, 0., 1.) {
+        for y in 0..32 {
+            for x in 0..128 {
+                let inside = (32..96).contains(&x) && (8..24).contains(&y);
+                assert_eq!(
+                    dst[(x, y)],
+                    if inside {
+                        Color32::WHITE
+                    } else {
+                        Color32::BLUE
+                    }
+                );
+            }
+        }
+    }
+}
+#[test]
 fn rotate_matches_scalar_with_odd_height() {
     let (w, h) = (160, 91);
     let mut src = egui::ColorImage::new([w, h], Color32::BLACK);
@@ -181,6 +226,7 @@ fn rotate_matches_scalar_with_odd_height() {
         let (s, c) = ((1. - t) * std::f32::consts::PI).sin_cos();
         let mut dst = egui::ColorImage::new([w, h], Color32::BLACK);
         let backdrop = dst.clone();
+        dst.pixels.fill(Color32::RED);
         if !rotate_slide(&mut dst, &backdrop, &src, t, s, c) {
             return;
         }

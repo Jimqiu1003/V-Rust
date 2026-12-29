@@ -149,6 +149,7 @@ impl Cue {
 }
 pub struct Motion {
     scratch: Option<(f32, std::sync::Arc<ColorImage>)>,
+    fade_spans: Vec<std::ops::Range<usize>>,
     scene: Option<std::sync::Arc<crate::planes::Scene>>,
     from: ColorImage,
     to: ColorImage,
@@ -158,6 +159,32 @@ pub struct Motion {
     last: Option<Instant>,
 }
 impl Motion {
+    // Find long unchanged runs once per transition. Scan coarse blocks to
+    // bound metadata and let the vector blender handle the fringes exactly.
+    fn fade_spans(a: &ColorImage, b: &ColorImage) -> Vec<std::ops::Range<usize>> {
+        const BLOCK: usize = 128;
+        let mut runs = Vec::new();
+        let mut start = 0;
+        for (i, (x, y)) in a
+            .pixels
+            .chunks(BLOCK)
+            .zip(b.pixels.chunks(BLOCK))
+            .enumerate()
+        {
+            let offset = i * BLOCK;
+            if x == y {
+                if start < offset {
+                    runs.push(start..offset);
+                }
+                start = offset + x.len();
+            }
+        }
+        if start < a.pixels.len() {
+            runs.push(start..a.pixels.len());
+        }
+        runs
+    }
+
     pub fn new(
         from: ColorImage,
         to: ColorImage,
@@ -180,8 +207,14 @@ impl Motion {
             )
         {
             let [w, h] = to.size;
+            let fade_spans = if cue.effect == Effect::Fade && scene.is_none() {
+                Self::fade_spans(&from, &to)
+            } else {
+                Vec::new()
+            };
             return Self {
                 scratch: None,
+                fade_spans,
                 scene,
                 from,
                 to,
@@ -209,6 +242,7 @@ impl Motion {
         }
         Self {
             scratch: None,
+            fade_spans: Vec::new(),
             scene: None,
             from,
             to,
@@ -287,15 +321,25 @@ impl Motion {
             self.from.clone()
         };
         if self.cue.effect == Effect::Fade {
+            if self.fade_spans.is_empty() {
+                return frame;
+            }
             stage_gpu::bands(&mut frame.pixels, frame.size[0], |y, part| {
                 let i = y * self.to.width();
-                let r = i..i + part.len();
-                stage_gpu::crossfade_reuse(
-                    part,
-                    &self.from.pixels[r.clone()],
-                    &self.to.pixels[r],
-                    t,
-                );
+                let end = i + part.len();
+                let first = self.fade_spans.partition_point(|r| r.end <= i);
+                for span in &self.fade_spans[first..] {
+                    if span.start >= end {
+                        break;
+                    }
+                    let r = span.start.max(i)..span.end.min(end);
+                    stage_gpu::crossfade_reuse(
+                        &mut part[r.start - i..r.end - i],
+                        &self.from.pixels[r.clone()],
+                        &self.to.pixels[r],
+                        t,
+                    );
+                }
             });
             return frame;
         }
@@ -351,6 +395,9 @@ impl Motion {
             return frame;
         }
         if fx == Effect::Wheel {
+            // Both source sample coordinates and the spoke pivot refer to
+            // pixel centers. An even-sized slide has no center pixel.
+            let (cx, cy) = (cx - 0.5, cy - 0.5);
             // A spoke crosses a scanline at most once. Split at both
             // boundaries, then copy the covered runs. Evaluate boundary
             // pixels separately to preserve atan2 rounding at the seams.
@@ -522,34 +569,61 @@ impl Motion {
         }
         frame
     }
+    fn publish(
+        &self,
+        ctx: &Context,
+        frame: &mut Option<TextureHandle>,
+        image: std::sync::Arc<ColorImage>,
+    ) {
+        let options = eframe::egui::TextureOptions::LINEAR;
+        // A held transition, freeze, cached page or the other monitor may
+        // still read the old texture. Never update their storage in place.
+        if self.last.is_some()
+            && let Some(texture) = frame
+            && ctx
+                .tex_manager()
+                .read()
+                .meta(texture.id())
+                .is_some_and(|meta| meta.retain_count == 1 && meta.size == image.size)
+        {
+            texture.set(eframe::egui::ImageData::Color(image), options);
+        } else {
+            *frame =
+                Some(ctx.load_texture("source", eframe::egui::ImageData::Color(image), options));
+        }
+    }
+
     pub fn tick(&mut self, ctx: &Context, frame: &mut Option<TextureHandle>) -> bool {
-        let t = self.start.elapsed().as_secs_f32() * 1000.
-            / self
-                .scene
+        let duration = Duration::from_millis(
+            self.scene
                 .as_ref()
-                .map_or(self.cue.ms.max(16) as f32, |s| s.duration as f32);
+                .map_or(self.cue.ms.max(16) as u64, |s| s.duration as u64),
+        );
+        let now = Instant::now();
+        let t = now.duration_since(self.start).as_secs_f32() / duration.as_secs_f32();
         if t >= 1. {
-            *frame = Some(crate::media::texture(
-                ctx,
-                std::mem::replace(
-                    &mut self.to,
-                    ColorImage::new([0, 0], eframe::egui::Color32::BLACK),
-                ),
-            ));
+            let image = std::mem::replace(
+                &mut self.to,
+                ColorImage::new([0, 0], eframe::egui::Color32::BLACK),
+            );
+            self.publish(ctx, frame, image.into());
             return true;
         }
         if self
             .last
             .is_none_or(|last| last.elapsed() >= Duration::from_millis(15))
         {
-            self.last = Some(Instant::now());
-            *frame = Some(ctx.load_texture(
-                "source",
-                eframe::egui::ImageData::Color(self.shared_frame(t)),
-                eframe::egui::TextureOptions::LINEAR,
-            ));
+            let image = self.shared_frame(t);
+            self.publish(ctx, frame, image);
+            self.last = Some(now);
         }
-        ctx.request_repaint_after(Duration::from_millis(16));
+        // Account for work already spent on this frame and for unrelated
+        // early repaints. Wake no later than the authored end of the effect.
+        let next = self.last.unwrap() + Duration::from_micros(16667);
+        ctx.request_repaint_after(
+            next.min(self.start + duration)
+                .saturating_duration_since(Instant::now()),
+        );
         false
     }
 }
@@ -619,6 +693,32 @@ mod tests {
                 let start = Instant::now();
                 let mut m = Motion::new(old, to, cue, scene.map(std::sync::Arc::new));
                 let init = start.elapsed().as_micros();
+                if std::env::var_os("VRUST_FULL_ANIMATION").is_some() {
+                    // Visit every internal frame on a 60 Hz clock. The final
+                    // endpoint is handed off by tick, not composited again.
+                    let duration = m.scene.as_ref().map_or(cue.ms as u32, |s| s.duration);
+                    let frames = (duration * 60).div_ceil(1000);
+                    let mut times = Vec::with_capacity(frames as usize);
+                    for i in 0..frames {
+                        let now = Instant::now();
+                        let t = (i * 1000) as f32 / (duration * 60) as f32;
+                        let img = std::hint::black_box(m.shared_frame(t));
+                        assert_eq!(img.size, next.size);
+                        drop(img);
+                        times.push(now.elapsed().as_nanos());
+                    }
+                    times.sort_unstable();
+                    println!(
+                        "TRACK {name} {:?} {init} {frames} {} {} {} {}",
+                        cue.effect,
+                        times.iter().sum::<u128>(),
+                        times[times.len() / 2],
+                        times[times.len() * 95 / 100],
+                        times.last().unwrap()
+                    );
+                    old = next;
+                    continue;
+                }
                 if let Some(dir) = std::env::var_os("VRUST_MOTION_CAPTURE") {
                     use std::io::Write;
                     let mut file = std::io::BufWriter::new(
@@ -692,6 +792,35 @@ mod tests {
             for t in [0., 0.2, 0.3, 0.9, 0.15, 0.15, 1., 0.4] {
                 assert_eq!(*m.shared_frame(t), m.sample(t));
             }
+        }
+    }
+    #[test]
+    fn sparse_fades_match_full_blends_across_stripes_and_seeks() {
+        let a = ColorImage::new([991, 409], Color32::from_rgb(107, 93, 12));
+        let mut b = a.clone();
+        for range in [
+            0..1,
+            124..129,
+            2300..63131,
+            68001..87031,
+            203001..311021,
+            405318..405319,
+        ] {
+            b.pixels[range].fill(Color32::from_rgb(205, 13, 93));
+        }
+        let mut motion = Motion::new(
+            a.clone(),
+            b.clone(),
+            Cue {
+                effect: Effect::Fade,
+                ..Default::default()
+            },
+            None,
+        );
+        for t in [0., 0.3, 0.6, 0.2, 1., 0.48] {
+            let mut reference = a.clone();
+            stage_gpu::crossfade_reuse(&mut reference.pixels, &a.pixels, &b.pixels, t);
+            assert_eq!(reference, *motion.shared_frame(t));
         }
     }
     #[test]
@@ -770,8 +899,8 @@ mod tests {
                     let img = m.sample(t);
                     for y in 0..h {
                         for x in 0..w {
-                            let u = (x as f32 - w as f32 / 2.) / w as f32;
-                            let v = (h as f32 / 2. - y as f32) / h as f32;
+                            let u = (x as f32 + 0.5 - w as f32 / 2.) / w as f32;
+                            let v = (h as f32 / 2. - y as f32 - 0.5) / h as f32;
                             let shown = (u.atan2(v) / std::f32::consts::TAU * spokes as f32)
                                 .rem_euclid(1.)
                                 < t;
@@ -785,6 +914,40 @@ mod tests {
                 }
             }
         }
+    }
+    #[test]
+    fn animation_reuses_private_textures_but_keeps_frozen_frames() {
+        let ctx = Context::default();
+        let mut m = Motion::new(
+            ColorImage::new([20, 12], Color32::BLACK),
+            ColorImage::new([20, 12], Color32::WHITE),
+            Cue {
+                effect: Effect::Fade,
+                ms: 1000,
+                ..Default::default()
+            },
+            None,
+        );
+        let mut frame = None;
+        let draw = |m: &mut Motion, slot: &mut Option<TextureHandle>, millis: u64| {
+            m.start = Instant::now() - Duration::from_millis(millis);
+            if m.last.is_some() {
+                m.last = Some(Instant::now() - Duration::from_millis(20));
+            }
+            let result = ctx.run(Default::default(), |ctx| {
+                assert_eq!(m.tick(ctx, slot), millis >= 1000);
+            });
+            let id = slot.as_ref().unwrap().id();
+            assert!(result.textures_delta.set.iter().any(|(i, _)| *i == id));
+            id
+        };
+        let first = draw(&mut m, &mut frame, 100);
+        assert_eq!(draw(&mut m, &mut frame, 200), first);
+        let frozen = frame.clone().unwrap();
+        let next = draw(&mut m, &mut frame, 300);
+        assert_ne!(frozen.id(), next);
+        assert_eq!(draw(&mut m, &mut frame, 1001), next);
+        assert_eq!(frozen.id(), first);
     }
     #[test]
     fn newsflash_midpoint_rotates_a_quarter_turn() {

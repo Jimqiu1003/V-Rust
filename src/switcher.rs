@@ -113,29 +113,29 @@ impl Console {
                 .line_segment([p + vec2(x, -2.), p + vec2(0., 2.)], (1.5, DIM));
         }
         popup_below_widget(ui, id, &resp, PopupCloseBehavior::CloseOnClick, |ui| {
-            ui.set_width(208.);
-            ui.style_mut().wrap_mode = Some(TextWrapMode::Extend);
-            ui.spacing_mut().interact_size.y = 29.;
-            ui.strong(crate::text::tr("转场方式", "Transition"));
-            ui.selectable_value(
-                &mut self.alternate,
-                false,
-                crate::text::fx_dip(self.prefs.lang),
-            );
-            ui.selectable_value(
-                &mut self.alternate,
-                true,
-                crate::text::fx_wipe(self.prefs.lang),
-            );
-            ui.separator();
-            ui.strong(crate::text::fx_duration(self.prefs.lang));
-            for ms in [250, 500, 1000] {
-                ui.selectable_value(
-                    &mut self.duration,
-                    ms,
-                    format!("{ms} {}", crate::text::tr("毫秒", "ms")),
-                );
+            menu_layout(ui, 219.);
+            section(ui, crate::text::tr("转场方式", "Transition"));
+            for (wipe, icon, title) in [
+                (false, Dip, crate::text::fx_dip(self.prefs.lang)),
+                (true, Wipe, crate::text::fx_wipe(self.prefs.lang)),
+            ] {
+                if menu_choice(ui, icon, title, WHITE, self.alternate == wipe).clicked() {
+                    self.alternate = wipe;
+                }
             }
+            ui.separator();
+            section(ui, crate::text::fx_duration(self.prefs.lang));
+            ui.horizontal(|ui| {
+                for ms in [250, 500, 1000] {
+                    let name = format!("{ms} {}", crate::text::tr("毫秒", "ms"));
+                    if ui
+                        .add_sized([69., 30.], Button::new(name).selected(self.duration == ms))
+                        .clicked()
+                    {
+                        self.duration = ms;
+                    }
+                }
+            });
         });
     }
     pub fn row(&mut self, ui: &mut Ui, r: Rect) {
