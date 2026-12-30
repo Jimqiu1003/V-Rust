@@ -11,7 +11,8 @@ if (!$version -or !(Select-String -Path "$repo\Cargo.lock" -Pattern '^name = "v-
 $release = "docs/releases/$version.md"
 $required = @('README.md', 'README.en.md', 'CONTRIBUTING.md', 'SECURITY.md', 'CHANGELOG.md',
     'docs/OPERATOR.md', 'docs/PRESENTATIONS.md', 'docs/COMPARISON.md', 'docs/TESTING.md',
-    'docs/assets/banner.svg', 'docs/assets/screenshot.png', 'docs/assets/console-en.png', $release)
+    'docs/assets/banner.svg', 'docs/assets/screenshot.png', 'docs/assets/console-en.png',
+    'docs/assets/controls-zh.png', 'docs/assets/controls-en.png', $release)
 foreach ($name in $required) {
     if ((Get-Item -LiteralPath (Join-Path $rootPath $name)).Length -eq 0) { throw "Empty file: $name" }
 }

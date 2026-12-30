@@ -40,7 +40,8 @@ function Copy-Docs([string]$dest) {
         'docs/OPERATOR.md', 'docs/PRESENTATIONS.md', 'docs/COMPARISON.md',
         'docs/HALL.md', 'docs/ARCHITECTURE.md', 'docs/TESTING.md',
         'docs/LITE.md', 'docs/ROADMAP.md', 'docs/Live-Show.html', "docs/releases/$version.md",
-        'docs/assets/banner.svg', 'docs/assets/screenshot.png', 'docs/assets/console-en.png'
+        'docs/assets/banner.svg', 'docs/assets/screenshot.png', 'docs/assets/console-en.png',
+        'docs/assets/controls-zh.png', 'docs/assets/controls-en.png'
     )
     foreach ($doc in $files) {
         $path = Join-Path $dest $doc

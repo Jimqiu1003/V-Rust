@@ -2,7 +2,7 @@
 
 # V-Rust
 
-[English](README.en.md) · [下载 0.18.9](https://github.com/Jimqiu1003/V-Rust/releases/tag/v0.18.9) · [操作手册](docs/OPERATOR.md) · [版本记录](CHANGELOG.md) · [反馈问题](https://github.com/Jimqiu1003/V-Rust/issues/new/choose)
+[English](README.en.md) · [下载 0.18.9](https://github.com/Jimqiu1003/V-Rust/releases/tag/v0.18.9) · [操作手册](docs/OPERATOR.md) · [按键速查](docs/assets/controls-zh.png) · [版本记录](CHANGELOG.md) · [反馈问题](https://github.com/Jimqiu1003/V-Rust/issues/new/choose)
 
 **在一台 Windows 电脑上，预监下一项、切换大屏、混音并录制节目。** V-Rust 面向校园活动、报告厅和小型演出。可以按节目单走完整场，也可以临时从素材库切入一页 PPT、一段视频或一张字幕。日常导播与本地录制可离线使用，无需登录。
 
@@ -32,7 +32,8 @@
 
 - **演示文稿**　PPT 默认记住页码，音乐和视频默认从头开始。设置可改全局行为，单个输入可覆盖。自动入场在切到节目时播放，再次切入可重播。
 - **画面与动画**　修正中英混排基线、渐变、透明色、阴影和倒影，改进路径、加减速、轮辐与旋转缩放。移动照片时复用静止区域。保留专用视频、音乐输入的控制能力。
-- **现场操作**　文件、编辑、输入、输出、视图、帮助各有独立菜单。八页设置支持搜索，紧凑窗口可滚动操作。通过「帮助 → 快捷键」切换界面语言。
+- **现场操作**　输出开关与选屏分开，转场区突出执行键，手动推杆可按 Esc 取消。六个主菜单分别排版。八页设置支持搜索，紧凑窗口可滚动操作。通过「帮助 → 快捷键」切换界面语言。
+- **播放与录制**　按视频时钟更新画面。录制采用异步回读，音频和画面通过同一条管道交给 FFmpeg。修复 Lite 使用外部媒体工具时出现的音频管道中断。
 
 本次汇总了 0.18.0 之后的开发版本。[阅读发布说明与验证边界](docs/releases/0.18.9.md)。
 
@@ -44,7 +45,7 @@
 | 播放课件、处理字体或动画差异 | [演示文稿指南](docs/PRESENTATIONS.md) · [HTML 示例](docs/Live-Show.html) |
 | 上台前确认设备、备用信号和风险 | [现场检查与交接](docs/HALL.md) |
 | 构建、测试或提交修复 | [参与贡献](CONTRIBUTING.md) · [架构](docs/ARCHITECTURE.md) · [复测方法](docs/TESTING.md) |
-| 选择校园播控或多机位方案 | [V-Rust 与 vMix 工作流对比](docs/COMPARISON.md) |
+| 选择校园播控或多机位方案 | [V-Rust 与 vMix 工作流及同机测试](docs/COMPARISON.md) |
 | 了解计划与历史 | [路线图](docs/ROADMAP.md) · [全部版本](https://github.com/Jimqiu1003/V-Rust/releases) |
 
 当前为**开源彩排版**。复杂课件需逐页预监。内嵌影音建议单独导入。开发机和虚拟机测试无法替代目标显卡、扩展屏、音响和整场时长的验收。正式活动请准备独立备用信号。

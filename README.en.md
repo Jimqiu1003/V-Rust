@@ -1,6 +1,6 @@
 # V-Rust
 
-[简体中文](README.md) · [Release 0.18.9](https://github.com/Jimqiu1003/V-Rust/releases/tag/v0.18.9) · [Change history](CHANGELOG.md) · [Report a problem](https://github.com/Jimqiu1003/V-Rust/issues/new/choose)
+[简体中文](README.md) · [Release 0.18.9](https://github.com/Jimqiu1003/V-Rust/releases/tag/v0.18.9) · [Control reference](docs/assets/controls-en.png) · [Change history](CHANGELOG.md) · [Report a problem](https://github.com/Jimqiu1003/V-Rust/issues/new/choose)
 
 **Run a school assembly, lecture or small stage show from a Windows PC.** Check the next input in Preview, take it to Program, mix audio and record locally. You can work offline without an account. The console uses Rust, egui and Direct3D 11, with an OpenGL fallback.
 
@@ -25,6 +25,8 @@ Target Windows 10 1809+ or Windows 11 x64. The application statically links the 
 4. `F11` freezes the picture while audio continues. `F12` blacks out and mutes Program, then locks switching until confirmed recovery. **Direct Office output bypasses this mixer.** Verify external video and audio separately.
 5. Use **Record & live** for H.264/AAC recording or streaming. A recording can use the internal canvas with external output off. Keep your stream key private.
 
+Use the arrow next to **Show output** for routing and screen identification. **Panic** locks both the picture and master mute. Confirming **Restore** preserves any manual blackout or mute already in effect. For a manual fade, drag the T-bar with the primary mouse button, then release at 96% or above to take. Release earlier or press `Esc` to cancel.
+
 ## Slides and playback
 
 Built-in PPTX playback requires no Office installation. Auto-entrances run on take. By default PowerPoint inputs remember the current slide, while video and audio restart. Use **Settings → Input playback** for the default or override it in **Input settings**. A cue's explicit start page wins. Positions last for the current session.
@@ -33,7 +35,9 @@ The renderer approximates PowerPoint effects. Fonts, anti-aliasing, random trans
 
 The 0.18.9 release includes the intervening development revisions after 0.18.0, with improved typography, picture effects, animation compositing, offline packaging and menu navigation. This is a rehearsal build. Keep a backup signal and validate the actual display, speakers, GPU, recording and full show duration on site.
 
-For a task-by-task comparison with vMix, including PowerPoint import differences in versions 26 and 30, see the [workflow comparison](docs/COMPARISON.md) (Chinese).
+Recording now pairs each video frame with its PCM samples in a single FFmpeg input. The render thread hands off a GPU snapshot to the writer. Full and Lite share this path. Lite still requires FFmpeg and FFprobe. For compatibility, start with `VRUST_GPU=system` to keep the system's adapter choice.
+
+See the [workflow comparison and local playback measurements](docs/COMPARISON.md) (Chinese) for the scope of the vMix 26 tests and PowerPoint import differences across versions.
 
 ## Development
 

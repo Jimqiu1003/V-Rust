@@ -47,7 +47,7 @@ cargo test --locked --release --bin v-rust -- render_studio_gallery --ignored --
 Remove-Item Env:VRUST_UI_GALLERY
 ```
 
-画廊由 D3D11 离屏绘制，只用内置画面和合成字幕。中英文分别检查 810 × 510 与 1340 × 810，中文另测 2010 × 1215 和 150% 缩放。每组 37 张，共 185 张。检查六个主菜单、输出下拉、转场、素材菜单、排序、全部设置、检查器、节目单及对话框。常规测试另覆盖窗口缩放、文本裁切和指针操作。真机复测仍要检查窗口焦点、系统 DPI、投影机和外接屏。
+画廊由 D3D11 离屏绘制，只用内置画面和合成字幕。中英文分别检查 810 × 510 与 1340 × 810，中文另测 2010 × 1215 和 150% 缩放。每组 58 张，共 290 张。检查六个主菜单、输出下拉、转场、素材菜单、排序、全部设置、检查器、节目单及对话框。逐步模拟输出开关、选屏与静音悬停，按住黑场后拖出取消，执行键悬停与按下、时长边界、首帧等待、推杆取消和提交、静音、黑场、应急与恢复。节目输出、预监输出、待确认三张只模拟控制台状态，不调用投屏入口。常规测试另覆盖窗口缩放、文本裁切和指针操作。真机复测仍要检查窗口焦点、系统 DPI、投影机和外接屏。
 
 ## 3. 比较两版动画合成
 
@@ -62,6 +62,7 @@ if ($LASTEXITCODE) { throw 'Cannot build renderer' }
 $p = Start-Process "$env:VR_DIR\Presentation.exe" -WindowStyle Hidden -PassThru -Wait
 if ($p.ExitCode) { throw 'Cannot render deck' }
 ./scripts/compare-motion.ps1 -RenderDir $env:VR_DIR -Rounds 6 -Mode Both
+./scripts/compare-motion.ps1 -RenderDir $env:VR_DIR -Rounds 6 -Mode Draw
 ```
 
 脚本以 `c20d52dfc4cf1f9b2179018edaed700577e74840` 为 0.18.6，导出独立源码，在其原有测试中插入等价计时循环，保留旧渲染实现。两套发布优化构建分开编译，使用相同的 1600 × 900 输入。`target/motion-ab-*` 下的 `inputs.csv` 为输入哈希，`passes.csv` 为轮次结果，另有每个效果的原始文本。每轮交换先测版本。任何一轮失败、效果数不符或帧数不等都要调查。
@@ -70,11 +71,37 @@ if ($p.ExitCode) { throw 'Cannot render deck' }
 | --- | --- | --- |
 | Full | 每个效果从时间零起，按 60 Hz 采样至终点前一帧。加上动画初始化，累计所有合成耗时。终点由完整静态画面接管 | 同一课件的全部动画合成占用多少 CPU 时间 |
 | Sample | 每项取 16 个中间时刻，按耗时排序取第 9 个后求和。另存最慢值与初始化耗时。检查同版本多轮像素校验稳定性，并在 `pixels.csv` 并列两版全尺寸画面联合校验 | 与旧抽样方式对照，识别更改了画面的效果 |
+| Draw | 从基准版和当前提交分别构建，使用同一系统适配器。除 CPU 合成外还测纹理发布、上传、egui 绘制、D3D11 离屏合成与每个效果结束时一次读回。检查 `power.csv` 和末帧校验值 | 从动画初始化到离屏绘制需要多少时间 |
 | 六轮合计 | 各自累计六轮耗时，用基准版总耗时除以候选版总耗时 | 同一测试机与批次的合成加速比 |
 
-这是经过时间测量的合成循环，排除了导入、图层解码、GPU 上传、显示、混音与编码。不能将结果直接当作帧率或跨产品性能比较。逐帧对照应保留实际取得的时间戳，每个步骤只拟合一个起始时间，单独报告缺帧、状态改变和随机顺序差异。
+Full 和 Sample 排除了 GPU 上传。所有模式均排除导入、页面图层解码、真实显示器呈现、混音与编码。不能将结果直接当作帧率或跨产品性能比较。逐帧对照应保留实际取得的时间戳，每个步骤只拟合一个起始时间，单独报告缺帧、状态改变和随机顺序差异。
 
-## 4. 离线发行包
+## 4. 本机定长播放与录制
+
+用同一份非保密的测试片，在同一台电脑上依次运行两个程序。保留播放时钟、分辨率、帧率、音轨、显卡与电源状态，记录其他进程造成的负载。先核对素材 SHA-256。现场输出、推流和低配模式均保持关闭。以下示例使用解压后的 0.18.9 程序和至少 25 秒的 1080p29.97 测试片。在 PowerShell 新窗口中执行，退出后环境变量随窗口消失。
+
+```powershell
+$exe = (Resolve-Path '.\V-Rust-0.18.9.exe').Path
+$env:VRUST_BENCH_MEDIA = (Resolve-Path '.\sample.mp4').Path
+$job = New-Item -ItemType Directory -Path (Join-Path $env:TEMP ([guid]::NewGuid()))
+$env:TMP = $env:TEMP = $env:APPDATA = $env:LOCALAPPDATA = $job.FullName
+$env:VRUST_BENCH_FPS = '30000/1001'
+$env:VRUST_BENCH_HEIGHT = '1080'
+$env:VRUST_BENCH_SECONDS = '24'
+$env:VRUST_BENCH_PLAYBACK_ONLY = '1'
+$env:VRUST_BENCH_RESULT = Join-Path $job.FullName 'playback.json'
+Start-Process -FilePath $exe -ArgumentList '--benchmark' -WorkingDirectory $job.FullName -Wait
+Get-Content -LiteralPath $env:VRUST_BENCH_RESULT -Raw | ConvertFrom-Json
+```
+
+- `VRUST_BENCH_MEDIA` 指向本地文件。使用自选片时，报告路径必须是新文件。没有此参数时仍会生成内置测试片。设置页的自测使用内置片，测试时监听静音，录制仍取实际混音。
+- 仅播放模式不启动编码器，报告中 `playback_only=true` 与 `encoder_ok=false` 可以同时出现。每个 `samples` 样本依次为已经过毫秒、媒体位置毫秒、累计提交帧和累计丢弃帧。提交计数不代表外接屏已经显示。
+- `render.stage_elapsed_us` 保存测量期内每次节目画布实际完成绘制提交时距 TAKE 的微秒数。相邻项之差用于统计间隔，按从小到大第 `ceil(0.95 × n)` 项取 P95。D3D11 提交时间不包含显示器刷新。`stage_geometry_reuses` 是复用顶点与索引且仍重新绘制纹理的次数，`reused` 则是画面未变、整次绘制省下的次数。
+- 测试本地录制时另设新的报告路径，把 `VRUST_BENCH_PLAYBACK_ONLY` 改为 `0`，设置 `VRUST_BENCH_KEEP_RECORDING=1`，使用带连续非静音测试音的素材。结束后在临时目录找到 `*.record.mp4`，用 FFprobe 核对帧率、分辨率、AAC 声道和时长，用 FFmpeg 加 `-xerror` 完整解码，再检查音频中断。保留测试文件会占用磁盘。
+- 混合显卡电脑可用进程环境变量 `VRUST_GPU=high` 优先尝试高性能适配器，`VRUST_GPU=system` 采用系统选择。检查报告中的 `render.adapter`。不同显卡的使用百分比不能直接相加或换算成速度。
+- 与 vMix 对照时只在空白测试工程使用其本机 API，逐轮交替先后，使用操作系统进程树计数器。将时间轴进度、占用、现场输出是否完整分开记录。详细口径见[同机对照](COMPARISON.md)。
+
+## 5. 离线发行包
 
 ```powershell
 ./scripts/build-portable.ps1
