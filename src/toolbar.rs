@@ -203,8 +203,23 @@ impl Console {
         let lang = self.prefs.lang;
         let checking = self.identify || (!self.armed && !self.controls.preview_out);
         let busy = self.studio.session.is_some();
+        // The feed picker and output switch are separate hit areas. Only a
+        // hairline marks the split until the pointer enters either action.
+        for (a, b, height) in [
+            (bar.output, bar.picker, 12.),
+            (bar.picker, bar.black, 16.),
+            (bar.black, bar.mute, 12.),
+        ] {
+            let x = (a.right() + b.left()) * 0.5;
+            fill(
+                ui,
+                rect(x, a.center().y - height * 0.5, 1., height),
+                0,
+                BORDER,
+            );
+        }
         let (route, tint) = if !self.output {
-            (text::out_show_output(lang), Tone::Key)
+            (text::out_show_output(lang), Tone::Tool)
         } else if checking {
             (text::out_close_output(lang), Tone::Check)
         } else if self.controls.preview_out {
@@ -242,7 +257,13 @@ impl Console {
                 self.open_display(None);
             }
         }
-        let (menu, id) = picker(ui, bar.picker, "display", text::out_pick_hint(lang));
+        let (menu, id) = picker(
+            ui,
+            bar.picker,
+            "display",
+            text::out_pick_hint(lang),
+            Tone::Tool,
+        );
         popup_below_widget(ui, id, &menu, PopupCloseBehavior::CloseOnClick, |ui| {
             menu_layout(ui, 248.);
             ui.label(
@@ -407,7 +428,7 @@ impl Console {
         ] {
             let button = DeskKey {
                 icon: Some(if locked { Lock } else { ic }),
-                tone: if active { Tone::Program } else { Tone::Key },
+                tone: if active { Tone::Program } else { Tone::Tool },
                 enabled: !locked,
                 ..DeskKey::new(if active && !locked { action } else { title })
             };

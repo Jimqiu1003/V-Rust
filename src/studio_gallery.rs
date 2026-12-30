@@ -170,6 +170,19 @@ impl Desk {
         self.app.last_take = None;
         self.frame(vec![]);
         self.frame(vec![]);
+        for (area, name) in [
+            (b.output, "output-hover"),
+            (b.picker, "picker-hover"),
+            (b.mute, "mute-hover"),
+        ] {
+            self.frame(vec![Event::PointerMoved(area.center())]);
+            self.snapshot(dir, name);
+        }
+        self.pointer(b.black.center(), Primary, true);
+        self.snapshot(dir, "black-down");
+        self.pointer(s.bar.center(), Primary, false);
+        assert!(!self.app.output && !self.app.bus.dark() && !self.app.bus.silent());
+        assert_eq!(self.app.bus.program, before);
         self.frame(vec![Event::PointerMoved(s.takes[0].center())]);
         self.snapshot(dir, "take-hover");
         self.pointer(s.takes[0].center(), Primary, true);

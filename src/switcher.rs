@@ -295,7 +295,13 @@ impl Console {
     }
 
     fn pick_effect(&mut self, ui: &mut Ui, area: Rect) {
-        let (resp, id) = picker(ui, area, "effect", text::fx_pick_hint(self.prefs.lang));
+        let (resp, id) = picker(
+            ui,
+            area,
+            "effect",
+            text::fx_pick_hint(self.prefs.lang),
+            Tone::Key,
+        );
         #[cfg(feature = "smoke")]
         if self.smoke && std::env::var_os("VRUST_FX_CHECK").is_some() {
             ui.memory_mut(|m| m.open_popup(id));

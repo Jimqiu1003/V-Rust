@@ -8,6 +8,7 @@ use eframe::egui::*;
 #[derive(Clone, Copy, PartialEq)]
 pub(crate) enum Tone {
     Key,
+    Tool,
     Go,
     Chosen,
     Preview,
@@ -21,6 +22,7 @@ impl Tone {
     fn colors(self) -> (Color32, Color32) {
         match self {
             Self::Key => (SOFT, WHITE),
+            Self::Tool => (BG, TOOL_LABEL),
             Self::Go => (ICE, INK),
             Self::Chosen => (SELECTED, ICE),
             Self::Preview => (TALLY_PVW, GREEN_LIGHT),
@@ -29,6 +31,28 @@ impl Tone {
             Self::Panic => (PANIC_WELL, RED_LIGHT),
             Self::Latched => (RED, INK),
         }
+    }
+
+    fn surface(self, hot: bool, down: bool) -> (Color32, Color32) {
+        let (bg, fg) = self.colors();
+        if self == Self::Tool {
+            return if down {
+                (TOOL_DOWN, WHITE)
+            } else if hot {
+                (TOOL_HOVER, WHITE)
+            } else {
+                (bg, fg)
+            };
+        }
+        let bright = matches!(self, Self::Go | Self::Latched);
+        let bg = if down {
+            bg.lerp_to_gamma(BLACK, 0.19)
+        } else if hot {
+            bg.lerp_to_gamma(WHITE, if bright { 0.24 } else { 0.10 })
+        } else {
+            bg
+        };
+        (bg, fg)
     }
 }
 
@@ -61,9 +85,9 @@ impl<'a> DeskKey<'a> {
         };
         let res = ui.interact(r, ui.make_persistent_id(("desk-key", id)), sense);
         res.widget_info(|| WidgetInfo::labeled(WidgetType::Button, enabled, self.label));
-        let (mut bg, mut fg) = self.tone.colors();
         let hot = enabled && res.hovered();
         let down = enabled && res.is_pointer_button_down_on();
+        let (mut bg, mut fg) = self.tone.surface(hot, down);
         let bright = matches!(self.tone, Tone::Go | Tone::Latched);
         if !enabled {
             bg = if self.tone == Tone::Program {
@@ -76,12 +100,10 @@ impl<'a> DeskKey<'a> {
             } else {
                 INACTIVE
             };
-        } else if down {
-            bg = bg.lerp_to_gamma(BLACK, 0.19);
-        } else if hot {
-            bg = bg.lerp_to_gamma(WHITE, if bright { 0.24 } else { 0.10 });
         }
-        fill(ui, r, RADIUS, bg);
+        if self.tone != Tone::Tool || bg != BG {
+            fill(ui, r, RADIUS, bg);
+        }
         if enabled && res.has_focus() {
             edge(ui, r, RADIUS, if bright { WHITE } else { BLUE });
         } else if self.tone == Tone::Panic {
@@ -146,7 +168,13 @@ impl<'a> DeskKey<'a> {
     }
 }
 
-pub(crate) fn picker(ui: &mut Ui, area: Rect, kind: &'static str, tip: &str) -> (Response, Id) {
+pub(crate) fn picker(
+    ui: &mut Ui,
+    area: Rect,
+    kind: &'static str,
+    tip: &str,
+    tone: Tone,
+) -> (Response, Id) {
     let resp = ui
         .interact(
             area,
@@ -161,20 +189,14 @@ pub(crate) fn picker(ui: &mut Ui, area: Rect, kind: &'static str, tip: &str) -> 
         ui.memory_mut(|m| m.toggle_popup(id));
     }
     let open = ui.memory(|m| m.is_popup_open(id));
-    fill(
-        ui,
-        area,
-        RADIUS,
-        if open {
-            SELECTED
-        } else if resp.is_pointer_button_down_on() {
-            BG
-        } else if resp.hovered() {
-            HOVER
-        } else {
-            SOFT
-        },
-    );
+    let (bg, fg) = if open {
+        (SELECTED, ICE)
+    } else {
+        tone.surface(resp.hovered(), resp.is_pointer_button_down_on())
+    };
+    if tone != Tone::Tool || bg != BG {
+        fill(ui, area, RADIUS, bg);
+    }
     if resp.has_focus() {
         edge(ui, area, RADIUS, BLUE);
     }
@@ -182,7 +204,22 @@ pub(crate) fn picker(ui: &mut Ui, area: Rect, kind: &'static str, tip: &str) -> 
     let dy = if open { -2. } else { 2. };
     ui.painter().add(Shape::line(
         vec![p + vec2(-4., -dy), p + vec2(0., dy), p + vec2(4., -dy)],
-        Stroke::new(1.6_f32, if open { ICE } else { WHITE }),
+        Stroke::new(1.6_f32, fg),
     ));
     (resp, id)
+}
+
+#[test]
+fn idle_toolbar_blends_in_and_never_looks_armed() {
+    let idle = Tone::Tool.surface(false, false);
+    let hover = Tone::Tool.surface(true, false);
+    let held = Tone::Tool.surface(true, true);
+    assert_eq!(idle.0, BG);
+    assert_ne!(idle, hover);
+    assert_ne!(idle, held);
+    assert_ne!(held, hover);
+    assert!(hover.0.r() < SOFT.r() && held.0.r() < BG.r());
+    for tone in [Tone::Preview, Tone::Program, Tone::Check, Tone::Latched] {
+        assert_ne!(tone.surface(false, false).0, BG);
+    }
 }

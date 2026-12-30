@@ -4,6 +4,11 @@ pub const fn rgb(v: u32) -> Color32 {
     Color32::from_rgb((v >> 16) as u8, (v >> 8) as u8, v as u8)
 }
 pub const BG: Color32 = rgb(0x171819);
+// Idle top tools share the surrounding graphite surface. The transport keys
+// live on a different surface and need to stay distinguishable at rest.
+pub const TOOL_LABEL: Color32 = rgb(0xc5c8cd);
+pub const TOOL_HOVER: Color32 = rgb(0x292b2e);
+pub const TOOL_DOWN: Color32 = rgb(0x101113);
 pub const PANEL: Color32 = rgb(0x28292e);
 pub const SOFT: Color32 = rgb(0x34363b);
 pub const TALLY_PGM: Color32 = rgb(0x662f2e);
