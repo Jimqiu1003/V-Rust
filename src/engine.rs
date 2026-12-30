@@ -111,6 +111,7 @@ impl Stream {
         let path = path.to_owned();
         let (tx, rx) = bounded(3);
         thread::spawn(move || {
+            let _task = stage_gpu::PlaybackTask::enter();
             let mut resume = at;
             let mut playing = || -> Result<(), String> {
                 let mut reader =

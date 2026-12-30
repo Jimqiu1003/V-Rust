@@ -28,6 +28,9 @@ pub struct BenchConfig {
     pub clip: PathBuf,
     pub record: PathBuf,
     pub result: PathBuf,
+    pub input: Option<PathBuf>,
+    pub playback_only: bool,
+    pub keep_recording: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -54,7 +57,22 @@ pub struct BenchmarkReport {
     pub encoder_result: String,
     pub recorded_bytes: u64,
     pub grade: String,
+    #[serde(default)]
+    pub playback_only: bool,
+    #[serde(default)]
+    pub media_ms: u64,
+    #[serde(default)]
+    pub measured_ms: u64,
+    #[serde(default)]
+    pub frame_size: [usize; 2],
+    #[serde(default)]
+    pub gpu_video: bool,
+    #[serde(default)]
+    pub samples: Vec<Sample>,
 }
+
+/// [elapsed milliseconds, media position in milliseconds, submissions, dropped].
+pub type Sample = [u64; 4];
 
 #[derive(Clone, Copy)]
 pub enum BenchPhase {
@@ -69,6 +87,8 @@ pub struct BenchRun {
     pub cfg: BenchConfig,
     pub id: usize,
     pub phase: BenchPhase,
+    preparing_since: Instant,
+    pub samples: Vec<Sample>,
 }
 
 impl BenchConfig {
@@ -93,7 +113,11 @@ impl BenchConfig {
             .map(PathBuf::from)
             .unwrap_or_else(|| std::env::temp_dir().join("vrust-benchmark.json"));
         let pid = std::process::id();
-        let base = std::env::temp_dir().join(format!("vrust-benchmark-{pid}"));
+        let salt = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let base = std::env::temp_dir().join(format!("vrust-benchmark-{pid}-{salt}"));
         Some(Self {
             fps,
             height,
@@ -101,6 +125,9 @@ impl BenchConfig {
             clip: base.with_extension("mp4"),
             record: base.with_extension("record.mp4"),
             result,
+            input: std::env::var_os("VRUST_BENCH_MEDIA").map(PathBuf::from),
+            playback_only: std::env::var("VRUST_BENCH_PLAYBACK_ONLY").is_ok_and(|s| s == "1"),
+            keep_recording: std::env::var("VRUST_BENCH_KEEP_RECORDING").is_ok_and(|s| s == "1"),
         })
     }
 }
@@ -117,6 +144,16 @@ fn parse_fps(text: &str) -> Option<Fps> {
 
 /// Generate a representative 1080p H.264/AAC scene at the requested frame rate.
 pub fn prepare(cfg: &BenchConfig) -> Result<(), String> {
+    if let Some(path) = &cfg.input {
+        if !path.is_file() || cfg.result.exists() {
+            return Err("Use a local video and a new report path".into());
+        }
+        let probe = media::probe_with_legacy(path.clone(), false)?;
+        if !matches!(probe.kind, crate::media::Kind::Clip) || probe.length < cfg.seconds {
+            return Err("Input must cover the requested video duration".into());
+        }
+        return Ok(());
+    }
     let rate = cfg.fps.ffmpeg();
     let duration = format!("{:.3}", cfg.seconds + 1.5);
     let mut cmd = media::command("ffmpeg");
@@ -147,7 +184,7 @@ pub fn prepare(cfg: &BenchConfig) -> Result<(), String> {
         "-b:a",
         "128k",
         "-shortest",
-        "-y",
+        "-n",
     ])
     .arg(&cfg.clip);
     let status = cmd
@@ -170,7 +207,17 @@ fn write_report(cfg: &BenchConfig, report: &BenchmarkReport) {
     }
     match serde_json::to_vec_pretty(report) {
         Ok(bytes) => {
-            if let Err(e) = fs::write(&cfg.result, bytes) {
+            let saved = if cfg.input.is_some() {
+                use std::io::Write;
+                fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&cfg.result)
+                    .and_then(|mut f| f.write_all(&bytes))
+            } else {
+                fs::write(&cfg.result, bytes)
+            };
+            if let Err(e) = saved {
                 eprintln!("benchmark result write: {e}");
             }
         }
@@ -199,6 +246,12 @@ pub fn write_error(cfg: &BenchConfig, message: &str) {
         encoder_repeats: 0,
         encoder_ok: false,
         encoder_result: message.to_owned(),
+        playback_only: cfg.playback_only,
+        media_ms: 0,
+        measured_ms: 0,
+        frame_size: [0, 0],
+        gpu_video: false,
+        samples: Vec::new(),
         recorded_bytes: 0,
         grade: "D · 未通过".into(),
     };
@@ -218,11 +271,13 @@ impl Console {
         self.studio.fps = Some(cfg.fps);
         self.studio.out_height = cfg.height;
         let id = self.next;
-        self.enqueue(vec![cfg.clip.clone()]);
+        self.enqueue(vec![cfg.input.as_ref().unwrap_or(&cfg.clip).clone()]);
         self.bench_run = Some(BenchRun {
             cfg,
             id,
             phase: BenchPhase::Waiting,
+            preparing_since: Instant::now(),
+            samples: Vec::new(),
         });
         self.note = crate::text::tr(
             "性能测试运行中：正在导入测试场景…",
@@ -239,6 +294,19 @@ impl Console {
         let phase = run.phase;
         let id = run.id;
         let seconds = run.cfg.seconds;
+        let playback_only = run.cfg.playback_only;
+        if matches!(phase, BenchPhase::Waiting | BenchPhase::Arming)
+            && run.preparing_since.elapsed() >= Duration::from_secs(30)
+        {
+            write_error(
+                &run.cfg,
+                "Benchmark timed out waiting for the first picture",
+            );
+            self.bench_run = None;
+            self.exit = true;
+            ctx.send_viewport_cmd(eframe::egui::ViewportCommand::Close);
+            return;
+        }
         match phase {
             BenchPhase::Waiting => {
                 if self.jobs.busy == 0 && self.sources.iter().any(|s| s.id == id) {
@@ -257,12 +325,17 @@ impl Console {
                 if self.decks[0].id == id && self.decks[0].ready() && self.ready() {
                     let result = self.take(Fx::Cut);
                     if result == TakeResult::Executed {
+                        // TAKE happens after this pass's Deck::tick. Let the
+                        // new program clock set its deadline immediately.
+                        ctx.request_repaint();
                         let record = self
                             .bench_run
                             .as_ref()
                             .map(|r| r.cfg.record.clone())
                             .unwrap_or_default();
-                        self.start_encoder(Some(record));
+                        if !playback_only {
+                            self.start_encoder(Some(record));
+                        }
                         self.note = crate::text::tr(
                             "性能测试运行中：正在测量当前设置…",
                             "Benchmark running: measuring current settings…",
@@ -277,21 +350,32 @@ impl Console {
                 }
             }
             BenchPhase::Running { started } => {
-                if self.studio.session.is_none() {
-                    if let Some(run) = self.bench_run.as_mut() {
-                        run.phase = BenchPhase::Finishing {
-                            started: Instant::now(),
-                            early_error: true,
-                        };
-                    }
-                } else if started.elapsed().as_secs_f64() >= seconds {
+                let now = started.elapsed();
+                let elapsed = now.as_millis() as u64;
+                let d = &self.decks[1];
+                let early_error = d.error || (!playback_only && self.studio.session.is_none());
+                let done = early_error || now.as_secs_f64() >= seconds;
+                if let Some(run) = self.bench_run.as_mut()
+                    && (run.samples.is_empty() || elapsed >= run.samples.len() as u64 * 250 || done)
+                {
+                    run.samples.push([
+                        elapsed,
+                        (d.pos * 1000.).round() as u64,
+                        d.submitted,
+                        d.dropped,
+                    ]);
+                }
+                if done {
+                    // Do not count frames decoded while FFmpeg is flushing a
+                    // finished recording as part of the measured playback.
+                    self.decks[1].playing = false;
                     if let Some(session) = &mut self.studio.session {
                         session.finish();
                     }
                     if let Some(run) = self.bench_run.as_mut() {
                         run.phase = BenchPhase::Finishing {
                             started: Instant::now(),
-                            early_error: false,
+                            early_error,
                         };
                     }
                 }
@@ -308,7 +392,9 @@ impl Console {
                     let report = self.build_benchmark_report(early_error);
                     if let Some(run) = &self.bench_run {
                         write_report(&run.cfg, &report);
-                        let _ = fs::remove_file(&run.cfg.record);
+                        if !run.cfg.keep_recording && !run.cfg.playback_only {
+                            let _ = fs::remove_file(&run.cfg.record);
+                        }
                     }
                     if let Some(run) = self.bench_run.as_mut() {
                         run.phase = BenchPhase::Done;
@@ -322,7 +408,15 @@ impl Console {
         if let Some(run) = self.bench_run.as_ref()
             && !matches!(run.phase, BenchPhase::Done)
         {
-            ctx.request_repaint_after(Duration::from_millis(30));
+            // The media clock already requests every due frame. Only schedule
+            // an independent deadline for the end (and a stalled-source poll).
+            let wake = match run.phase {
+                BenchPhase::Running { started } => Duration::from_secs_f64(run.cfg.seconds)
+                    .saturating_sub(started.elapsed())
+                    .min(Duration::from_millis(125)),
+                _ => Duration::from_millis(30),
+            };
+            ctx.request_repaint_after(wake);
         }
     }
 
@@ -337,14 +431,17 @@ impl Console {
         };
         let finished = self.studio.result == crate::text::en_finished(crate::text::Lang::Zh)
             || self.studio.result == crate::text::en_finished(crate::text::Lang::En);
-        let encoder_ok = finished && !early_error;
+        let playback_only = self.bench_run.as_ref().is_some_and(|r| r.cfg.playback_only);
+        let encoder_ok = !playback_only && finished && !early_error;
         let recorded_bytes = self
             .bench_run
             .as_ref()
             .and_then(|run| fs::metadata(&run.cfg.record).ok())
             .map(|m| m.len())
             .unwrap_or(0);
-        let grade = if !encoder_ok || recorded_bytes == 0 {
+        let grade = if (playback_only && (d.error || d.submitted == 0))
+            || (!playback_only && (!encoder_ok || recorded_bytes == 0))
+        {
             "D · 未通过"
         } else if dropped == 0 {
             "A · 流畅"
@@ -359,7 +456,7 @@ impl Console {
             version: env!("CARGO_PKG_VERSION").into(),
             timestamp: now_secs(),
             seconds: cfg.map(|c| c.seconds).unwrap_or(BENCH_SECONDS),
-            source_fps: cfg.map(|c| c.fps.label()).unwrap_or_default(),
+            source_fps: d.fps.label(),
             output_fps: self.output_fps().label(),
             output_height: self.studio.out_height,
             low_end: self.prefs.low_end,
@@ -376,7 +473,25 @@ impl Console {
                 .repeated
                 .load(std::sync::atomic::Ordering::Relaxed),
             encoder_ok,
-            encoder_result: self.studio.result.clone(),
+            encoder_result: if playback_only {
+                String::new()
+            } else {
+                self.studio.result.clone()
+            },
+            playback_only,
+            media_ms: (d.pos * 1000.).round() as u64,
+            measured_ms: self
+                .bench_run
+                .as_ref()
+                .and_then(|r| r.samples.last())
+                .map_or(0, |v| v[0]),
+            frame_size: d.frame_size,
+            gpu_video: d.gpu_video,
+            samples: self
+                .bench_run
+                .as_ref()
+                .map(|r| r.samples.clone())
+                .unwrap_or_default(),
             recorded_bytes,
             grade: grade.into(),
         }
@@ -425,6 +540,9 @@ impl Console {
         self.jobs.run(ctx, move || {
             let mut cmd = Command::new(exe);
             cmd.arg("--benchmark")
+                .env_remove("VRUST_BENCH_MEDIA")
+                .env_remove("VRUST_BENCH_KEEP_RECORDING")
+                .env_remove("VRUST_BENCH_PLAYBACK_ONLY")
                 .env("VRUST_BENCH_FPS", &fps)
                 .env("VRUST_BENCH_HEIGHT", height.to_string())
                 .env("VRUST_BENCH_SECONDS", format!("{seconds:.1}"))
@@ -434,7 +552,7 @@ impl Console {
             let result = match cmd.status() {
                 Ok(status) if status.success() => fs::read(&result_path)
                     .ok()
-                    .and_then(|b| serde_json::from_slice::<BenchmarkReport>(&b).ok())
+                    .and_then(|b| serde_json::from_slice::<Box<BenchmarkReport>>(&b).ok())
                     .ok_or_else(|| {
                         tr("性能测试未生成结果", "Benchmark produced no result").to_owned()
                     }),
@@ -455,6 +573,37 @@ impl Console {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn custom_benchmark_never_truncates_media_or_existing_reports() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("source.mp4");
+        let contents = b"preserve even when probe fails";
+        fs::write(&file, contents).unwrap();
+        let mut cfg = BenchConfig {
+            fps: Fps::new(30000, 1001),
+            height: 1080,
+            seconds: 10.,
+            clip: dir.path().join("generated.mp4"),
+            record: dir.path().join("capture.mp4"),
+            result: file.clone(),
+            input: Some(file.clone()),
+            playback_only: true,
+            keep_recording: false,
+        };
+        let failure = prepare(&cfg).unwrap_err();
+        write_error(&cfg, &failure);
+        assert_eq!(fs::read(&file).unwrap(), contents);
+        cfg.result = dir.path().join("report.json");
+        write_error(&cfg, "fixture failed");
+        let old = fs::read(&cfg.result).unwrap();
+        let report: BenchmarkReport = serde_json::from_slice(&old).unwrap();
+        assert!(!report.encoder_ok);
+        write_error(&cfg, "second run");
+        assert_eq!(fs::read(cfg.result).unwrap(), old);
+        assert_eq!(fs::read(&file).unwrap(), contents);
+        assert!(!cfg.clip.exists() && !cfg.record.exists());
+    }
 
     #[test]
     fn benchmark_accepts_integer_and_rational_rates() {

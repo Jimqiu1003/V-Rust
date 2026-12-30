@@ -205,7 +205,9 @@ impl Deck {
         (self.shown + 1).max(0)
     }
     pub fn reset_clock(&mut self) {
-        self.last = None;
+        // A cued picture is already visible at TAKE. Count elapsed time from
+        // this point, even if the next UI pass is delayed by a busy machine.
+        self.last = (self.playing && self.ready()).then(Instant::now);
         self.wait = None;
     }
     pub fn set_clock(&mut self, clock: Option<crate::audio::Clock>) {
@@ -215,8 +217,7 @@ impl Deck {
     }
     pub fn toggle(&mut self) {
         self.playing = !self.playing;
-        self.wait = None;
-        self.last = None;
+        self.reset_clock();
     }
     pub fn tick(&mut self, ctx: &Context, length: f64) -> Tick {
         let now = Instant::now();

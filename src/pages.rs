@@ -970,6 +970,53 @@ mod tests {
         assert_eq!(app.decks[1].step, 0);
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn printed_pdf_requires_complete_closed_output() {
+        const SCRIPT: &str = include_str!("../scripts/render.ps1");
+        let start = SCRIPT.find("function Open-PrintedSlidePdf").unwrap();
+        let end = SCRIPT.find("$inputFile = $null").unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let script = format!(
+            "$ErrorActionPreference='Stop'\n{}\n{}",
+            &SCRIPT[start..end],
+            r#"
+$path = $env:VR_PDF_TEST
+if (Open-PrintedSlidePdf $path) { throw 'missing file' }
+[IO.File]::WriteAllText($path, "%PDF-1.7" + [char]10 + "incomplete")
+if (Open-PrintedSlidePdf $path) { throw 'truncated file' }
+[IO.File]::WriteAllText($path, "invalid" + [char]10 + "%%EOF")
+if (Open-PrintedSlidePdf $path) { throw 'invalid header' }
+[IO.File]::WriteAllText($path, "%PDF-1.7" + [char]10 + ("x"*2000) + [char]10 + "%%EOF" + [char]10)
+$writing = [IO.File]::OpenWrite($path)
+try { if (Open-PrintedSlidePdf $path) { throw 'file still open' } }
+finally { $writing.Dispose() }
+$otherReader = [IO.File]::OpenRead($path)
+try { $read = Open-PrintedSlidePdf $path }
+finally { $otherReader.Dispose() }
+if (!$read -or $read.Position -ne 0 -or $read.ReadByte() -ne 37) { throw 'missing complete file' }
+try {
+    $unexpected = [IO.File]::OpenWrite($path)
+    $unexpected.Dispose()
+    throw 'allowed writes during conversion'
+} catch [IO.IOException] {}
+$read.Dispose()
+[IO.File]::AppendAllText($path, 'still writing')
+if (Open-PrintedSlidePdf $path) { throw 'invalid trailer' }
+"#
+        );
+        let shell = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
+        let status = Command::new(format!(
+            r"{shell}\System32\WindowsPowerShell\v1.0\powershell.exe"
+        ))
+        .creation_flags(0x08000000)
+        .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+        .env("VR_PDF_TEST", dir.path().join("check.pdf"))
+        .status()
+        .unwrap();
+        assert!(status.success());
+    }
+
     #[test]
     #[ignore = "requires installed Microsoft Edge"]
     fn html_static_pages() {

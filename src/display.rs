@@ -211,7 +211,7 @@ impl Console {
                 "{} {:.1} ms · {} {:.1} ms · {} {:.1} ms · {} {:.1}/s",
                 tr("提交", "Submit"),
                 stats.draw_ms,
-                tr("回读", "Readback"),
+                tr("回读提交", "Readback submit"),
                 stats.readback_ms,
                 tr("控制台", "Console"),
                 stats.console_ms,

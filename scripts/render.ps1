@@ -3,6 +3,31 @@ $ErrorActionPreference='Stop'
 trap { [Console]::Error.WriteLine($_.Exception.GetBaseException().ToString()); exit 1 }
 $file=$env:VR_FILE
 $dir=$env:VR_DIR
+# Edge can hold a headless process open long after publishing its PDF.
+# Deny writers and replacement until WinRT is done. Other readers (e.g. an
+# indexer) must not delay conversion. Keep the handle to avoid a reopen race.
+function Open-PrintedSlidePdf([string]$Path) {
+    if (![IO.File]::Exists($Path)) { return $null }
+    try {
+        $stream = [IO.File]::Open($Path,'Open','Read','Read')
+    } catch [IO.IOException] { return $null }
+    $ready = $false
+    try {
+        if ($stream.Length -lt 12) { return $null }
+        $head = New-Object byte[] 5
+        if ($stream.Read($head,0,5) -ne 5 -or [Text.Encoding]::ASCII.GetString($head) -cne '%PDF-') { return $null }
+        $size = [int][Math]::Min(1024L,$stream.Length)
+        $tail = New-Object byte[] $size
+        $stream.Position = $stream.Length - $size
+        if ($stream.Read($tail,0,$size) -ne $size -or [Text.Encoding]::ASCII.GetString($tail) -cnotmatch '(?:\r|\n)%%EOF\s*\z') { return $null }
+        $stream.Position = 0
+        $ready = $true
+        return $stream
+    } finally {
+        if (!$ready) { $stream.Dispose() }
+    }
+}
+$inputFile = $null
 if([IO.Path]::GetExtension($file) -eq '.key'){
     # Only accept an embedded PDF. A cover JPEG is not a presentation.
     Add-Type -AssemblyName System.IO.Compression.FileSystem
@@ -46,9 +71,18 @@ if([IO.Path]::GetExtension($file) -in '.html','.htm'){
     $start.CreateNoWindow=$true
     $start.Arguments='--headless=new --no-first-run --no-default-browser-check --disable-extensions --disable-background-networking --disable-sync --no-pdf-header-footer "--user-data-dir={0}\profile" "--print-to-pdf={1}" "{2}"' -f $dir,$file,$uri
     $process=[Diagnostics.Process]::Start($start)
-    $process.WaitForExit()
-    $process.Dispose()
-    if(!(Test-Path -LiteralPath $file)){throw 'Edge could not render HTML'}
+    try {
+        do {
+            $exited = $process.WaitForExit(100)
+            $inputFile = Open-PrintedSlidePdf $file
+        } while (!$inputFile -and !$exited)
+        if (!$inputFile) { throw 'Edge could not render a complete PDF' }
+        # Only this print job, started above with a unique temporary profile.
+        if (!$exited -and !$process.WaitForExit(500)) {
+            try { $process.Kill() } catch [InvalidOperationException] {}
+            [void]$process.WaitForExit(1000)
+        }
+    } finally { $process.Dispose() }
 }
 if($file.EndsWith('.pdf',[StringComparison]::OrdinalIgnoreCase)){
     Add-Type -AssemblyName System.Runtime.WindowsRuntime
@@ -60,7 +94,7 @@ if($file.EndsWith('.pdf',[StringComparison]::OrdinalIgnoreCase)){
         $m.MakeGenericMethod($type).Invoke($null,@($op)).GetAwaiter().GetResult()
     }
     # Open using the desktop file handle so WinRT does not need a StorageFile broker.
-    $inputFile=[IO.File]::OpenRead($file)
+    if (!$inputFile) { $inputFile=[IO.File]::OpenRead($file) }
     $inputStream=[IO.WindowsRuntimeStreamExtensions]::AsRandomAccessStream($inputFile)
     $pdf=Wait-ObjectTask ([Windows.Data.Pdf.PdfDocument]::LoadFromStreamAsync($inputStream)) ([Windows.Data.Pdf.PdfDocument])
     for($i=0;$i -lt $pdf.PageCount;$i++){

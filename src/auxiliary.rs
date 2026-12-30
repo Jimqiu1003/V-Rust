@@ -74,7 +74,19 @@ impl Console {
             self.note = crate::text::out_missing(self.prefs.lang).into();
             return;
         }
-        if !self.output && self.studio.session.is_none() {
+        // The playback benchmark must composite the same full-size clean
+        // picture as recording, even when the monitor window is minimized.
+        // This only uses the native offscreen surface, never an audience HWND.
+        let measure_program = crate::engine::active()
+            && self.bench_run.as_ref().is_some_and(|run| {
+                run.cfg.playback_only
+                    && matches!(
+                        run.phase,
+                        crate::benchmark::BenchPhase::Running { .. }
+                            | crate::benchmark::BenchPhase::Finishing { .. }
+                    )
+            });
+        if !self.output && self.studio.session.is_none() && !measure_program {
             self.studio.stage_pixels = Vec2::ZERO;
             return;
         }

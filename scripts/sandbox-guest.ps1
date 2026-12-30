@@ -26,7 +26,14 @@ function Confirm-Files([string]$Base, [string]$List) {
     if ($names.Count -eq 0) { throw "Empty manifest $List" }
     Write-Check "Verified $($names.Count) files in $Base"
 }
+function Assert-IdleStudio([string]$Label) {
+    # A second console keeps rendering even when its window is behind the test.
+    $running = @(Get-Process -Name 'V-Rust-*' -ErrorAction SilentlyContinue)
+    if ($running.Count) { throw "Concurrent V-Rust process before $Label" }
+    Write-Check "$Label no other V-Rust process"
+}
 function Invoke-OfflinePlayback([string]$Folder, [string]$Label) {
+    Assert-IdleStudio $Label
     $env:VRUST_BENCH_RESULT = Join-Path $work "$Label.json"
     $p = Start-Process -FilePath "$Folder\$exeName" -ArgumentList '--benchmark' -PassThru -WindowStyle Hidden -WorkingDirectory $Folder
     if ($p.ProcessorAffinity.ToInt64() -ne 15) { throw 'Expected four logical processors' }
@@ -87,9 +94,7 @@ try {
     $lite = "$work\win64-lite"
     if ((Get-FileHash -LiteralPath "$full\$exeName").Hash -ne (Get-FileHash -LiteralPath "$lite\$exeName").Hash) { throw 'Different application binaries' }
     if ((Test-Path "$lite\ffmpeg.exe") -or (Test-Path "$lite\ffprobe.exe")) { throw 'Unexpected tools in Lite' }
-    Test-PlainLaunch $full 'Full'
     Invoke-OfflinePlayback $full 'Full'
-    Test-PlainLaunch $lite 'Lite before adding tools'
     $liteMedia = "$work\Lite with tools"
     Copy-Item -LiteralPath $lite -Destination $liteMedia -Recurse
     foreach ($tool in 'ffmpeg.exe','ffprobe.exe','FFmpeg-LICENSE.txt') { Copy-Item -LiteralPath "$full\$tool" -Destination $liteMedia }
@@ -115,10 +120,16 @@ try {
     }
     Write-Check 'Uninstall removed the app and preserved the user project'
     if (Test-Path -LiteralPath "$PSScriptRoot\hall-ab.ps1") {
+        Assert-IdleStudio 'Historical comparison'
         Write-Check 'Starting optional historical comparison'
         & "$PSScriptRoot\hall-ab.ps1" -Results $log -Candidate $Version
         Write-Check 'Historical comparison complete'
     }
+    # Interactive launch checks run last. Leave the two test windows for
+    # inspection in this disposable guest without affecting timed workloads.
+    if ((Test-Path "$lite\ffmpeg.exe") -or (Test-Path "$lite\ffprobe.exe")) { throw 'Lite was modified' }
+    Test-PlainLaunch $full 'Full'
+    Test-PlainLaunch $lite 'Lite without tools'
     Write-Check 'PASS'
 } catch {
     $_ | Out-String | Set-Content -LiteralPath "$log\failure.txt" -Encoding UTF8

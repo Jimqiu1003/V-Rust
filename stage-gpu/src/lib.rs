@@ -3,9 +3,13 @@ mod bands;
 mod blend;
 pub use bands::bands;
 mod pipeline;
+mod playback;
+pub use playback::PlaybackTask;
+mod readback;
 pub use blend::crossfade_reuse;
 pub use blend::over;
 pub use blend::rotate_slide;
+pub use readback::Readback;
 #[cfg(test)]
 mod tests;
 mod video;
@@ -14,7 +18,7 @@ mod transfer;
 pub use transfer::{decoder_pipe, expand_rgb};
 
 use egui::{ColorImage, ImageData, TextureId};
-use pipeline::{Pipeline, Scene};
+use pipeline::{Change, Geometry, Pipeline, Scene};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::{collections::HashMap, sync::Arc};
 use windows::{
@@ -42,8 +46,38 @@ pub struct Device {
     dev: ID3D11Device,
     ctx: ID3D11DeviceContext,
 }
+fn prefer_high_performance(setting: Option<&str>, plugged_in: bool) -> bool {
+    match setting {
+        Some("high") => true,
+        Some("system") => false,
+        _ => plugged_in,
+    }
+}
+
+fn preferred_adapter() -> Result<IDXGIAdapter> {
+    use windows::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
+    let mut power = SYSTEM_POWER_STATUS::default();
+    // SAFETY: the power status is an owned, initialized output. Query the
+    // DXGI 1.6 interface at runtime so older Windows builds can fall back.
+    unsafe {
+        let plugged_in = GetSystemPowerStatus(&mut power).is_ok()
+            && power.ACLineStatus == 1
+            && power.SystemStatusFlag == 0;
+        if !prefer_high_performance(std::env::var("VRUST_GPU").ok().as_deref(), plugged_in) {
+            return Err(invalid("system GPU preference"));
+        }
+        let factory: IDXGIFactory6 = CreateDXGIFactory1()?;
+        let adapter: IDXGIAdapter1 =
+            factory.EnumAdapterByGpuPreference(0, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE)?;
+        if adapter.GetDesc1()?.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0 {
+            return Err(invalid("software adapter"));
+        }
+        adapter.cast()
+    }
+}
+
 impl Device {
-    fn new(driver: D3D_DRIVER_TYPE) -> Result<Self> {
+    fn new(driver: D3D_DRIVER_TYPE, adapter: Option<&IDXGIAdapter>) -> Result<Self> {
         let mut dev = None;
         let mut ctx = None;
         // SAFETY: device and context are paired COM outputs. Enable D3D's critical
@@ -59,7 +93,7 @@ impl Device {
                 dev = None;
                 ctx = None;
                 outcome = D3D11CreateDevice(
-                    None,
+                    adapter,
                     driver,
                     HMODULE::default(),
                     flags,
@@ -172,10 +206,20 @@ pub struct Renderer {
 }
 impl Renderer {
     pub fn new() -> Result<Self> {
+        // Try a complete renderer, not just the adapter. A failed shader or
+        // feature-level check must leave the original hardware path available.
+        if let Ok(adapter) = preferred_adapter()
+            && let Ok(renderer) =
+                Device::new(D3D_DRIVER_TYPE_UNKNOWN, Some(&adapter)).and_then(Self::with_device)
+        {
+            return Ok(renderer);
+        }
         Self::with_driver(D3D_DRIVER_TYPE_HARDWARE)
     }
     fn with_driver(driver: D3D_DRIVER_TYPE) -> Result<Self> {
-        let gpu = Device::new(driver)?;
+        Self::with_device(Device::new(driver, None)?)
+    }
+    fn with_device(gpu: Device) -> Result<Self> {
         let pipeline = Pipeline::new(&gpu.dev)?;
         Ok(Self {
             gpu,
@@ -270,6 +314,10 @@ impl Renderer {
         );
         Ok(())
     }
+    /// Draw calls in the most recent submitted view (unchanged views reuse it).
+    pub fn batch_count(&self) -> usize {
+        self.pipeline.batch_count()
+    }
     pub fn free(&mut self, id: TextureId) {
         self.textures.remove(&id);
     }
@@ -286,11 +334,14 @@ impl Renderer {
             return Err(invalid("surface device mismatch"));
         }
         let scene = Scene::new(ppp, jobs, &self.textures)?;
-        if !force && surface.last.as_ref() == Some(&scene) {
+        let change = scene.change_from(surface.last.as_ref());
+        if !force && change == Change::Unchanged {
             return Ok(false);
         }
+        // A failed buffer update must not validate a stale geometry cache.
+        surface.last = None;
         self.pipeline
-            .draw(&self.gpu, surface, &scene, &self.textures)?;
+            .draw(&self.gpu, surface, change, &scene, &self.textures)?;
         surface.last = Some(scene);
         Ok(true)
     }
@@ -303,11 +354,16 @@ pub struct Surface {
     buffer: Option<ID3D11Texture2D>,
     staging: Option<ID3D11Texture2D>,
     last: Option<Scene>,
+    geometry: Geometry,
     swap: Option<IDXGISwapChain1>,
     // The swapchain must be released before its HWND.
     _window: Option<Arc<dyn HasWindowHandle>>,
 }
 impl Surface {
+    /// Last submitted draw, excluding unchanged scenes which were skipped.
+    pub fn reused_geometry(&self) -> bool {
+        self.geometry.reused
+    }
     pub fn offscreen(gpu: &Device, size: [u32; 2]) -> Result<Self> {
         let mut s = Self {
             gpu: gpu.clone(),
@@ -316,6 +372,7 @@ impl Surface {
             buffer: None,
             staging: None,
             last: None,
+            geometry: Geometry::new(),
             swap: None,
             _window: None,
         };
@@ -362,6 +419,7 @@ impl Surface {
             buffer: None,
             staging: None,
             last: None,
+            geometry: Geometry::new(),
             swap: Some(swap),
             _window: Some(window),
         };

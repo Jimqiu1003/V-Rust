@@ -854,10 +854,14 @@ impl Console {
             }
         }
         // A playhead-relative deadline avoids adding render time to each period.
+        // egui subtracts the predicted presentation interval. Our D3D loop
+        // uses absolute deadlines and a 1 ms prediction, so compensate here
+        // rather than waking just before the next source frame is eligible.
         let mut ms = self.decks[..2]
             .iter()
             .filter_map(Deck::deadline_ms)
             .min()
+            .map(|ms| ms + u64::from(engine::active()))
             .unwrap_or(if self.decks[2].playing { 40 } else { 1000 });
         if self.countdown.is_some() {
             ms = ms.min(100);
@@ -1269,7 +1273,10 @@ fn main() -> eframe::Result {
         },
         None => None,
     };
-    let bench_clip = bench_cfg.as_ref().map(|c| c.clip.clone());
+    let bench_clip = bench_cfg
+        .as_ref()
+        .filter(|c| c.input.is_none())
+        .map(|c| c.clip.clone());
     let options = eframe::NativeOptions {
         viewport: ViewportBuilder::default()
             .with_maximized(

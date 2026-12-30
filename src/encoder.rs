@@ -3,20 +3,49 @@
 /// language, like the media and document diagnostics.
 const L: crate::text::Lang = crate::text::Lang::Zh;
 
+mod mux;
+
 use crate::{Console, Dialog, media};
 use crossbeam_channel::{Receiver, Sender, bounded};
 use eframe::egui::*;
 use std::{
-    io::Write,
-    net::TcpListener,
     path::PathBuf,
     process::Stdio,
     sync::{Arc, atomic::Ordering},
     thread,
     time::{Duration, Instant},
 };
+#[derive(Clone)]
+pub(crate) enum Capture {
+    Pixels(Arc<ColorImage>),
+    Gpu(Arc<stage_gpu::Readback>),
+}
+impl Capture {
+    fn size(&self) -> [usize; 2] {
+        match self {
+            Self::Pixels(img) => img.size,
+            Self::Gpu(img) => img.size(),
+        }
+    }
+    fn write(
+        &self,
+        mux: &mut mux::Mux<impl std::io::Write>,
+        scratch: &mut Vec<u8>,
+        pcm: &[f32],
+    ) -> std::io::Result<()> {
+        match self {
+            Self::Pixels(img) => mux.push(rgba_bytes(img), pcm),
+            Self::Gpu(img) => img
+                .with_rgba(scratch, |rgba| mux.push(rgba, pcm))
+                .map_err(std::io::Error::other)?,
+        }
+    }
+}
+
+pub(crate) type TimedCapture = (Instant, Capture);
+
 pub struct Session {
-    frames: Sender<Arc<ColorImage>>,
+    frames: Sender<TimedCapture>,
     result: Receiver<Result<(), String>>,
     stop: Sender<()>,
     started: Instant,
@@ -34,6 +63,17 @@ struct EncodeRequest {
     out_height: u16,
 }
 impl Session {
+    fn completed(rx: &Receiver<Result<(), String>>) -> Option<Result<(), String>> {
+        match rx.try_recv() {
+            Ok(outcome) => Some(outcome),
+            Err(crossbeam_channel::TryRecvError::Empty) => None,
+            // A worker that vanished without its final status cannot leave
+            // the console waiting forever or the PCM tap running.
+            Err(crossbeam_channel::TryRecvError::Disconnected) => {
+                Some(Err(crate::text::en_interrupted(L).into()))
+            }
+        }
+    }
     pub fn label(&self, lang: crate::text::Lang) -> String {
         let kind = if self.stopping {
             crate::text::en_muxing(lang)
@@ -44,6 +84,9 @@ impl Session {
         };
         let t = self.started.elapsed().as_secs();
         format!("{kind}  {:02}:{:02}:{:02}", t / 3600, t / 60 % 60, t % 60)
+    }
+    pub fn awaits_first_picture(&self) -> bool {
+        !self.stopping && self.size.is_none()
     }
     pub fn accepts_capture(&self, size: [usize; 2]) -> bool {
         !self.stopping && self.size.is_none_or(|old| old == size)
@@ -115,7 +158,7 @@ impl Console {
         if self.exit {
             s.finish();
         }
-        if let Ok(result) = s.result.try_recv() {
+        if let Some(result) = Session::completed(&s.result) {
             let result_ok = result.is_ok();
             self.audio.enabled.store(false, Ordering::Relaxed);
             self.studio.result = result
@@ -128,8 +171,8 @@ impl Console {
                 self.request_exit(ctx);
             }
         } else {
-            // The record surface resends its cached frame and the encoder
-            // repeats it on its own clock. Only poll for completion; playback
+            // The encoder repeats the last picture on its own clock.
+            // Only poll for completion here. Normal playback
             // and input events drive repaints while the picture is changing.
             ctx.request_repaint_after(Duration::from_millis(100));
         }
@@ -146,21 +189,27 @@ impl Console {
             rect: ui.max_rect(),
             callback: Arc::new(eframe::egui_glow::CallbackFn::new(move |info, painter| {
                 if !tx.is_full() {
-                    let _ = tx.try_send(Arc::new(painter.read_screen_rgba(info.screen_size_px)));
+                    let _ = tx.try_send((
+                        Instant::now(),
+                        Capture::Pixels(Arc::new(painter.read_screen_rgba(info.screen_size_px))),
+                    ));
                 }
             })),
         });
     }
-    pub fn capture_sender(&mut self, size: [usize; 2]) -> Option<Sender<Arc<ColorImage>>> {
+    pub(crate) fn capture_sender(&mut self, size: [usize; 2]) -> Option<Sender<TimedCapture>> {
         let Some(s) = &mut self.studio.session else {
             return None;
         };
-        if s.stopping || s.frames.is_full() {
+        if s.stopping {
             return None;
         }
         if s.size.is_some_and(|old| old != size) {
             s.finish();
             self.note = crate::text::en_size_changed(self.prefs.lang).into();
+            return None;
+        }
+        if s.frames.is_full() {
             return None;
         }
         s.size = Some(size);
@@ -256,9 +305,32 @@ impl Console {
         }
     }
 }
+// The encoder emits tick n after collecting its full block of audio. A
+// picture for n+1 can have arrived by then. Keep that picture for its slot
+// instead of draining it early and repeating on the next tick. If multiple
+// captures share one slot (e.g. 60 -> 30), take only the most recent one.
+fn take_due<T>(
+    rx: &Receiver<(Instant, T)>,
+    held: &mut Option<(Instant, T)>,
+    clock: Instant,
+    fps: media::Fps,
+    n: u64,
+) -> Option<T> {
+    let boundary = Duration::from_secs_f64((n as f64 + 0.5) / fps.as_f64().max(1.));
+    let mut due = None;
+    while let Some((at, image)) = held.take().or_else(|| rx.try_recv().ok()) {
+        if at.saturating_duration_since(clock) >= boundary {
+            *held = Some((at, image));
+            break;
+        }
+        due = Some(image);
+    }
+    due
+}
+
 fn encode(
     request: EncodeRequest,
-    frames: Receiver<Arc<ColorImage>>,
+    frames: Receiver<TimedCapture>,
     stop: Receiver<()>,
     audio: Receiver<Vec<f32>>,
     repeated: Arc<std::sync::atomic::AtomicU64>,
@@ -270,22 +342,15 @@ fn encode(
         fps,
         out_height,
     } = request;
-    let first = frames
+    // Both tracks share the capture clock, including delayed writer startup.
+    let (clock, first) = frames
         .recv_timeout(Duration::from_secs(8))
         .map_err(|_| crate::text::en_no_frame(L))?;
-    let listener = TcpListener::bind("127.0.0.1:0").map_err(|_| crate::text::en_audio_init(L))?;
-    listener
-        .set_nonblocking(true)
-        .map_err(|_| crate::text::en_audio_unavailable(L))?;
-    let port = listener
-        .local_addr()
-        .map_err(|_| crate::text::en_audio_port(L))?
-        .port();
+
     let mut cmd = media::command("ffmpeg");
-    // Override the input protocol list for the second, local-only audio input.
     let fps_text = fps.ffmpeg();
     let gop = ((fps.as_f64() * 2.).round() as u32).max(1).to_string();
-    let target = scaled_output_size([first.width(), first.height()], out_height);
+    let target = scaled_output_size(first.size(), out_height);
     let filter = if out_height == 0 {
         "scale=trunc(iw/2)*2:trunc(ih/2)*2".to_owned()
     } else {
@@ -293,30 +358,24 @@ fn encode(
     };
     cmd.args([
         "-n",
+        "-filter_threads",
+        "1",
         "-f",
-        "rawvideo",
-        "-pix_fmt",
-        "rgba",
-        "-s",
-        &format!("{}x{}", first.width(), first.height()),
-        "-framerate",
-        &fps_text,
-        "-i",
-        "pipe:0",
-        "-protocol_whitelist",
-        "tcp",
+        "matroska",
         "-probesize",
         "32",
         "-analyzeduration",
         "1",
-        "-f",
-        "f32le",
-        "-ar",
-        &rate.to_string(),
-        "-ac",
-        "2",
+        "-threads:v",
+        "1",
         "-i",
-        &format!("tcp://127.0.0.1:{port}"),
+        "pipe:0",
+        "-map",
+        "0:v:0",
+        "-map",
+        "0:a:0",
+        "-r",
+        &fps_text,
         "-vf",
         &filter,
         "-c:v",
@@ -345,134 +404,114 @@ fn encode(
     } else {
         cmd.args(["-rw_timeout", "5000000", "-f", "flv", &url]);
     }
-    if std::env::args_os().any(|a| a == "--smoke") && !live_url {
+    if !live_url && std::env::args_os().any(|a| a == "--smoke" || a == "--benchmark") {
         cmd.stderr(Stdio::inherit());
     }
     let mut child = cmd
         .stdin(Stdio::piped())
         .spawn()
         .map_err(|_| crate::text::en_ffmpeg_failed(L))?;
-    let mut input = child
+    let input = child
         .stdin
         .take()
         .ok_or(crate::text::en_pipe_unavailable(L))?;
-    let (vtx, vrx) = bounded::<Arc<ColorImage>>(2);
-    thread::spawn(move || {
+    // Queue complete ticks. The writer takes the PCM and picture together, so a
+    // blocked pipe cannot advance one track, exhaust a socket, or hang a join.
+    let (vtx, vrx) = bounded::<Capture>(2);
+    let size = first.size();
+    let writer = thread::spawn(move || -> std::io::Result<()> {
+        let mut pipe = mux::Mux::new(input, size, rate, fps)?;
+        let mut pending = Vec::<f32>::new().into_iter();
+        let mut pcm = Vec::new();
+        let mut scratch = Vec::new();
         for frame in vrx {
-            if input.write_all(rgba_bytes(&frame)).is_err() {
-                break;
-            }
-        }
-    });
-    let _ = vtx.send(first.clone());
-    let begin = Instant::now();
-    let mut socket = loop {
-        if let Ok((socket, _)) = listener.accept() {
-            break socket;
-        }
-        if child.try_wait().ok().flatten().is_some() || begin.elapsed().as_secs() > 6 {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(crate::text::en_init_failed(L).into());
-        }
-        thread::sleep(Duration::from_millis(10));
-    };
-    drop(listener);
-    let _ = socket.set_nodelay(true);
-    let _ = socket.set_write_timeout(Some(Duration::from_secs(8)));
-    let (audio_stop, stop_audio) = bounded::<()>(1);
-    let audio_writer = thread::spawn(move || {
-        while audio.try_recv().is_ok() {}
-        let mut buf = Vec::new();
-        let mut pending = Vec::new().into_iter();
-        let mut tick = 0u64;
-        let num = fps.num.max(1) as u64;
-        let den = fps.den.max(1) as u64;
-        let samples_at = |t: u64| t * rate as u64 * den / num;
-        let origin = Instant::now();
-        while stop_audio.try_recv() == Err(crossbeam_channel::TryRecvError::Empty) {
-            buf.clear();
-            for _ in 0..(samples_at(tick + 1) - samples_at(tick)) * 2 {
-                if pending.len() == 0
-                    && let Ok(chunk) = audio.try_recv()
-                {
+            let count = pipe.audio_len();
+            pcm.clear();
+            while pcm.len() < count {
+                if pending.len() == 0 {
+                    let Ok(chunk) = audio.try_recv() else { break };
                     pending = chunk.into_iter();
                 }
-                buf.extend_from_slice(&pending.next().unwrap_or(0.).to_le_bytes());
+                pcm.extend(pending.by_ref().take(count - pcm.len()));
             }
-            if socket.write_all(&buf).is_err() {
-                return false;
-            }
-
-            tick += 1;
-            thread::sleep(
-                Duration::from_secs_f64(tick as f64 * den as f64 / num as f64)
-                    .saturating_sub(origin.elapsed()),
-            );
+            // Preserve the timeline during a muted or unavailable audio device.
+            pcm.resize(count, 0.);
+            frame.write(&mut pipe, &mut scratch, &pcm)?;
         }
-        true
+        Ok(())
     });
-    let [first_width, first_height] = first.size;
+    let _task = stage_gpu::PlaybackTask::enter();
     let mut current = first;
+    let mut held = None;
     let mut failure = None;
-    let clock = Instant::now();
-    let fps_f = fps.as_f64().max(1.);
-    let mut n = 0;
-    while matches!(stop.try_recv(), Err(crossbeam_channel::TryRecvError::Empty)) {
-        if audio_writer.is_finished() {
-            failure = Some(crate::text::en_audio_broken(L));
+    let mut n = 0u64;
+    loop {
+        // Allow one sample block to arrive before the first video frame.
+        let until = Duration::from_secs_f64((n + 1) as f64 / fps.as_f64().max(1.));
+        let stopping = !matches!(
+            stop.recv_timeout(until.saturating_sub(clock.elapsed())),
+            Err(crossbeam_channel::RecvTimeoutError::Timeout)
+        );
+        if stopping && n > 0 && clock.elapsed().as_secs_f64() * fps.as_f64() < n as f64 + 0.5 {
             break;
         }
-        let mut fresh = false;
-        for img in frames.try_iter() {
-            fresh = true;
-            if img.size != [first_width, first_height] {
+        if writer.is_finished() {
+            failure = Some(crate::text::en_interrupted(L));
+            break;
+        }
+        let mut fresh = n == 0;
+        if n > 0
+            && let Some(img) = take_due(&frames, &mut held, clock, fps, n)
+        {
+            if img.size() != size {
                 failure = Some(crate::text::en_frame_size(L));
                 break;
             }
             current = img;
+            fresh = true;
         }
-        if failure.is_some() {
+        if let Err(e) = vtx.send_timeout(current.clone(), Duration::from_secs(8)) {
+            failure = Some(if e.is_timeout() {
+                crate::text::en_video_blocked(L)
+            } else {
+                crate::text::en_interrupted(L)
+            });
             break;
         }
-        if n > 0
-            && vtx
-                .send_timeout(current.clone(), Duration::from_secs(8))
-                .is_err()
-        {
-            failure = Some(crate::text::en_video_blocked(L));
-            break;
-        }
-        if n > 0 && !fresh {
+        if !fresh {
             repeated.fetch_add(1, Ordering::Relaxed);
         }
         n += 1;
-        thread::sleep(Duration::from_secs_f64(n as f64 / fps_f).saturating_sub(clock.elapsed()));
+        if stopping {
+            break;
+        }
     }
     drop(vtx);
-    drop(audio_stop);
-    if !audio_writer.join().unwrap_or(false) {
-        failure.get_or_insert(crate::text::en_audio_timeout(L));
-    }
+    // EOF follows the final paired packet. Reap ffmpeg before waiting on
+    // the writer. Killing a wedged child also releases its blocked stdin.
     let now = Instant::now();
-    loop {
-        if let Ok(Some(status)) = child.try_wait() {
-            if let Some(reason) = failure {
-                return Err(reason.into());
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Some(status),
+            Ok(None) if now.elapsed() < Duration::from_secs(10) && failure.is_none() => {
+                thread::sleep(Duration::from_millis(20));
             }
-            return if status.success() && n > 0 {
-                Ok(())
-            } else {
-                Err(crate::text::en_interrupted(L).into())
-            };
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                failure.get_or_insert(crate::text::en_end_timeout(L));
+                break None;
+            }
         }
-        if now.elapsed().as_secs() > 10 {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(crate::text::en_end_timeout(L).into());
-        }
-        thread::sleep(Duration::from_millis(50));
+    };
+    let delivered = matches!(writer.join(), Ok(Ok(())));
+    if let Some(reason) = failure {
+        return Err(reason.into());
     }
+    if !delivered || n == 0 || !status.is_some_and(|s| s.success()) {
+        return Err(crate::text::en_interrupted(L).into());
+    }
+    Ok(())
 }
 
 /// Target capture size for a fixed output height; width follows the captured
@@ -494,6 +533,35 @@ fn rgba_bytes(frame: &ColorImage) -> &[u8] {
 mod tests {
     use super::*;
 
+    #[test]
+    fn disconnected_worker_cannot_report_success_or_wait_forever() {
+        let (tx, rx) = bounded(1);
+        assert!(Session::completed(&rx).is_none());
+        drop(tx);
+        assert!(Session::completed(&rx).unwrap().is_err());
+        let (tx, rx) = bounded(1);
+        tx.send(Ok(())).unwrap();
+        drop(tx);
+        assert_eq!(Session::completed(&rx), Some(Ok(())));
+    }
+
+    #[test]
+    fn late_encoder_tick_does_not_consume_two_frame_slots() {
+        let (tx, rx) = bounded(4);
+        let t = Instant::now();
+        let fps = media::Fps::new(30000, 1001);
+        let mut held = None;
+        for ms in [32, 68, 97, 105] {
+            tx.try_send((t + Duration::from_millis(ms), ms)).unwrap();
+        }
+        assert_eq!(take_due(&rx, &mut held, t, fps, 1), Some(32));
+        assert_eq!(take_due(&rx, &mut held, t, fps, 2), Some(68));
+        assert_eq!(take_due(&rx, &mut held, t, fps, 3), Some(105));
+        assert_eq!(take_due(&rx, &mut held, t, fps, 4), None);
+        tx.try_send((t + Duration::from_millis(201), 201)).unwrap();
+        assert_eq!(take_due(&rx, &mut held, t, fps, 5), None);
+        assert_eq!(take_due(&rx, &mut held, t, fps, 6), Some(201));
+    }
     #[test]
     fn encoder_borrows_exact_rgba_including_alpha() {
         let mut img = ColorImage::new([257, 3], Color32::BLACK);

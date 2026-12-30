@@ -823,21 +823,6 @@ pair!(en_cancel, "取消", "Cancel");
 pair!(en_start_live, "开始直播…", "Start streaming…");
 pair!(en_no_frame, "未收到节目画面", "No program frame arrived");
 pair!(
-    en_audio_init,
-    "无法初始化本机音频管道",
-    "Cannot initialise the local audio pipe"
-);
-pair!(
-    en_audio_unavailable,
-    "音频管道不可用",
-    "Audio pipe unavailable"
-);
-pair!(
-    en_audio_port,
-    "本机音频端口不可用",
-    "Local audio port unavailable"
-);
-pair!(
     en_ffmpeg_failed,
     "FFmpeg 启动失败",
     "FFmpeg failed to start"
@@ -848,12 +833,6 @@ pair!(
     "Encoding pipe unavailable"
 );
 pair!(
-    en_init_failed,
-    "编码初始化失败",
-    "Encoding failed to initialise"
-);
-pair!(en_audio_broken, "音频管道中断", "Audio pipe broke");
-pair!(
     en_frame_size,
     "节目画面尺寸变化",
     "The program picture changed size"
@@ -862,11 +841,6 @@ pair!(
     en_video_blocked,
     "视频编码管道阻塞或已退出",
     "The video pipe blocked or exited"
-);
-pair!(
-    en_audio_timeout,
-    "音频写入超时或编码器退出",
-    "Audio write timed out or the encoder exited"
 );
 pair!(
     en_interrupted,

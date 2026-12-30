@@ -191,7 +191,10 @@ fn build<T: cpal::SizedSample + cpal::FromSample<f32>>(
 ) -> Option<(cpal::Stream, u32)> {
     let channels = config.channels() as usize;
     let rate = config.sample_rate();
-    let smoke = cfg!(feature = "smoke") && std::env::args_os().any(|a| a == "--smoke");
+    // In a benchmark the encoder still gets the real mix. Keep the test
+    // signal off the physical speakers, including in portable builds.
+    let silent_monitor = std::env::args_os()
+        .any(|a| (cfg!(feature = "smoke") && a == "--smoke") || a == "--benchmark");
     let mut readers = [Reader::default(), Reader::default()];
     let faults = shared.clone();
     let stream = device
@@ -257,7 +260,7 @@ fn build<T: cpal::SizedSample + cpal::FromSample<f32>>(
                 if let Some(samples) = capture {
                     let _ = sink.try_send(samples);
                 }
-                if smoke {
+                if silent_monitor {
                     data.fill(T::EQUILIBRIUM);
                 }
                 for reader in &readers {

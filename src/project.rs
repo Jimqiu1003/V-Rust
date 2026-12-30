@@ -87,7 +87,7 @@ pub enum Event {
     Archived(Vec<(usize, PathBuf, PathBuf)>, Vec<String>),
     Relink(usize, PathBuf),
     Recovery(Result<(), String>),
-    Benchmark(Result<crate::benchmark::BenchmarkReport, String>),
+    Benchmark(Result<Box<crate::benchmark::BenchmarkReport>, String>),
 }
 enum Disk {
     Log(String),
@@ -882,7 +882,7 @@ impl Console {
                                 crate::text::tr("性能测试完成", "Benchmark complete"),
                                 report.grade
                             );
-                            self.studio.bench_report = Some(report);
+                            self.studio.bench_report = Some(*report);
                         }
                         Err(e) => {
                             self.errors.push(e.clone());

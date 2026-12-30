@@ -25,9 +25,19 @@ type Failure = Box<dyn std::error::Error + Send + Sync>;
 pub struct RenderStats {
     pub adapter: String,
     pub stage_draws: u64,
+    pub stage_geometry_reuses: u64,
+    /// Only measured in --benchmark. Successful D3D submissions relative to
+    /// TAKE, not refresh timestamps from the physical audience display.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub stage_elapsed_us: Vec<u64>,
     pub reused: u64,
     pub readbacks: u64,
     pub console_draws: u64,
+    pub console_geometry_reuses: u64,
+    pub console_meshes: u64,
+    pub console_batches: u64,
+    pub minimized_passes: u64,
+    pub multimedia_scheduling: bool,
     pub gpu_frames: u64,
     pub canvas: [u32; 2],
     pub draw_ms: f32,
@@ -118,8 +128,8 @@ impl Native {
 struct Target {
     surface: Surface,
     native: Option<Native>,
-    capture: Option<Arc<ColorImage>>,
-    spare: Option<Arc<ColorImage>>,
+    pending: Option<(Instant, Arc<stage_gpu::Readback>)>,
+    pool: Vec<Arc<stage_gpu::Readback>>,
     shown: bool,
 }
 impl Target {
@@ -142,8 +152,8 @@ impl Target {
         Ok(Self {
             surface,
             native,
-            capture: None,
-            spare: None,
+            pending: None,
+            pool: Vec::new(),
             shown: false,
         })
     }
@@ -222,6 +232,7 @@ struct Desktop {
     gpu: Device,
     renderer: Renderer,
     app: Console,
+    playback: Option<stage_gpu::PlaybackTask>,
     builder: ViewportBuilder,
     targets: HashMap<ViewportId, Target>,
     children: Rc<RefCell<Children>>,
@@ -243,6 +254,20 @@ impl Desktop {
         };
         self.app.raw_input_hook(&self.ctx, &mut input);
         let mut root = self.ctx.run(input, |ctx| self.app.update_console(ctx));
+        // Only schedule time-sensitive work. Give up the association
+        // immediately on returning to an idle operator console.
+        if self.app.decks.iter().any(|d| d.playing || d.live)
+            || self.app.studio.session.is_some()
+            || self.app.transition.is_some()
+        {
+            let task = self
+                .playback
+                .get_or_insert_with(stage_gpu::PlaybackTask::enter);
+            self.app.studio.render.multimedia_scheduling = task.active();
+        } else {
+            self.playback = None;
+            self.app.studio.render.multimedia_scheduling = false;
+        }
         let commands = &root.viewport_output[&ROOT].commands;
         if commands
             .iter()
@@ -343,6 +368,7 @@ impl Desktop {
                 .handle_platform_output(&n.window, out.platform_output);
             force |= std::mem::take(&mut n.refresh);
             if id == ROOT && n.window.is_minimized() == Some(true) && shot.is_none() {
+                self.app.studio.render.minimized_passes += 1;
                 return Ok(());
             }
             n.size()
@@ -357,18 +383,25 @@ impl Desktop {
                 .session
                 .as_ref()
                 .is_some_and(|s| s.accepts_capture(size.map(|n| n as usize)));
+        force |= capture_active
+            && self
+                .app
+                .studio
+                .session
+                .as_ref()
+                .is_some_and(|s| s.awaits_first_picture());
         let tx = if is_program {
             self.app.capture_sender(size.map(|n| n as usize))
         } else {
             None
         };
         if !capture_active {
-            t.capture = None;
-            t.spare = None;
+            t.pending = None;
+            t.pool.clear();
         }
-        force |= capture_active && t.capture.is_none();
         let started = Instant::now();
         let jobs = self.ctx.tessellate(out.shapes, out.pixels_per_point);
+        let meshes = jobs.len();
         let changed = self
             .renderer
             .draw(&mut t.surface, out.pixels_per_point, jobs, force)?;
@@ -377,11 +410,20 @@ impl Desktop {
         if is_program {
             stats.canvas = size;
             stats.stage_draws += u64::from(changed);
+            stats.stage_geometry_reuses += u64::from(changed && t.surface.reused_geometry());
             stats.reused += u64::from(!changed);
             stats.draw_ms = ema(stats.draw_ms, draw_ms);
             if changed {
                 stats.fps_frames += 1;
                 let now = Instant::now();
+                if let Some(run) = &self.app.bench_run
+                    && let crate::benchmark::BenchPhase::Running { started } = run.phase
+                    && stats.stage_elapsed_us.len() < 16_384
+                {
+                    stats
+                        .stage_elapsed_us
+                        .push(now.duration_since(started).as_micros() as u64);
+                }
                 match stats.fps_since {
                     Some(t0) if now.duration_since(t0).as_secs_f32() >= 1. => {
                         stats.fps = stats.fps_frames as f32 / now.duration_since(t0).as_secs_f32();
@@ -394,32 +436,38 @@ impl Desktop {
             }
         } else if id == ROOT && changed {
             stats.console_draws += 1;
+            stats.console_geometry_reuses += u64::from(t.surface.reused_geometry());
+            stats.console_meshes += meshes as u64;
+            stats.console_batches += self.renderer.batch_count() as u64;
             stats.console_ms = ema(stats.console_ms, draw_ms);
         }
-        // Read back at most once per changed picture, even if the encoder is
-        // briefly behind; the cached frame is resent whenever queue space is
-        // available so the bounded channel stays fed without forcing redraws.
-        if capture_active && (changed || t.capture.is_none()) {
+        // Issue a GPU copy before Present. Reuse only a slot exclusively
+        // owned by this viewport. The encoder keeps the last picture for
+        // static scenes. If it stalls, replace only the undelivered frame.
+        if capture_active && changed {
             let started = Instant::now();
-            // Try the last frame first. Keep one spare for an in-flight write.
-            let mut image = t.capture.take().unwrap_or_default();
-            if Arc::get_mut(&mut image).is_none() {
-                image = t.spare.replace(image).unwrap_or_default();
+            t.pending = None;
+            let spare = t
+                .pool
+                .iter()
+                .position(|v| Arc::strong_count(v) == 1)
+                .and_then(|i| Arc::try_unwrap(t.pool.swap_remove(i)).ok());
+            let frame = Arc::new(t.surface.enqueue_readback(spare)?);
+            if t.pool.len() < 3 {
+                t.pool.push(frame.clone());
             }
-            if let Some(pixels) = Arc::get_mut(&mut image) {
-                t.surface.read_into(pixels)?;
-            } else {
-                image = Arc::new(t.surface.read()?);
-            }
+            t.pending = Some((started, frame));
             let stats = &mut self.app.studio.render;
             stats.readback_ms = ema(stats.readback_ms, started.elapsed().as_secs_f32() * 1000.);
             stats.readbacks += 1;
-            t.capture = Some(image);
         }
         if let Some(tx) = tx
-            && let Some(image) = &t.capture
+            && let Some((at, frame)) = &t.pending
+            && tx
+                .try_send((*at, crate::encoder::Capture::Gpu(frame.clone())))
+                .is_ok()
         {
-            let _ = tx.try_send(image.clone());
+            t.pending = None;
         }
         if let Some(user_data) = shot {
             let image = Arc::new(t.surface.read()?);
@@ -556,6 +604,7 @@ pub fn run(
         gpu,
         renderer,
         app,
+        playback: None,
         builder,
         targets: HashMap::new(),
         children,
