@@ -1,38 +1,16 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="360" viewBox="0 0 1280 360" role="img" aria-label="V-Rust — 离线导播台与舞台播控">
-  <rect width="1280" height="360" fill="#171819"/>
-  <g stroke="#28292e" stroke-width="1">
-    <path d="M0 300 H1280 M0 60 H1280"/>
-    <path d="M64 0 V360 M1216 0 V360"/>
+<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="292" viewBox="0 0 1280 292" role="img" aria-label="V-Rust · 0.18.9 · 离线导播台与舞台播控">
+  <rect width="1280" height="292" fill="#141920"/>
+  <g transform="translate(52 62) scale(.63)">
+    <path fill="#F4F7FA" d="M29 58 H68 Q79 58 84 68 L118 140 L93 193 Z"/>
+    <path fill="#9ECFF4" d="M104 202 L163 77 Q172 58 193 58 H227 L165 188 Q158 202 142 202 Z"/>
   </g>
-  <rect x="64" y="92" width="6" height="118" fill="#77afe0"/>
-  <text x="96" y="140" font-family="Segoe UI, Microsoft YaHei, sans-serif" font-size="78" font-weight="700" letter-spacing="6" fill="#e8eaed">V-RUST</text>
-  <text x="99" y="184" font-family="Microsoft YaHei, Segoe UI, sans-serif" font-size="23" fill="#b0b3ba">离线导播台 · 舞台播控 · Windows x64</text>
-  <text x="99" y="222" font-family="Segoe UI, Microsoft YaHei, sans-serif" font-size="15" letter-spacing="1.2" fill="#787e88">PVW / PGM · CUE SHEET · SLIDES · AUDIO · RECORD &amp; RTMP</text>
-  <text x="99" y="294" font-family="Segoe UI, Microsoft YaHei, sans-serif" font-size="13" letter-spacing="1.6" fill="#56c987">RUST 2024 · EGUI · DIRECT3D 11 · FFMPEG</text>
-  <g transform="translate(820 82)">
-    <rect x="0" y="0" width="176" height="100" rx="4" fill="#202126" stroke="#393b41"/>
-    <rect x="0" y="0" width="176" height="22" rx="4" fill="#204939"/>
-    <rect x="10" y="8" width="44" height="6" rx="1" fill="#56c987"/>
-    <rect x="12" y="34" width="152" height="54" rx="2" fill="#0c0d0f"/>
-    <path d="M28 74 L54 50 L76 66 L100 40 L128 62 L148 48" fill="none" stroke="#56c987" stroke-width="2" opacity="0.65"/>
-    <rect x="200" y="0" width="176" height="100" rx="4" fill="#202126" stroke="#393b41"/>
-    <rect x="200" y="0" width="176" height="22" rx="4" fill="#662f2e"/>
-    <rect x="210" y="8" width="44" height="6" rx="1" fill="#f36254"/>
-    <rect x="212" y="34" width="152" height="54" rx="2" fill="#0c0d0f"/>
-    <rect x="228" y="50" width="58" height="22" rx="1" fill="#77afe0" opacity="0.8"/>
-    <rect x="294" y="50" width="54" height="22" rx="1" fill="#e8eaed" opacity="0.18"/>
-    <g fill="#393b41">
-      <rect x="0" y="122" width="376" height="2"/>
+  <g font-family="Segoe UI, Microsoft YaHei, sans-serif">
+    <text x="244" y="146" font-size="82" font-weight="600" letter-spacing="-3" fill="#f4f7fa">V-Rust</text>
+    <text x="248" y="193" font-size="23" letter-spacing="2.7" fill="#b9c9d6">离线导播台与舞台播控</text>
+    <g text-anchor="end">
+      <text x="1194" y="99" font-size="17" letter-spacing="2" fill="#9ecff4">WINDOWS  x64</text>
+      <text x="1194" y="147" font-size="29" font-weight="500" fill="#f4f7fa">Preview to Program</text>
+      <text x="1194" y="191" font-size="20" fill="#b9c9d6">0.18.9</text>
     </g>
-    <g fill="#56c987">
-      <rect x="0" y="138" width="4" height="16"/><rect x="10" y="132" width="4" height="28"/><rect x="20" y="142" width="4" height="12"/>
-    </g>
-    <g fill="#77afe0">
-      <rect x="42" y="134" width="4" height="24"/><rect x="52" y="128" width="4" height="36"/><rect x="62" y="140" width="4" height="16"/>
-    </g>
-    <g fill="#393b41">
-      <rect x="84" y="138" width="4" height="16"/><rect x="94" y="132" width="4" height="28"/><rect x="104" y="142" width="4" height="12"/>
-    </g>
-    <text x="376" y="150" text-anchor="end" font-family="Segoe UI, Microsoft YaHei, sans-serif" font-size="12" letter-spacing="1.4" fill="#787e88">0.18.9 · OPEN SOURCE PREVIEW</text>
   </g>
 </svg>

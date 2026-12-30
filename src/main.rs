@@ -10,6 +10,7 @@ mod console;
 mod controls;
 mod cue;
 mod deck;
+mod desk_key;
 mod desktop;
 mod display;
 mod encoder;
@@ -56,6 +57,8 @@ pub enum TakeResult {
     Pending,
     Rejected,
 }
+const TAKE_GUARD: Duration = Duration::from_millis(180);
+
 struct Transition {
     old: TextureHandle,
     fit: display::Fit,
@@ -87,6 +90,7 @@ enum Dialog {
     Mute,
 }
 struct Console {
+    mark: TextureHandle,
     bus: Bus,
     workspace: layout::Workspace,
     zoomed: Option<usize>,
@@ -213,7 +217,16 @@ impl Console {
         media::set_low_end(prefs.low_end);
         let prefs_lang = prefs.lang;
         text::set_current(prefs_lang);
+        let mark = widgets::icon();
         let mut app = Self {
+            mark: ctx.load_texture(
+                "V-Rust",
+                ColorImage::from_rgba_unmultiplied(
+                    [mark.width as usize, mark.height as usize],
+                    &mark.rgba,
+                ),
+                TextureOptions::LINEAR,
+            ),
             bus,
             workspace: Default::default(),
             zoomed: None,
@@ -377,7 +390,7 @@ impl Console {
             && self.manual == 0.
             && self
                 .last_take
-                .is_none_or(|at| at.elapsed() >= Duration::from_millis(180))
+                .is_none_or(|at| at.elapsed() >= crate::TAKE_GUARD)
     }
     fn go(&mut self) {
         if self.sheet_view {
@@ -606,7 +619,7 @@ impl Console {
             && self.transition.is_none()
             && self
                 .last_take
-                .is_none_or(|t| t.elapsed() >= Duration::from_millis(180));
+                .is_none_or(|t| t.elapsed() >= crate::TAKE_GUARD);
         if !(self.can_fire() || restart)
             || (self.bus.program != self.bus.preview && !self.bus.take(self.decks[0].ready()))
         {
@@ -817,10 +830,10 @@ impl Console {
             head.tick(ctx, 0.);
         }
         if let Some(at) = self.last_take {
-            if at.elapsed() >= Duration::from_millis(180) {
+            if at.elapsed() >= crate::TAKE_GUARD {
                 self.last_take = None;
             } else {
-                ctx.request_repaint_after(Duration::from_millis(180).saturating_sub(at.elapsed()));
+                ctx.request_repaint_after(TAKE_GUARD.saturating_sub(at.elapsed()));
             }
         }
         if let Some(t) = &self.transition {

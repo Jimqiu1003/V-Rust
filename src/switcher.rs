@@ -1,119 +1,307 @@
-//! Primary take and grouped transition choices, plus a compact landscape row.
+//! Take keys, alternate effect picker, duration and a guarded manual fader.
 use crate::{
-    Console, Fx,
-    glyph::{Icon, Icon::*, draw},
+    Console, Fx, Kind,
+    desk_key::{DeskKey, Tone, picker},
+    glyph::Icon::*,
+    keys::Action,
+    text::{self, tr},
     widgets::*,
 };
 use eframe::egui::*;
-const KEYS: [(Icon, &str, &str, Fx); 5] = [
-    (Go, "GO", "F8", Fx::Cut),
-    (Cut, "CUT", "F9", Fx::Cut),
-    (Fade, "FADE", "F10", Fx::Fade),
-    (Dip, "Dip", "", Fx::Dip),
-    (Wipe, "Wipe", "", Fx::Wipe),
-];
-impl Console {
-    pub fn strip(&mut self, ui: &mut Ui, r: Rect) {
-        fill(ui, r, 0, PANEL);
-        let (x, y, w, h) = (r.left() + 10., r.top(), r.width() - 20., r.height());
-        let tall = h >= 375.;
-        let kh = ((h - 166.) / 4.).clamp(32., KEY + 4.);
-        let title = self.transition_text();
-        center(
-            ui,
-            rect(x, y, w, 28.),
-            title,
-            SMALL,
-            if self.transition.is_some() { BLUE } else { DIM },
-        );
-        let top = y + 29.;
-        for i in 0..3 {
-            self.take_key(ui, rect(x, top + kh * i as f32, w, kh), i, false);
+
+const MIN_MS: u32 = 100;
+const MAX_MS: u32 = 3000;
+const PRESETS: [(u32, &str); 3] = [(250, "250"), (500, "500"), (1000, "1000")];
+const COMMIT: f32 = 0.96;
+
+pub(crate) struct Switcher {
+    pub takes: [Rect; 4],
+    pub picker: Rect,
+    pub duration: Rect,
+    pub(crate) presets: Option<Rect>,
+    pub bar: Rect,
+    steps: Rect,
+    header: Option<Rect>,
+    captions: bool,
+}
+
+impl Switcher {
+    pub fn new(r: Rect, row: bool) -> Self {
+        let (mut takes, duration, presets, bar, steps, header, captions);
+        if row {
+            // Reserve room for two independent targets at the ends of the bar:
+            // a step click must never start a manual take.
+            let span = (r.width() - 16.).min(924.);
+            let left = r.center().x - span * 0.5;
+            let y = r.top() + 7.;
+            let w = ((span - 520.) / 3.).floor().clamp(78., 114.);
+            takes = std::array::from_fn(|i| rect(left + (w + 4.) * i as f32, y, w, 36.));
+            takes[3].max.x = takes[3].left() + 106.;
+            duration = rect(takes[3].right() + 10., y + 3., 132., 30.);
+            steps = rect(left + span - 132., y + 3., 132., 30.);
+            let x = duration.right() + 10.;
+            bar = rect(x, y + 3., steps.left() - 10. - x, 30.);
+            captions = false;
+            header = None;
+            presets = None;
+        } else {
+            let w = r.width() - 16.;
+            let x = r.left() + 8.;
+            let line = |y, h| rect(x, y, w, h);
+            captions = r.height() >= 365.;
+            let quick = r.height() >= 333.;
+            steps = line(r.bottom() - 36., 28.);
+            bar = line(steps.top() - 36., 28.);
+            header = Some(line(r.top(), 28.));
+            let top = r.top() + 28.;
+            let spare = bar.top()
+                - top
+                - 12.
+                - 28.
+                - 16.
+                - if captions { 40. } else { 0. }
+                - if quick { 28. } else { 0. };
+            let h = (spare * 0.25).floor().clamp(30., KEY + 6.);
+            takes = std::array::from_fn(|i| line(top + (h + 4.) * i as f32, h));
+            let pad = ((spare - 4. * h) * 0.4).clamp(0., 24.);
+            duration = line(
+                takes[3].bottom() + 8. + pad + if captions { 20. } else { 0. },
+                28.,
+            );
+            presets = quick.then(|| line(duration.bottom() + 4., 24.));
         }
-        self.other(ui, rect(x, top + 3. * kh, w, kh));
-        let dy = top + kh * 4. + 4.;
-        if tall {
+        let pick = rect(
+            takes[3].right() - 28.,
+            takes[3].top(),
+            28.,
+            takes[3].height(),
+        );
+        takes[3].max.x = pick.left() - 2.;
+        Self {
+            takes,
+            picker: pick,
+            duration,
+            presets,
+            bar,
+            steps,
+            header,
+            captions,
+        }
+    }
+
+    fn step(&self, n: usize) -> Rect {
+        let half = (self.steps.width() - 4.) * 0.5;
+        rect(
+            self.steps.left() + n as f32 * (half + 4.),
+            self.steps.top(),
+            half,
+            self.steps.height(),
+        )
+    }
+    pub(crate) fn rail(&self) -> Rect {
+        let mut r = self.bar;
+        if !self.captions {
+            r.max.x -= 36.;
+        }
+        r
+    }
+}
+
+fn effect_name(fx: Fx) -> &'static str {
+    match fx {
+        Fx::Cut => tr("切换", "Cut"),
+        Fx::Fade => tr("淡化", "Fade"),
+        Fx::Dip => tr("浸黑", "Dip"),
+        Fx::Wipe => tr("擦除", "Wipe"),
+    }
+}
+
+impl Console {
+    pub fn switcher(&mut self, ui: &mut Ui, area: Rect, horizontal: bool) {
+        let s = Switcher::new(area, horizontal);
+        fill(ui, area, 0, PANEL);
+        let lang = self.prefs.lang;
+        let locked = self.bus.locked();
+        let ready = self.can_fire();
+        let live = self.transition.as_ref().map(|t| {
+            (
+                t.fx,
+                (t.start.elapsed().as_secs_f32() * 1000. / t.ms.max(1) as f32).min(1.),
+            )
+        });
+        let waiting = self.controls.queued.is_some() || self.page_request.is_some();
+        let heading = if locked {
+            text::fx_locked(lang)
+        } else if let Some((fx, _)) = live {
+            effect_name(fx)
+        } else if waiting {
+            text::fx_wait_frame(lang)
+        } else if self.manual > 0. {
+            if self.manual >= COMMIT {
+                tr("松手切换", "Release to take")
+            } else {
+                tr("松手取消", "Release to cancel")
+            }
+        } else if self.sheet_view && self.sheet.current().is_some() {
+            tr("节目单执行", "Cue GO")
+        } else if self.ready() {
+            text::fx_control(lang)
+        } else {
+            text::fx_wait_preview(lang)
+        };
+        let ink = if locked {
+            RED_LIGHT
+        } else if live.is_some() || self.manual > 0. {
+            ICE
+        } else if waiting {
+            WARN
+        } else {
+            DIM
+        };
+        if let Some(r) = s.header {
+            if let Some((_, t)) = live {
+                left(ui, r, heading, SMALL, ink);
+                right(ui, r, format!("{:.0}%", 100. * t), SMALL, ink);
+            } else {
+                center(ui, r, heading, SMALL, ink);
+            }
+        }
+        let alt = if self.alternate { Fx::Wipe } else { Fx::Dip };
+        for (i, (ic, fx, action)) in [
+            (Go, Fx::Cut, Some(Action::Take)),
+            (Cut, Fx::Cut, Some(Action::Cut)),
+            (Fade, Fx::Fade, Some(Action::Fade)),
+            (if self.alternate { Wipe } else { Dip }, alt, None),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let key = action.map(|a| self.keys.hint(a)).unwrap_or_default();
+            let sheet = i == 0 && self.sheet_view;
+            let enabled = if sheet { self.sheet_allowed() } else { ready };
+            let progress = live.filter(|(active, _)| i > 0 && *active == fx);
+            let label = if i == 0 {
+                tr("执行", "GO")
+            } else {
+                effect_name(fx)
+            };
+            let cap = DeskKey {
+                icon: Some(ic),
+                label,
+                shortcut: &key,
+                align_left: !horizontal,
+                enabled,
+                tone: if i == 0 { Tone::Go } else { Tone::Key },
+            };
+            let rect = s.takes[i];
+            let hit = cap.show(ui, rect, ("take", i));
+            if let Some((_, t)) = progress {
+                fill(
+                    ui,
+                    Rect::from_min_size(
+                        rect.left_bottom() - vec2(0., 3.),
+                        vec2(rect.width() * t, 3.),
+                    ),
+                    2,
+                    ICE,
+                );
+            }
+            if hit.hovered() {
+                let tip = if locked {
+                    text::fx_locked(lang).to_owned()
+                } else if sheet && self.sheet.current().is_none() {
+                    text::mn_sheet_empty(lang).to_owned()
+                } else if !enabled && (live.is_some() || waiting || self.manual > 0.) {
+                    heading.to_owned()
+                } else if !enabled {
+                    text::fx_need_ready(lang).to_owned()
+                } else if sheet {
+                    format!("{} · {key}", tr("执行节目单", "Run cue"))
+                } else {
+                    match i {
+                        0 => text::fx_go_hint(lang).replace("F8", &key),
+                        1 => text::fx_cut_hint(lang).replace("F9", &key),
+                        2 => text::fx_fade_hint(lang).replace("F10", &key),
+                        _ if self.alternate => text::fx_wipe_hint(lang).into(),
+                        _ => text::fx_dip_hint(lang).into(),
+                    }
+                };
+                hit.clone().on_hover_text(tip);
+            }
+            if enabled && hit.clicked() {
+                if i == 0 {
+                    self.go();
+                } else {
+                    self.take(fx);
+                }
+            }
+        }
+        self.pick_effect(ui, s.picker);
+        if s.captions {
             left(
                 ui,
-                rect(x + 4., dy, w, 21.),
-                crate::text::fx_duration(self.prefs.lang),
+                rect(
+                    s.duration.left(),
+                    s.duration.top() - 22.,
+                    s.duration.width(),
+                    20.,
+                ),
+                text::fx_duration(lang),
                 SMALL,
                 DIM,
             );
         }
-        let py = dy + if tall { 23. } else { 0. };
-        self.duration_control(ui, rect(x, py, w, 26.));
-        if tall {
-            for (i, n) in [250, 500, 1000].into_iter().enumerate() {
-                if button(
-                    ui,
-                    rect(x + w * i as f32 / 3., py + 29., w / 3., 24.),
-                    &n.to_string(),
-                    if self.duration == n { ACCENT } else { WELL },
-                    if self.duration == n { WHITE } else { DIM },
-                    CAPTION,
-                ) {
+        self.duration_control(ui, s.duration);
+        if let Some(row) = s.presets {
+            let w = (row.width() - 6.) / 3.;
+            for (i, (n, label)) in PRESETS.into_iter().enumerate() {
+                let r = rect(row.left() + i as f32 * (w + 3.), row.top(), w, row.height());
+                let key = DeskKey {
+                    tone: if self.duration == n {
+                        Tone::Chosen
+                    } else {
+                        Tone::Key
+                    },
+                    ..DeskKey::new(label)
+                };
+                if key.show(ui, r, ("preset", n)).clicked() {
                     self.duration = n;
                 }
             }
         }
-        let rail_y = r.bottom() - 66.;
-        if h >= 410. {
-            left(
-                ui,
-                rect(x, rail_y - 24., w, 22.),
-                crate::text::fx_manual(self.prefs.lang),
-                SMALL,
-                DIM,
-            );
-        }
-        self.bar(ui, rect(x, rail_y, w, 28.));
-        self.step_controls(ui, rect(x, r.bottom() - 33., w * 0.5, 29.));
-    }
-    fn transition_text(&self) -> String {
-        if self.bus.locked() {
-            return crate::text::fx_locked(self.prefs.lang).into();
-        }
-        if let Some(t) = &self.transition {
-            return format!(
-                "{:?}   {:.0}%",
-                t.fx,
-                (t.start.elapsed().as_secs_f32() * 100000. / t.ms as f32).min(100.)
-            );
-        }
-        if self.controls.queued.is_some() {
-            return crate::text::fx_wait_frame(self.prefs.lang).into();
-        }
-        if self.manual > 0. {
-            return format!("T-Bar   {:.0}%", self.manual * 100.);
-        }
-        if self.ready() {
-            crate::text::fx_control(self.prefs.lang).into()
-        } else {
-            crate::text::fx_wait_preview(self.prefs.lang).into()
+        self.manual_fader(ui, &s, heading, ink);
+        let can_step = self.manual == 0. && self.sources.iter().any(|s| s.kind != Kind::Music);
+        for (i, label) in [text::fx_prev(lang), text::fx_next(lang)]
+            .into_iter()
+            .enumerate()
+        {
+            let key = DeskKey {
+                enabled: can_step,
+                ..DeskKey::new(label)
+            };
+            if key
+                .show(ui, s.step(i), ("step", i))
+                .on_hover_text(if i == 0 {
+                    tr("预监上一项  ←", "Previous preview  ←")
+                } else {
+                    tr("预监下一项  →", "Next preview  →")
+                })
+                .clicked()
+                && can_step
+            {
+                self.step(if i == 0 { -1 } else { 1 });
+            }
         }
     }
-    fn other(&mut self, ui: &mut Ui, r: Rect) {
-        let b = rect(r.left(), r.top(), r.width() - 27., r.height());
-        self.take_key(ui, b, if self.alternate { 4 } else { 3 }, true);
-        let arrow = rect(b.right(), b.top(), 27., b.height());
-        let resp = hit(ui, arrow, Sense::click())
-            .on_hover_text(crate::text::fx_pick_hint(self.prefs.lang));
-        let id = resp.id.with("effect");
-        if resp.clicked() {
-            ui.memory_mut(|m| m.toggle_popup(id));
-        }
+
+    fn pick_effect(&mut self, ui: &mut Ui, area: Rect) {
+        let (resp, id) = picker(ui, area, "effect", text::fx_pick_hint(self.prefs.lang));
         #[cfg(feature = "smoke")]
         if self.smoke && std::env::var_os("VRUST_FX_CHECK").is_some() {
             ui.memory_mut(|m| m.open_popup(id));
         }
-        let p = arrow.center();
-        for x in [-4., 4.] {
-            ui.painter()
-                .line_segment([p + vec2(x, -2.), p + vec2(0., 2.)], (1.5, DIM));
-        }
         popup_below_widget(ui, id, &resp, PopupCloseBehavior::CloseOnClick, |ui| {
-            menu_layout(ui, 219.);
+            menu_layout(ui, 234.);
             section(ui, crate::text::tr("转场方式", "Transition"));
             for (wipe, icon, title) in [
                 (false, Dip, crate::text::fx_dip(self.prefs.lang)),
@@ -126,10 +314,10 @@ impl Console {
             ui.separator();
             section(ui, crate::text::fx_duration(self.prefs.lang));
             ui.horizontal(|ui| {
-                for ms in [250, 500, 1000] {
+                for (ms, _) in PRESETS {
                     let name = format!("{ms} {}", crate::text::tr("毫秒", "ms"));
                     if ui
-                        .add_sized([69., 30.], Button::new(name).selected(self.duration == ms))
+                        .add_sized([74., 30.], Button::new(name).selected(self.duration == ms))
                         .clicked()
                     {
                         self.duration = ms;
@@ -138,211 +326,197 @@ impl Console {
             });
         });
     }
-    pub fn row(&mut self, ui: &mut Ui, r: Rect) {
-        fill(ui, r, 0, PANEL);
-        let kw = ((r.width() - 460.) / 3.).clamp(74., 108.);
-        let mut x = r.center().x - (kw * 3. + 468.) * 0.5;
-        let y = r.top() + 6.;
-        for i in 0..3 {
-            self.take_key(ui, rect(x, y, kw, 38.), i, true);
-            x += kw;
-        }
-        self.other(ui, rect(x, y, 101., 38.));
-        self.duration_control(ui, rect(x + 106., y + 6., 120., 26.));
-        self.bar(ui, rect(x + 232., y + 6., 106., 28.));
-        self.step_controls(ui, rect(x + 341., y + 4., 63., 29.));
-    }
-    fn step_controls(&mut self, ui: &mut Ui, r: Rect) {
-        if button(
-            ui,
-            r,
-            crate::text::fx_prev(self.prefs.lang),
-            PANEL,
-            DIM,
-            12.,
-        ) {
-            self.step(-1);
-        }
-        if button(
-            ui,
-            r.translate(vec2(r.width(), 0.)),
-            crate::text::fx_next(self.prefs.lang),
-            PANEL,
-            DIM,
-            12.,
-        ) {
-            self.step(1);
-        }
-    }
-    fn take_key(&mut self, ui: &mut Ui, b: Rect, i: usize, row: bool) {
-        use crate::keys::Action;
-        let (ic, name, default_key, fx) = KEYS[i];
-        let name = crate::text::tr(["执行", "切换", "淡化", "浸黑", "擦除"][i], name);
-        let key = [Action::Take, Action::Cut, Action::Fade]
-            .get(i)
-            .map(|a| self.keys.hint(*a))
-            .unwrap_or_default();
-        let sheet = i == 0 && self.sheet_view;
-        let ready = if sheet {
-            self.sheet_allowed()
-        } else {
-            self.can_fire()
-        };
-        let res = hit(ui, b, Sense::click());
-        {
-            let t = ui.ctx().animate_bool_with_time(
-                res.id.with("take"),
-                ready && res.hovered(),
-                MOTION,
-            );
-            let base = if i == 0 && ready { SOFT } else { PANEL };
-            fill(
-                ui,
-                b.shrink(1.),
-                0,
-                if ready && res.is_pointer_button_down_on() {
-                    BG
-                } else {
-                    base.lerp_to_gamma(HOVER, t)
-                },
-            );
-            if i == 0 && ready {
-                fill(
-                    ui,
-                    rect(b.left(), b.top() + 4., 2., b.height() - 8.),
-                    0,
-                    BLUE,
-                );
-            }
-        }
-        let (face, col) = feedback(ui, &res, b, if i == 1 { WHITE } else { DIM }, ready);
-        if row && i != 4 {
-            fill(
-                ui,
-                rect(b.right() - 1., b.center().y - 9., 1., 18.),
-                0,
-                BORDER,
-            );
-        }
-        if !row {
-            rule(ui, b.left() + 4., b.bottom() - 1., b.width() - 8., 1.);
-        }
-        let b = face;
-        let cy = b.center().y;
-        if row && (i < 3 || b.width() < 90.) {
-            draw(ui, ic, pos2(b.center().x - 18., cy), 16., col);
-            center(
-                ui,
-                rect(b.center().x - 8., b.top(), 40., b.height()),
-                name,
-                13.,
-                col,
-            );
-        } else {
-            draw(ui, ic, pos2(b.left() + 19., cy), 17., col);
-            left(
-                ui,
-                rect(
-                    b.left() + 37.,
-                    b.top(),
-                    b.width() - if i >= 3 { 38. } else { 65. },
-                    b.height(),
-                ),
-                name,
-                14.,
-                col,
-            );
-            right(
-                ui,
-                rect(b.right() - 36., b.top(), 26., b.height()),
-                if key.len() <= 3 { key.as_str() } else { "…" },
-                11.,
-                if ready { col.gamma_multiply(0.77) } else { MID },
-            );
-        }
-        let tip = if !ready {
-            crate::text::fx_need_ready(self.prefs.lang)
-        } else {
-            match i {
-                0 => crate::text::fx_go_hint(self.prefs.lang),
-                1 => crate::text::fx_cut_hint(self.prefs.lang),
-                2 => crate::text::fx_fade_hint(self.prefs.lang),
-                3 => crate::text::fx_dip_hint(self.prefs.lang),
-                _ => crate::text::fx_wipe_hint(self.prefs.lang),
-            }
-        };
-        let tip = if sheet {
-            format!("{} · {key}", crate::text::tr("执行节目单", "Run cue"))
-        } else if !default_key.is_empty() {
-            tip.replace(default_key, &key)
-        } else {
-            tip.into()
-        };
-        let res = res.on_hover_text(tip);
-        if ready && res.on_hover_cursor(CursorIcon::PointingHand).clicked() {
-            if i == 0 {
-                self.go();
-            } else {
-                self.take(fx);
-            }
-        }
-    }
     fn duration_control(&mut self, ui: &mut Ui, r: Rect) {
-        let (x, y, w) = (r.left(), r.top(), r.width());
-        let suffix = crate::text::tr(" 毫秒", " ms");
-        let needed = text_width(ui, &format!("3000{suffix}"), BODY) + 12.;
-        let side = ((w - needed) * 0.5).clamp(18., 24.);
-        ui.put(
-            rect(x + side, y, w - 2. * side, 26.),
-            DragValue::new(&mut self.duration)
-                .range(100..=3000)
-                .speed(10.)
-                .suffix(suffix)
-                .update_while_editing(false),
-        )
-        .on_hover_text(crate::text::fx_ms_hint(self.prefs.lang));
-        if button(ui, rect(x, y, side, 26.), "−", BG, DIM, 17.) {
-            self.duration = self.duration.saturating_sub(100).max(100);
-        }
-        if button(ui, rect(x + w - side, y, side, 26.), "+", BG, DIM, 16.) {
-            self.duration = (self.duration + 100).min(3000);
+        let side = if r.width() >= 124. { 28. } else { 24. };
+        let suffix = tr(" 毫秒", " ms");
+        let center = r.shrink2(vec2(side + 2., 0.));
+        fill(ui, center, RADIUS, BG);
+        ui.scope_builder(UiBuilder::new().max_rect(center), |ui| {
+            ui.spacing_mut().button_padding.x = 1.;
+            ui.spacing_mut().interact_size.x = center.width();
+            ui.visuals_mut().widgets.inactive.weak_bg_fill = BG;
+            ui.put(
+                center,
+                DragValue::new(&mut self.duration)
+                    .range(MIN_MS..=MAX_MS)
+                    .speed(10.)
+                    .suffix(suffix)
+                    .update_while_editing(false),
+            )
+            .on_hover_text(text::fx_ms_hint(self.prefs.lang));
+        });
+        for (increase, label, x) in [(false, "−", r.left()), (true, "+", r.right() - side)] {
+            let value = if increase {
+                (self.duration + 100).min(MAX_MS)
+            } else {
+                self.duration.saturating_sub(100).max(MIN_MS)
+            };
+            let key = DeskKey {
+                enabled: self.duration != value,
+                ..DeskKey::new(label)
+            };
+            if key
+                .show(ui, rect(x, r.top(), side, r.height()), ("ms", increase))
+                .on_hover_text(if increase {
+                    tr("增加 100 毫秒", "Add 100 ms")
+                } else {
+                    tr("减少 100 毫秒", "Subtract 100 ms")
+                })
+                .clicked()
+            {
+                self.duration = value;
+            }
         }
     }
-    fn bar(&mut self, ui: &mut Ui, r: Rect) {
-        let w = r.width() - 50.;
-        let y = r.center().y;
-        let x = r.left() + 8.;
-        fill(ui, rect(x, y - 2., w, 4.), 2, RULE);
-        let res = hit(ui, r, Sense::drag())
-            .on_hover_cursor(CursorIcon::ResizeHorizontal)
-            .on_hover_text(crate::text::fx_drag_hint(self.prefs.lang));
-        if self.ready()
-            && res.dragged()
+
+    fn manual_fader(&mut self, ui: &mut Ui, s: &Switcher, heading: &str, ink: Color32) {
+        let lang = self.prefs.lang;
+        let rail = s.rail();
+        let x = rail.left() + 8.;
+        let w = rail.width() - 16.;
+        let y = rail.center().y;
+        let enabled = self.ready()
+            && self.dialog == crate::Dialog::None
+            && (self.manual > 0. || self.can_fire());
+        let id = ui.make_persistent_id("manual-take");
+        let res = ui.interact(
+            rail,
+            id,
+            if enabled {
+                Sense::click_and_drag()
+            } else {
+                Sense::hover()
+            },
+        );
+        let pos = |p: Pos2| ((p.x - x) / w).clamp(0., 1.);
+        let cancel = !enabled
+            || ui.input(|i| {
+                !i.focused
+                    || i.key_pressed(Key::Escape)
+                    || i.events.iter().any(|e| matches!(e, Event::PointerGone))
+            });
+        // A click at the end, a secondary-button drag, lost capture, or a
+        // change of layout while dragging must never put a source on air.
+        if !cancel
+            && res.drag_started_by(PointerButton::Primary)
+            && ui.input(|i| i.pointer.press_origin().is_some_and(|p| rail.contains(p)))
+        {
+            ui.data_mut(|d| d.insert_temp(id, rail));
+        }
+        let dragging = res.dragged_by(PointerButton::Primary);
+        let release = res.drag_stopped_by(PointerButton::Primary);
+        let was_active = ui.data(|d| d.get_temp::<Rect>(id));
+        let active = !cancel && was_active == Some(rail);
+        if active
+            && dragging
             && let Some(p) = res.interact_pointer_pos()
         {
-            self.manual = ((p.x - x) / w).clamp(0., 1.);
+            self.manual = pos(p);
         } else {
-            if res.drag_stopped() && self.manual >= 0.96 {
-                self.manual = 0.;
+            let commit = active
+                && release
+                && self.manual >= COMMIT
+                && res.interact_pointer_pos().is_some_and(|p| pos(p) >= COMMIT);
+            self.manual = 0.;
+            if was_active.is_some() {
+                ui.data_mut(|d| d.remove::<Rect>(id));
+            }
+            if commit {
                 self.take(Fx::Cut);
             }
-            self.manual = 0.;
         }
+        res.widget_info(|| WidgetInfo::slider(enabled, self.manual as f64, text::fx_manual(lang)));
+        let highlight = enabled && (res.hovered() || active);
+        if enabled {
+            res.on_hover_cursor(CursorIcon::ResizeHorizontal)
+                .on_hover_text(text::fx_drag_hint(lang));
+        } else {
+            res.on_hover_text(text::fx_need_ready(lang));
+        }
+        if s.header.is_none() && !enabled {
+            center(ui, s.bar, heading, SMALL, ink);
+            return;
+        }
+        let level = if self.manual >= COMMIT {
+            GREEN_LIGHT
+        } else if enabled {
+            ICE
+        } else {
+            INACTIVE
+        };
+        let readout = if s.captions {
+            let r = rect(s.bar.left(), s.bar.top() - 20., s.bar.width(), 20.);
+            left(ui, r, tr("手动转场", "T-Bar"), SMALL, DIM);
+            r
+        } else {
+            s.bar
+        };
         right(
             ui,
-            rect(r.right() - 38., r.top(), 38., r.height()),
+            readout,
             format!("{:.0}%", self.manual * 100.),
-            CAPTION,
-            DIM,
+            SMALL,
+            level,
         );
-        fill(ui, rect(x, y - 2., w * self.manual, 4.), 2, BLUE);
-        let at = pos2(x + w * self.manual, y);
+        let y = y + 2.;
         for k in 0..=10 {
             let h = if k % 5 == 0 { 5. } else { 3. };
-            rule(ui, x + w * k as f32 / 10., y - 6. - h, 1., h);
+            fill(
+                ui,
+                rect(x + w * k as f32 / 10., y - 6. - h, 1., h),
+                0,
+                if enabled { MID } else { HOVER },
+            );
         }
-        let grip = Rect::from_center_size(at, vec2(12., 22.));
-        fill(ui, grip, 2, if self.ready() { WHITE } else { MID });
-        fill(ui, rect(at.x - 4., y, 8., 1.), 0, BG);
+        fill(ui, rect(x - 1., y - 2., w + 2., 4.), 2, RULE);
+        if self.manual > 0. {
+            fill(ui, rect(x, y - 2., w * self.manual, 4.), 2, level);
+        }
+        let at = pos2(x + w * self.manual, y);
+        fill(
+            ui,
+            Rect::from_center_size(at, vec2(16., 22.)),
+            3,
+            if highlight {
+                level
+            } else if enabled {
+                WHITE
+            } else {
+                MID
+            },
+        );
+        for dx in [-2., 1.] {
+            fill(ui, rect(at.x + dx, y - 5., 1., 10.), 0, INK);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn controls_stay_inside_the_strip_and_never_steal_a_neighbour_click() {
+        for h in 300..=710 {
+            for w in [133., 150., 179.] {
+                let area = rect(38., 64., w, h as f32);
+                verify(area, false);
+            }
+        }
+        for w in (780..=3840).step_by(5) {
+            verify(rect(0., 251., w as f32, 50.), true);
+        }
+        fn verify(area: Rect, row: bool) {
+            let s = Switcher::new(area, row);
+            let mut keys = s.takes.to_vec();
+            keys.extend([s.picker, s.duration, s.bar, s.step(0), s.step(1)]);
+            keys.extend(s.presets);
+            assert!(s.rail().width() >= 65.);
+            for (i, key) in keys.iter().enumerate() {
+                assert!(area.contains_rect(*key) && key.height() >= 24. && key.width() >= 28.);
+                for other in &keys[..i] {
+                    assert!(!key.intersects(*other), "{key:?} {other:?}");
+                }
+            }
+        }
     }
 }

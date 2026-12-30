@@ -178,7 +178,7 @@ pair!(panel_inspector, "检查器", "Inspector");
 pair!(panel_settings, "设置", "Settings");
 
 // ---- output ------------------------------------------------------------
-pair!(out_close_preview, "关闭预览", "Close preview");
+pair!(out_close_preview, "关闭预监", "Close preview");
 pair!(out_close_output, "关闭输出", "Close output");
 pair!(out_show_output, "显示输出", "Show output");
 pair!(
@@ -223,18 +223,18 @@ pair!(
 );
 
 // ---- safety ------------------------------------------------------------
-pair!(sos_release_black, "解黑", "Unblack");
+pair!(sos_release_black, "退出黑场", "Unblack");
 pair!(sos_black, "黑场", "Black");
 pair!(
     sos_black_hint,
     "仅黑场，音频继续",
     "Picture only, audio keeps running"
 );
-pair!(sos_unmute, "复音", "Unmute");
+pair!(sos_unmute, "恢复声音", "Unmute");
 pair!(sos_mute, "静音", "Mute");
 pair!(sos_mute_hint, "主音频静音", "Mute the master bus");
 pair!(sos_restore, "恢复", "Restore");
-pair!(sos_panic, "应急 F12", "Panic F12");
+pair!(sos_panic, "应急", "Panic");
 pair!(sos_panic_hint, "立即黑场并静音", "Black out and mute now");
 pair!(
     sos_locked,
@@ -461,8 +461,8 @@ pair!(
 );
 pair!(
     fx_drag_hint,
-    "手动淡化，拉至最右端切换",
-    "Manual fade: pull fully right to take"
+    "主键拖动淡化，达到 96% 后松手切换。提前松手或 Esc 取消。",
+    "Drag to fade. Release at 96% or above to take. Release early or press Esc to cancel."
 );
 
 // ---- mixer -------------------------------------------------------------

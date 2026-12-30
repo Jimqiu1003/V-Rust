@@ -13,6 +13,7 @@ pub enum Icon {
     Speaker,
     Mute,
     Alert,
+    Lock,
     Import,
     Title,
     Grid,
@@ -121,6 +122,23 @@ pub fn draw(ui: &Ui, icon: Icon, at: Pos2, size: f32, c: Color32) {
                     ));
                 }
             }
+        }
+        Lock => {
+            box_at(4., 9., 12., 9., false);
+            p.add(Shape::line(
+                vec![
+                    pt(6., 9.),
+                    pt(6., 5.),
+                    pt(7., 3.),
+                    pt(9., 2.),
+                    pt(11., 2.),
+                    pt(13., 3.),
+                    pt(14., 5.),
+                    pt(14., 9.),
+                ],
+                stroke,
+            ));
+            line(10., 12., 10., 15.);
         }
         Alert => {
             line(10., 2., 1., 17.);

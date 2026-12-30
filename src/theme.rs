@@ -22,6 +22,16 @@ pub const MID: Color32 = rgb(0x787e88);
 pub const WARN: Color32 = rgb(0xf3ac43);
 pub const ERROR: Color32 = rgb(0xdc2626);
 pub const HOVER: Color32 = rgb(0x3d4047);
+// Reserve high luminance for GO. Red and green retain their routing meanings.
+pub const ICE: Color32 = rgb(0x9ecff4);
+pub const INK: Color32 = rgb(0x101822);
+pub const SELECTED: Color32 = rgb(0x294058);
+pub const INACTIVE: Color32 = rgb(0x9297a1);
+pub const RED_LIGHT: Color32 = rgb(0xffb3a9);
+pub const GREEN_LIGHT: Color32 = rgb(0x9ae6bc);
+pub const PANIC_WELL: Color32 = rgb(0x402523);
+pub const PANIC_EDGE: Color32 = rgb(0x743c36);
+pub const AMBER_WELL: Color32 = rgb(0x42351f);
 pub const BODY: f32 = 13.;
 pub const SMALL: f32 = 12.;
 pub const CAPTION: f32 = 11.;

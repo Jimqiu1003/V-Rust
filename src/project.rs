@@ -1580,6 +1580,60 @@ mod tests {
         frame(ctx, app, vec![]);
     }
     #[test]
+    fn manual_take_ignores_clicks_early_release_and_emergency() {
+        let ctx = Context::default();
+        let mut app = Console::new(&ctx);
+        app.toggle_plates();
+        app.cue(1);
+        frame(&ctx, &mut app, vec![]);
+        let d = crate::layout::Layout::new(1340., 810., app.workspace);
+        let rail = crate::switcher::Switcher::new(d.keys, d.horizontal).rail();
+        let left = rail.left_center() + vec2(8., 0.);
+        let right = rail.right_center() - vec2(8., 0.);
+        click(&ctx, &mut app, right.x, right.y);
+        assert_eq!(app.bus.program, 0);
+        drag(&ctx, &mut app, left, rail.center());
+        assert_eq!((app.bus.program, app.manual), (0, 0.));
+        drag(&ctx, &mut app, left, right);
+        assert_eq!((app.bus.program, app.manual), (1, 0.));
+        app.last_take = None;
+        app.cue(2);
+        frame(&ctx, &mut app, vec![]);
+        let press = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        frame(
+            &ctx,
+            &mut app,
+            vec![egui::Event::PointerMoved(left), press(left, true)],
+        );
+        frame(&ctx, &mut app, vec![egui::Event::PointerMoved(right)]);
+        assert!(app.manual >= 0.96);
+        frame(
+            &ctx,
+            &mut app,
+            vec![egui::Event::Key {
+                key: egui::Key::F12,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            }],
+        );
+        frame(&ctx, &mut app, vec![press(right, false)]);
+        assert!(app.bus.locked() && app.bus.dark() && app.bus.silent());
+        assert_eq!((app.bus.program, app.manual), (1, 0.));
+        let safety = crate::toolbar::SafetyBar::new(1340.);
+        for target in [safety.black, safety.mute] {
+            click(&ctx, &mut app, target.center().x, target.center().y);
+            assert!(app.dialog == crate::Dialog::None && app.bus.locked());
+        }
+    }
+
+    #[test]
     fn pointer_only_at_boundaries() {
         use egui::{CursorIcon, Event::PointerMoved};
         for (w, h) in [(780., 490.), (1340., 810.), (1584., 660.)] {

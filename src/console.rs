@@ -27,11 +27,7 @@ impl Console {
                 }
                 self.monitor(ui, d.preview, 0);
                 self.monitor(ui, d.program, 1);
-                if d.horizontal {
-                    self.row(ui, d.keys);
-                } else {
-                    self.strip(ui, d.keys);
-                }
+                self.switcher(ui, d.keys, d.horizontal);
                 self.inputs(ui, d.pool);
                 if d.mix_visible {
                     self.mixer(ui, d.mixer);

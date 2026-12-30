@@ -1,13 +1,52 @@
 //! Workspace toolbar and compact status indicators.
 use crate::{
     Console, Dialog,
+    desk_key::{DeskKey, Tone, picker},
     glyph::{Icon::*, draw, tool},
     widgets::*,
 };
 use eframe::egui::*;
+/// Share the exact hit rectangles with the pointer-driven gallery.
+pub(crate) struct SafetyBar {
+    pub output: Rect,
+    pub picker: Rect,
+    pub black: Rect,
+    pub mute: Rect,
+    pub emergency: Rect,
+}
+
+impl SafetyBar {
+    pub fn new(width: f32) -> Self {
+        let compact = width < 930.;
+        let (output, toggle, panic) = if compact {
+            (116., 78., 102.)
+        } else {
+            (124., 92., 108.)
+        };
+        let mut end = width - 8.;
+        let mut slot = |len, gap| {
+            let r = rect(end - len, 3., len, 28.);
+            end -= len + gap;
+            r
+        };
+        let emergency = slot(panic, if compact { 6. } else { 10. });
+        let mute = slot(toggle, 4.);
+        let black = slot(toggle, if compact { 6. } else { 10. });
+        let picker = slot(28., 2.);
+        let output = slot(output, 0.);
+        Self {
+            output,
+            picker,
+            black,
+            mute,
+            emergency,
+        }
+    }
+}
+
 impl Console {
     pub fn top(&mut self, ui: &mut Ui, w: f32) {
-        let compact = w < 1060.;
+        let bar = SafetyBar::new(w);
         let h = if ui.max_rect().height() < 590. {
             64.
         } else {
@@ -15,12 +54,16 @@ impl Console {
         };
         fill(ui, rect(0., 0., w, h), 0, BG);
         rule(ui, 0., 34., w, 1.);
-        left(ui, rect(12., 0., 68., 34.), "V-Rust", TITLE, WHITE);
+        image(ui.painter(), rect(8., 4., 26., 26.), self.mark.id(), 1.);
+        left(ui, rect(38., 0., 52., 34.), "V-Rust", TITLE, WHITE);
         ui.scope_builder(
-            UiBuilder::new().max_rect(rect(78., 2., w - 460., 31.)),
+            UiBuilder::new().max_rect(rect(94., 2., bar.output.left() - 98., 31.)),
             |ui| {
                 ui.visuals_mut().widgets.inactive.weak_bg_fill = Color32::TRANSPARENT;
                 ui.spacing_mut().item_spacing.x = 2.;
+                if w < 900. {
+                    ui.spacing_mut().button_padding.x = 5.;
+                }
                 ui.horizontal(|ui| self.menu_bar(ui));
             },
         );
@@ -121,7 +164,11 @@ impl Console {
         let title = if let Some(label) = self.office_label() {
             label
         } else if self.bus.locked() {
-            crate::text::sos_locked(self.prefs.lang).into()
+            if room < 195. {
+                crate::text::fx_locked(self.prefs.lang).into()
+            } else {
+                crate::text::sos_locked(self.prefs.lang).into()
+            }
         } else {
             format!(
                 "{} · {}{}",
@@ -148,36 +195,43 @@ impl Console {
             },
             Align2::CENTER_CENTER,
         );
-        let x = w - if compact { 262. } else { 280. };
-        let size = if compact { 74. } else { 82. };
-        let width = 140.;
-        let ox = x - width - 14.;
-        if self.output {
-            fill(
-                ui,
-                rect(ox + 4., 32., width - 8., 2.),
-                0,
-                if self.controls.preview_out {
-                    GREEN
-                } else {
-                    RED
-                },
-            );
-        }
-        if tool(
-            ui,
-            rect(ox, 1., width - 24., 32.),
-            Output,
-            if self.output && self.controls.preview_out {
-                crate::text::out_close_preview(self.prefs.lang)
-            } else if self.output {
-                crate::text::out_close_output(self.prefs.lang)
-            } else {
-                crate::text::out_show_output(self.prefs.lang)
-            },
-            crate::text::out_toggle_hint(self.prefs.lang),
-            if self.output { WHITE } else { DIM },
-        ) {
+        self.safety_bar(ui, bar);
+    }
+
+    fn safety_bar(&mut self, ui: &mut Ui, bar: SafetyBar) {
+        use crate::text::{self, tr};
+        let lang = self.prefs.lang;
+        let checking = self.identify || (!self.armed && !self.controls.preview_out);
+        let busy = self.studio.session.is_some();
+        let (route, tint) = if !self.output {
+            (text::out_show_output(lang), Tone::Key)
+        } else if checking {
+            (text::out_close_output(lang), Tone::Check)
+        } else if self.controls.preview_out {
+            (text::out_close_preview(lang), Tone::Preview)
+        } else {
+            (text::out_close_output(lang), Tone::Program)
+        };
+        let output = DeskKey {
+            icon: Some(Output),
+            tone: tint,
+            ..DeskKey::new(route)
+        };
+        let hint = if busy {
+            text::out_busy(lang)
+        } else if self.output && checking {
+            tr(
+                "屏幕待确认。此键关闭输出，右侧菜单可确认屏幕。",
+                "Screen pending. Close here, or confirm in the adjacent menu.",
+            )
+        } else {
+            text::out_toggle_hint(lang)
+        };
+        if output
+            .show(ui, bar.output, "route")
+            .on_hover_text(hint)
+            .clicked()
+        {
             if self.studio.session.is_some() {
                 self.note = crate::text::out_busy(self.prefs.lang).into();
                 self.dialog = Dialog::Settings;
@@ -188,24 +242,14 @@ impl Console {
                 self.open_display(None);
             }
         }
-        let arrow = rect(ox + width - 24., 1., 24., 32.);
-        let menu = hit(ui, arrow, Sense::click())
-            .on_hover_text(crate::text::out_pick_hint(self.prefs.lang));
-        let id = menu.id.with("display");
-        if menu.clicked() {
-            ui.memory_mut(|m| m.toggle_popup(id));
-        }
-        let c = arrow.center();
-        for dx in [-4., 4.] {
-            ui.painter().line_segment(
-                [c + vec2(dx, -2.), c + vec2(0., 2.)],
-                Stroke::new(1.5_f32, DIM),
-            );
-        }
+        let (menu, id) = picker(ui, bar.picker, "display", text::out_pick_hint(lang));
         popup_below_widget(ui, id, &menu, PopupCloseBehavior::CloseOnClick, |ui| {
-            use crate::text::{self, tr};
-            let lang = self.prefs.lang;
-            menu_layout(ui, 246.);
+            menu_layout(ui, 248.);
+            ui.label(
+                RichText::new(self.stage_label())
+                    .strong()
+                    .color(if self.output && checking { WARN } else { WHITE }),
+            );
             let free = self.studio.session.is_none();
             section(ui, tr("输出内容", "Feed"));
             ui.add_enabled_ui(free, |ui| {
@@ -295,8 +339,19 @@ impl Console {
             } else {
                 text::out_identify(lang)
             };
-            if menu_row(ui, Alert, identity, WARN)
+            let visible = !self.bus.dark() && (free || self.output);
+            if ui
+                .add_enabled_ui(visible, |ui| menu_row(ui, Alert, identity, WARN))
+                .inner
                 .on_hover_text(text::out_identify_hint(lang))
+                .on_disabled_hover_text(if self.bus.dark() {
+                    tr(
+                        "请先退出黑场，再识别或确认屏幕。",
+                        "Exit blackout before identifying or confirming a screen.",
+                    )
+                } else {
+                    text::out_fixed(lang)
+                })
                 .clicked()
             {
                 if !self.output && !self.open_display(None) {
@@ -315,79 +370,98 @@ impl Console {
                 ui.small(crate::text::out_fixed(self.prefs.lang));
             }
         });
-        fill(ui, rect(x - 8., 7., 1., 20.), 0, BORDER);
-        if tool(
-            ui,
-            rect(x, 1., size, 32.),
-            Dark,
-            if self.bus.dark() {
-                crate::text::sos_release_black(self.prefs.lang)
-            } else {
-                crate::text::sos_black(self.prefs.lang)
-            },
-            crate::text::sos_black_hint(self.prefs.lang),
-            if self.bus.dark() { RED } else { DIM },
-        ) && !self.bus.locked()
-        {
-            if self.bus.dark() {
-                self.dialog = Dialog::Black;
-            } else {
-                self.bus.black();
-            }
-        }
-        if tool(
-            ui,
-            rect(x + size + 3., 1., size, 32.),
-            if self.bus.silent() { Mute } else { Speaker },
-            if self.bus.silent() {
-                crate::text::sos_unmute(self.prefs.lang)
-            } else {
-                crate::text::sos_mute(self.prefs.lang)
-            },
-            crate::text::sos_mute_hint(self.prefs.lang),
-            if self.bus.silent() { RED } else { DIM },
-        ) && !self.bus.locked()
-        {
-            if self.bus.silent() {
-                self.dialog = Dialog::Mute;
-            } else {
-                self.bus.mute();
-            }
-        }
-        let emergency = rect(w - 106., 3., 94., 28.);
-        fill(
-            ui,
-            emergency,
-            9,
-            if self.bus.locked() {
-                rgb(0xbf392f)
-            } else {
-                rgb(0x362423)
-            },
+        let locked = self.bus.locked();
+        let black = self.bus.dark();
+        let muted = self.bus.silent();
+        let latch_hint = tr(
+            "应急已锁定。请先确认恢复。",
+            "Panic is latched. Confirm restore first.",
         );
-        if tool(
-            ui,
-            emergency,
-            Alert,
-            if self.bus.locked() {
-                crate::text::sos_restore(self.prefs.lang)
+        for (area, id, ic, active, title, action, hint) in [
+            (
+                bar.black,
+                "black",
+                Dark,
+                black,
+                text::sos_black(lang),
+                if bar.black.width() < 84. {
+                    tr("黑场中", "Unblack")
+                } else {
+                    text::sos_release_black(lang)
+                },
+                text::sos_black_hint(lang),
+            ),
+            (
+                bar.mute,
+                "mute",
+                if muted { Mute } else { Speaker },
+                muted,
+                text::sos_mute(lang),
+                if bar.mute.width() < 84. {
+                    tr("已静音", "Unmute")
+                } else {
+                    text::sos_unmute(lang)
+                },
+                text::sos_mute_hint(lang),
+            ),
+        ] {
+            let button = DeskKey {
+                icon: Some(if locked { Lock } else { ic }),
+                tone: if active { Tone::Program } else { Tone::Key },
+                enabled: !locked,
+                ..DeskKey::new(if active && !locked { action } else { title })
+            };
+            let tip = if locked {
+                latch_hint
+            } else if active {
+                if id == "black" {
+                    tr("确认后恢复画面", "Confirm to restore the picture")
+                } else {
+                    tr("确认后恢复主输出声音", "Confirm to unmute the master bus")
+                }
             } else {
-                crate::text::sos_panic(self.prefs.lang)
-            },
-            crate::text::sos_panic_hint(self.prefs.lang),
-            if self.bus.locked() {
-                WHITE
+                hint
+            };
+            if button.show(ui, area, id).on_hover_text(tip).clicked() && !locked {
+                match (id, active) {
+                    ("black", true) => self.dialog = Dialog::Black,
+                    ("black", false) => self.bus.black(),
+                    (_, true) => self.dialog = Dialog::Mute,
+                    (_, false) => self.bus.mute(),
+                }
+            }
+        }
+        let emergency = DeskKey {
+            icon: Some(if locked { Lock } else { Alert }),
+            shortcut: if locked { "" } else { "F12" },
+            tone: if locked { Tone::Latched } else { Tone::Panic },
+            ..DeskKey::new(if locked {
+                text::sos_restore(lang)
             } else {
-                rgb(0xff9386)
-            },
-        ) {
-            if self.bus.locked() {
+                text::sos_panic(lang)
+            })
+        };
+        let tip = if locked {
+            tr(
+                "确认解除应急锁，保留原来的黑场与静音设置",
+                "Confirm release. Prior blackout and mute settings stay in effect.",
+            )
+        } else {
+            text::sos_panic_hint(lang)
+        };
+        if emergency
+            .show(ui, bar.emergency, "panic")
+            .on_hover_text(tip)
+            .clicked()
+        {
+            if locked {
                 self.dialog = Dialog::Restore;
             } else {
                 self.emergency();
             }
         }
     }
+
     pub(crate) fn stage_label(&self) -> String {
         use crate::text::tr;
         let stage = self.studio.stage_pixels;
@@ -614,5 +688,18 @@ impl Console {
             13.,
             WHITE,
         );
+    }
+}
+
+#[test]
+fn safety_actions_stay_separate_at_every_control_width() {
+    for w in 780..=3840 {
+        let b = SafetyBar::new(w as f32);
+        let keys = [b.output, b.picker, b.black, b.mute, b.emergency];
+        for (i, key) in keys.iter().enumerate() {
+            assert!(key.width() >= 28. && key.height() >= 28.);
+            assert!(key.left() >= 340. && key.right() <= w as f32 - 8.);
+            assert!(keys[..i].iter().all(|other| !key.intersects(*other)));
+        }
     }
 }

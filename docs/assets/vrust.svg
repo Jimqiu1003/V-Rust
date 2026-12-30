@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256" role="img" aria-label="V-Rust">
+  <path fill="#141920" d="M66 4 H190 C232 4 252 24 252 66 V190 C252 232 232 252 190 252 H66 C24 252 4 232 4 190 V66 C4 24 24 4 66 4 Z"/>
+  <path fill="#F4F7FA" d="M29 58 H68 Q79 58 84 68 L118 140 L93 193 Z"/>
+  <path fill="#9ECFF4" d="M104 202 L163 77 Q172 58 193 58 H227 L165 188 Q158 202 142 202 Z"/>
+</svg>

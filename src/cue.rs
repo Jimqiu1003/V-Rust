@@ -175,7 +175,7 @@ impl crate::Console {
             && self.transition.is_none()
             && self
                 .last_take
-                .is_none_or(|t| t.elapsed() >= std::time::Duration::from_millis(180))
+                .is_none_or(|t| t.elapsed() >= crate::TAKE_GUARD)
             && self.sheet.current().is_some()
     }
     pub fn cue_go(&mut self) {

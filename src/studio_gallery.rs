@@ -11,6 +11,7 @@ struct Desk {
     surface: stage_gpu::Surface,
     size: Vec2,
     clock: f64,
+    simulate_route: bool,
 }
 
 impl Desk {
@@ -43,6 +44,8 @@ impl Desk {
                 ..Default::default()
             });
         }
+        // Show a settled operator console regardless of GPU or test speed.
+        app.last_take = None;
         app.sheet_view = false;
         app.dialog = Dialog::None;
         ctx.set_pixels_per_point(ppp);
@@ -55,6 +58,7 @@ impl Desk {
             surface,
             size: vec2(size[0] as f32, size[1] as f32) / ppp,
             clock: 0.,
+            simulate_route: false,
         }
     }
     fn frame(&mut self, events: Vec<Event>) -> Vec<epaint::ClippedShape> {
@@ -66,7 +70,19 @@ impl Desk {
                 events,
                 ..Default::default()
             },
-            |ctx| self.app.draw(ctx),
+            |ctx| {
+                // Render just the console's route indicators. Never invoke
+                // open_display, update_console or stage in this fixture.
+                if self.simulate_route {
+                    assert!(!self.app.output && self.app.output_target.is_none());
+                    self.app.output = true;
+                }
+                self.app.draw(ctx);
+                if self.simulate_route {
+                    assert!(self.app.output && self.app.output_target.is_none());
+                    self.app.output = false;
+                }
+            },
         );
         assert!(!self.app.output && self.app.slides.is_none() && self.app.studio.session.is_none());
         for (id, delta) in output.textures_delta.set {
@@ -88,6 +104,8 @@ impl Desk {
         let shapes = self.frame(vec![]);
         let pos = shapes
             .iter()
+            // Prefer a dialog's action button over a matching heading.
+            .rev()
             .find_map(|s| match &s.shape {
                 Shape::Text(t)
                     if t.galley.text().trim() == label
@@ -113,6 +131,179 @@ impl Desk {
             ]);
         }
     }
+    fn pointer(&mut self, pos: Pos2, button: PointerButton, pressed: bool) {
+        self.frame(vec![
+            Event::PointerMoved(pos),
+            Event::PointerButton {
+                pos,
+                button,
+                pressed,
+                modifiers: Modifiers::NONE,
+            },
+        ]);
+    }
+
+    fn key(&mut self, key: Key) {
+        for pressed in [true, false] {
+            self.frame(vec![Event::Key {
+                key,
+                physical_key: None,
+                pressed,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            }]);
+        }
+    }
+
+    fn check_controls(&mut self, dir: &Path) {
+        use PointerButton::{Primary, Secondary};
+        let layout = crate::layout::Layout::new(self.size.x, self.size.y, self.app.workspace);
+        let s = crate::switcher::Switcher::new(layout.keys, layout.horizontal);
+        let b = crate::toolbar::SafetyBar::new(self.size.x);
+        let target = s.rail();
+        let start = target.left_center() + vec2(8., 0.);
+        let mid = target.center();
+        let end = target.right_center() - vec2(8., 0.);
+        let before = self.app.bus.program;
+        let armed = self.app.bus.preview;
+        assert_ne!(before, armed);
+        self.app.last_take = None;
+        self.frame(vec![]);
+        self.frame(vec![]);
+        self.frame(vec![Event::PointerMoved(s.takes[0].center())]);
+        self.snapshot(dir, "take-hover");
+        self.pointer(s.takes[0].center(), Primary, true);
+        self.snapshot(dir, "take-down");
+        self.pointer(s.bar.center(), Primary, false);
+        assert_eq!(self.app.bus.program, before);
+
+        // Only a primary drag ending on the last detent can take a picture.
+        self.click_at(end, Primary);
+        self.pointer(start, Secondary, true);
+        self.frame(vec![Event::PointerMoved(end)]);
+        self.pointer(end, Secondary, false);
+        assert_eq!(self.app.bus.program, before);
+        self.pointer(start, Primary, true);
+        self.frame(vec![Event::PointerMoved(mid)]);
+        assert!(
+            (self.app.manual - 0.5).abs() < 0.03,
+            "{}: {}",
+            dir.display(),
+            self.app.manual
+        );
+        self.snapshot(dir, "manual-half");
+        self.pointer(mid, Primary, false);
+        assert_eq!(self.app.manual, 0.);
+        self.pointer(start, Primary, true);
+        self.frame(vec![Event::PointerMoved(end)]);
+        assert!(self.app.manual >= 0.96);
+        self.key(Key::Escape);
+        self.pointer(end, Primary, false);
+        assert_eq!(self.app.manual, 0.);
+        assert_eq!(self.app.bus.program, before);
+        self.pointer(start, Primary, true);
+        self.frame(vec![Event::PointerMoved(end)]);
+        self.snapshot(dir, "manual-full");
+        self.pointer(end, Primary, false);
+        assert_eq!(self.app.bus.program, armed);
+        assert_eq!(self.app.manual, 0.);
+        self.app.last_take = None;
+        self.app.cue(4);
+        self.app.duration = 100;
+        self.frame(vec![]);
+        let minus = s.duration.left_center() + vec2(10., 0.);
+        let plus = s.duration.right_center() - vec2(10., 0.);
+        self.click_at(minus, Primary);
+        assert_eq!(self.app.duration, 100);
+        self.snapshot(dir, "duration-min");
+        self.click_at(plus, Primary);
+        assert_eq!(self.app.duration, 200);
+        self.app.duration = 3000;
+        self.frame(vec![]);
+        self.click_at(plus, Primary);
+        assert_eq!(self.app.duration, 3000);
+        self.snapshot(dir, "duration-max");
+        self.click_at(minus, Primary);
+        assert_eq!(self.app.duration, 2900);
+        if let Some(presets) = s.presets {
+            self.click_at(presets.center(), Primary);
+            assert_eq!(self.app.duration, 500);
+        }
+        self.app.duration = 500;
+        self.frame(vec![Event::PointerGone]);
+        self.snapshot(dir, "duration-preset");
+        self.app.page_request = Some((4, 1));
+        self.frame(vec![]);
+        self.click_at(s.takes[1].center(), Primary);
+        assert_eq!(self.app.bus.program, armed);
+        self.snapshot(dir, "waiting");
+        self.app.page_request = None;
+        self.frame(vec![]);
+        self.click_at(s.takes[2].center(), Primary);
+        assert_eq!(self.app.bus.program, 4);
+        let t = self.app.transition.as_mut().unwrap();
+        assert_eq!(t.fx, Fx::Fade);
+        t.start = Instant::now() - Duration::from_millis(180);
+        self.snapshot(dir, "fading");
+        self.app.transition = None;
+        self.app.last_take = None;
+        self.frame(vec![Event::PointerGone]);
+        self.click_at(b.black.center(), Primary);
+        assert!(self.app.bus.dark() && !self.app.bus.silent());
+        self.snapshot(dir, "black-active");
+        self.click_at(b.black.center(), Primary);
+        assert!(self.app.dialog == Dialog::Black && self.app.bus.dark());
+        self.click(tr("取消", "Cancel"), Primary);
+        assert!(self.app.bus.dark());
+        self.frame(vec![]);
+        self.click_at(b.mute.center(), Primary);
+        assert!(self.app.bus.silent());
+        self.snapshot(dir, "muted-black");
+        self.click_at(b.emergency.center(), Primary);
+        assert!(self.app.bus.locked());
+        self.frame(vec![Event::PointerGone]);
+        self.snapshot(dir, "locked");
+        let pgm = self.app.bus.program;
+        for r in [
+            b.black, b.mute, s.takes[0], s.takes[1], s.takes[2], s.takes[3],
+        ] {
+            self.click_at(r.center(), Primary);
+            assert!(
+                self.app.bus.locked()
+                    && self.app.dialog == Dialog::None
+                    && self.app.bus.program == pgm
+            );
+        }
+        self.click_at(b.emergency.center(), Primary);
+        assert!(self.app.dialog == Dialog::Restore && self.app.bus.locked());
+        self.click(tr("解除应急锁", "Release lock"), Primary);
+        assert!(!self.app.bus.locked() && self.app.bus.dark() && self.app.bus.silent());
+        self.frame(vec![]);
+        self.click_at(b.black.center(), Primary);
+        self.click(tr("退出黑场", "Show program"), Primary);
+        assert!(!self.app.bus.dark() && self.app.bus.silent());
+        self.frame(vec![Event::PointerGone]);
+        self.snapshot(dir, "mute-active");
+        self.click_at(b.mute.center(), Primary);
+        assert!(self.app.dialog == Dialog::Mute && self.app.bus.silent());
+        self.click(tr("复音", "Unmute"), Primary);
+        assert!(!self.app.bus.silent());
+        self.frame(vec![Event::PointerGone]);
+        self.snapshot(dir, "restored");
+        self.simulate_route = true;
+        self.app.studio.stage_pixels = vec2(1920., 1080.);
+        self.app.armed = true;
+        self.app.identify = false;
+        self.snapshot(dir, "pgm-route");
+        self.app.controls.preview_out = true;
+        self.snapshot(dir, "pvw-route");
+        self.app.controls.preview_out = false;
+        self.app.armed = false;
+        self.app.identify = true;
+        self.snapshot(dir, "check-route");
+        self.simulate_route = false;
+    }
+
     fn snapshot(&mut self, dir: &Path, name: &str) {
         self.frame(vec![]);
         self.frame(vec![]);
@@ -166,22 +357,17 @@ fn render_studio_gallery() {
         }
         desk.frame(vec![Event::PointerGone]);
         desk.snapshot(&dir, "console");
-        let output_x = desk.size.x - if desk.size.x < 1060. { 262. } else { 280. } - 26.;
-        desk.click_at(pos2(output_x, 17.), PointerButton::Primary);
+        let bar = crate::toolbar::SafetyBar::new(desk.size.x);
+        desk.click_at(bar.picker.center(), PointerButton::Primary);
         desk.snapshot(&dir, "output-menu");
         desk.click(out_picture(lang), PointerButton::Primary);
         assert!(desk.app.dialog == Dialog::Settings && desk.app.studio.tab == 0);
         desk.click(dp_done(lang), PointerButton::Primary);
         desk.frame(vec![]);
         let layout = crate::layout::Layout::new(desk.size.x, desk.size.y, desk.app.workspace);
-        let r = layout.keys;
-        let arrow = if layout.horizontal {
-            let kw = ((r.width() - 460.) / 3.).clamp(74., 108.);
-            pos2(r.center().x + (kw * 3. - 468.) * 0.5 + 87., r.top() + 25.)
-        } else {
-            let kh = ((r.height() - 166.) / 4.).clamp(32., crate::theme::KEY + 4.);
-            pos2(r.right() - 23., r.top() + 29. + 3.5 * kh)
-        };
+        let arrow = crate::switcher::Switcher::new(layout.keys, layout.horizontal)
+            .picker
+            .center();
         desk.click_at(arrow, PointerButton::Primary);
         desk.snapshot(&dir, "transition-menu");
         desk.click(fx_wipe(lang), PointerButton::Primary);
@@ -240,5 +426,7 @@ fn render_studio_gallery() {
         desk.snapshot(&dir, "event");
         desk.app.preset(2);
         desk.snapshot(&dir, "list");
+        let mut controls = Desk::new(lang, size, ppp);
+        controls.check_controls(&dir);
     }
 }
