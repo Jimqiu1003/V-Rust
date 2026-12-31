@@ -78,7 +78,8 @@ impl Console {
                 return None;
             }
             let id = id?;
-            self.sources
+            self.catalog
+                .loaded()
                 .iter()
                 .find(|s| s.id == id && s.kind == Kind::Still && s.pages.is_none())?
                 .poster
@@ -123,7 +124,7 @@ impl Console {
                 ui.add(DragValue::new(&mut draft.sides[i]).range(1..=65535));
                 let id = &mut draft.posters[i];
                 let name = id
-                    .and_then(|n| self.sources.iter().find(|s| s.id == n))
+                    .and_then(|n| self.catalog.loaded().iter().find(|s| s.id == n))
                     .map(|s| s.name.as_str())
                     .unwrap_or(tr("黑色", "Black"));
                 ComboBox::from_id_salt(("poster", i))
@@ -131,10 +132,11 @@ impl Console {
                     .selected_text(name)
                     .show_ui(ui, |ui| {
                         ui.selectable_value(id, None, tr("黑色", "Black"));
-                        for s in self.sources.iter().filter(|s| {
+                        for s in self.catalog.loaded().iter().filter(|s| {
                             s.kind == Kind::Still
                                 && s.pages.is_none()
-                                && s.poster.is_some()
+                                && (s.poster.is_some() || self.catalog.thumbnail(s.id).is_some())
+                                && !s.offline
                                 && s.path.is_some()
                         }) {
                             ui.selectable_value(id, Some(s.id), &s.name);
@@ -189,16 +191,28 @@ impl Console {
                 ),
             );
         }
-        let safe = !self.bus.locked()
-            && !self.bus.still()
-            && self.transition.is_none()
-            && self.manual == 0.
-            && self.slides.is_none()
-            && !self.office_alarm;
+        let full = !draft.split
+            || draft
+                .posters
+                .into_iter()
+                .flatten()
+                .all(|id| self.catalog.online(id).is_some_and(|s| s.poster.is_some()));
+        if !full {
+            ui.small(tr(
+                "等待耳屏原图，离线素材请重新定位",
+                "Waiting for full-size posters. Relink offline files.",
+            ));
+        }
+        let safe = !self.playout.bus.locked()
+            && !self.playout.bus.still()
+            && self.playout.transition.is_none()
+            && self.playout.manual == 0.
+            && self.office.session.is_none()
+            && !self.office.alarm;
         ui.horizontal(|ui| {
             if ui
                 .add_enabled(
-                    safe && draft.valid(),
+                    safe && draft.valid() && full,
                     Button::new(tr("应用到舞台", "Apply to stage")),
                 )
                 .clicked()

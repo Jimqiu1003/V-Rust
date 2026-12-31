@@ -1,44 +1,7 @@
 //! One D3D11 pipeline for the operator UI, every program layer and capture.
 use super::*;
 use egui::epaint::{Mesh, Vertex};
-use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
-use windows::core::{PCSTR, s};
-
-fn shader(entry: PCSTR, profile: PCSTR) -> Result<Vec<u8>> {
-    const HLSL: &[u8] = include_bytes!("composite.hlsl");
-    let mut code = None;
-    let mut errors = None;
-    // SAFETY: source and names are static; the blob stays alive through to_vec.
-    unsafe {
-        let result = D3DCompile(
-            HLSL.as_ptr().cast(),
-            HLSL.len(),
-            None,
-            None,
-            None,
-            entry,
-            profile,
-            0,
-            0,
-            &mut code,
-            Some(&mut errors),
-        );
-        let bytes = |b: ID3DBlob| {
-            std::slice::from_raw_parts(b.GetBufferPointer().cast::<u8>(), b.GetBufferSize())
-                .to_vec()
-        };
-        if let Err(e) = result {
-            if let Some(log) = errors {
-                return Err(Error::new(
-                    e.code(),
-                    String::from_utf8_lossy(&bytes(log)).trim_end_matches('\0'),
-                ));
-            }
-            return Err(e);
-        }
-        Ok(bytes(required(code)?))
-    }
-}
+use windows::core::s;
 
 struct Stream {
     bind: D3D11_BIND_FLAG,
@@ -178,7 +141,7 @@ impl Pipeline {
         self.batch_count
     }
     pub(super) fn new(dev: &ID3D11Device) -> Result<Self> {
-        let code = shader(s!("vertex"), s!("vs_4_0"))?;
+        let code = include_bytes!(concat!(env!("OUT_DIR"), "/vertex.cso"));
         let mut vs = None;
         let mut layout = None;
         let mut blend = None;
@@ -209,11 +172,11 @@ impl Pipeline {
         ];
         // SAFETY: D3D copies each complete descriptor and shader during creation.
         unsafe {
-            dev.CreateVertexShader(&code, None, Some(&mut vs))?;
-            dev.CreateInputLayout(&elements, &code, Some(&mut layout))?;
-            let pixel = |entry| {
+            dev.CreateVertexShader(code, None, Some(&mut vs))?;
+            dev.CreateInputLayout(&elements, code, Some(&mut layout))?;
+            let pixel = |code: &[u8]| {
                 let mut ps = None;
-                dev.CreatePixelShader(&shader(entry, s!("ps_4_0"))?, None, Some(&mut ps))?;
+                dev.CreatePixelShader(code, None, Some(&mut ps))?;
                 required(ps)
             };
             let mut desc = D3D11_BLEND_DESC::default();
@@ -256,9 +219,9 @@ impl Pipeline {
                 blend: required(blend)?,
                 raster: required(raster)?,
                 sampler: required(sampler)?,
-                rgba: pixel(s!("rgba"))?,
-                bt709: pixel(s!("bt709"))?,
-                bt601: pixel(s!("bt601"))?,
+                rgba: pixel(include_bytes!(concat!(env!("OUT_DIR"), "/rgba.cso")))?,
+                bt709: pixel(include_bytes!(concat!(env!("OUT_DIR"), "/bt709.cso")))?,
+                bt601: pixel(include_bytes!(concat!(env!("OUT_DIR"), "/bt601.cso")))?,
                 batch_count: 0,
                 vb: Vec::new(),
                 ib: Vec::new(),
@@ -330,7 +293,7 @@ impl Pipeline {
             .as_ref()
             .ok_or_else(|| invalid("missing render target"))?;
         // SAFETY: buffers have exactly the Vertex / u32 layout described above,
-        // meshes are checked in Scene::new. Every draw uses its own base vertex.
+        // meshes are checked in Scene::prepare. Every draw uses its own base vertex.
         unsafe {
             ctx.ClearRenderTargetView(target, &[0., 0., 0., 1.]);
             if buffers.batches.is_empty() {
@@ -390,6 +353,7 @@ impl Pipeline {
     }
 }
 
+#[derive(Default)]
 pub(super) struct Scene {
     ppp: f32,
     draws: Vec<(egui::Rect, Mesh, u64)>,
@@ -422,7 +386,18 @@ impl Scene {
         change
     }
 
-    pub(super) fn new(
+    /// Drop the meshes immediately. Keep one small list for the next
+    /// viewport, independent of the geometry retained by each surface.
+    pub(super) fn recycle(mut self) -> Self {
+        if self.draws.capacity() > 4096 {
+            return Self::default();
+        }
+        self.draws.clear();
+        self
+    }
+
+    pub(super) fn prepare(
+        mut self,
         ppp: f32,
         jobs: Vec<egui::ClippedPrimitive>,
         textures: &HashMap<TextureId, Texture>,
@@ -430,7 +405,9 @@ impl Scene {
         if !(ppp.is_finite() && ppp > 0.) {
             return Err(invalid("invalid DPI"));
         }
-        let mut draws = Vec::with_capacity(jobs.len());
+        self.ppp = ppp;
+        debug_assert!(self.draws.is_empty());
+        self.draws.reserve(jobs.len());
         for job in jobs {
             let egui::epaint::Primitive::Mesh(mesh) = job.primitive else {
                 return Err(invalid("unsupported draw callback"));
@@ -445,8 +422,8 @@ impl Scene {
             if !mesh.is_valid() {
                 return Err(invalid("invalid mesh"));
             }
-            draws.push((job.clip_rect, mesh, revision));
+            self.draws.push((job.clip_rect, mesh, revision));
         }
-        Ok(Self { ppp, draws })
+        Ok(self)
     }
 }

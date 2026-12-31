@@ -29,6 +29,50 @@ fn quad(id: u64, clip: f32, alpha: u8) -> ClippedPrimitive {
 }
 
 #[test]
+fn invalid_or_skipped_draws_do_not_poison_the_next_scene() {
+    let mut r = Renderer::with_driver(D3D_DRIVER_TYPE_WARP).unwrap();
+    let mut screen = Surface::offscreen(&r.device(), [16, 16]).unwrap();
+    let id = TextureId::Managed(1);
+    r.upload(
+        id,
+        &ImageDelta::full(
+            ColorImage::new([2, 2], Color32::RED),
+            TextureOptions::LINEAR,
+        ),
+    )
+    .unwrap();
+    let valid = || vec![quad(1, 16., 255)];
+    assert!(r.draw(&mut screen, 1., valid(), false).unwrap());
+    let first = screen.read().unwrap().pixels;
+    for _ in 0..3 {
+        assert!(!r.draw(&mut screen, 1., valid(), false).unwrap());
+        assert!(
+            r.draw(
+                &mut screen,
+                1.,
+                vec![quad(1, 16., 255), quad(2, 16., 255)],
+                false
+            )
+            .is_err()
+        );
+        assert!(r.draw(&mut screen, f32::NAN, valid(), false).is_err());
+        assert!(!r.draw(&mut screen, 1., valid(), false).unwrap());
+        assert_eq!(screen.read().unwrap().pixels, first);
+        assert!(r.draw(&mut screen, 1., valid(), true).unwrap());
+    }
+    r.upload(
+        id,
+        &ImageDelta::full(
+            ColorImage::new([2, 2], Color32::BLUE),
+            TextureOptions::LINEAR,
+        ),
+    )
+    .unwrap();
+    assert!(r.draw(&mut screen, 1., valid(), false).unwrap());
+    assert_ne!(screen.read().unwrap().pixels, first);
+}
+
+#[test]
 fn deferred_capture_survives_redraw_resize_and_worker_handoff() {
     let mut r = Renderer::with_driver(D3D_DRIVER_TYPE_WARP).unwrap();
     let mut screen = Surface::offscreen(&r.device(), [63, 35]).unwrap();
@@ -280,4 +324,77 @@ fn hardware_video() {
     assert!(reader.read().unwrap().is_some());
     reader.seek(0).unwrap();
     assert_eq!(reader.read().unwrap().unwrap().timestamp, origin.unwrap());
+}
+
+#[test]
+fn recycled_storage_is_separate_from_live_handles_and_readback() {
+    let mut r = Renderer::with_driver(D3D_DRIVER_TYPE_WARP).unwrap();
+    let mut target = Surface::offscreen(&r.device(), [24, 16]).unwrap();
+    let upload = |r: &mut Renderer, id, color| {
+        r.upload(
+            TextureId::Managed(id),
+            &ImageDelta::full(ColorImage::new([320, 220], color), TextureOptions::LINEAR),
+        )
+        .unwrap();
+    };
+    upload(&mut r, 1, Color32::RED);
+    r.draw(&mut target, 1., vec![quad(1, 28., 255)], true)
+        .unwrap();
+    let first = target.enqueue_readback(None).unwrap();
+    let expected = target.read().unwrap();
+    let ptr = |r: &Renderer, id| match &r.textures[&TextureId::Managed(id)].image {
+        Image::Rgba(tex, ..) => tex.clone(),
+        _ => panic!("expected color texture"),
+    };
+    let one = ptr(&r, 1);
+    upload(&mut r, 2, Color32::BLUE);
+    assert_ne!(one, ptr(&r, 2));
+    r.free(TextureId::Managed(1));
+    assert!(
+        r.draw(&mut target, 1., vec![quad(1, 28., 255)], true)
+            .is_err()
+    );
+    upload(&mut r, 3, Color32::GREEN);
+    assert_eq!(one, ptr(&r, 3));
+    r.draw(&mut target, 1., vec![quad(3, 28., 255)], true)
+        .unwrap();
+    assert_ne!(target.read().unwrap().pixels, expected.pixels);
+    first
+        .with_rgba(&mut Vec::new(), |b| {
+            assert_eq!(b, bytemuck::cast_slice::<_, u8>(&expected.pixels))
+        })
+        .unwrap();
+    r.free(TextureId::Managed(3));
+    r.spare_rgba.as_mut().unwrap().parked -= std::time::Duration::from_secs(3);
+    r.draw(&mut target, 1., vec![quad(2, 28., 255)], true)
+        .unwrap();
+    assert!(r.spare_rgba.is_none());
+}
+
+#[test]
+#[ignore = "DXGI mixed-size offscreen texture residency diagnostic"]
+fn hardware_video_mixed_size_uploads() {
+    let mut r = Renderer::new().unwrap();
+    let gpu = r.device();
+    let mut surface = Surface::offscreen(&gpu, [64, 64]).unwrap();
+    let mut samples = vec![];
+    for id in 1..=60 {
+        let size = [[1920, 1080], [1280, 720], [1280, 960], [900, 1600]][id as usize % 4];
+        let color = Color32::from_rgb(id as u8, 40, 50);
+        r.upload(
+            TextureId::Managed(id),
+            &ImageDelta::full(ColorImage::new(size, color), TextureOptions::LINEAR),
+        )
+        .unwrap();
+        r.draw(&mut surface, 1., vec![quad(id, 64., 255)], true)
+            .unwrap();
+        assert_eq!(surface.read().unwrap().pixels[0], color);
+        r.free(TextureId::Managed(id));
+        assert!(r.textures.is_empty());
+        assert!(r.retired_bytes < RETIRED_LIMIT);
+        if id % 10 == 0 {
+            samples.push(gpu.video_memory().map(|m| m.local));
+        }
+    }
+    println!("mixed sizes with batched releases {samples:?}");
 }

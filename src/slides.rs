@@ -8,7 +8,9 @@
 //! This host gives what a static PNG export cannot: real animations, real
 //! transitions, embedded video and audio, and Office's own fonts. The engine
 //! can also receive the show client area over a separate binary pipe.
+mod session;
 use crossbeam_channel::{Receiver, bounded};
+pub use session::Office;
 use std::{
     io::{BufRead, BufReader, Write},
     os::windows::process::CommandExt,

@@ -5,7 +5,7 @@ use std::{
     ffi::c_void,
     sync::{
         LazyLock, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
 };
 
@@ -21,9 +21,52 @@ unsafe extern "system" {
     fn WaitForThreadpoolWorkCallbacks(work: Handle, cancel: i32);
     fn CloseThreadpoolWork(work: Handle);
 }
-static WORKERS: LazyLock<usize> = LazyLock::new(|| {
-    std::thread::available_parallelism().map_or(1, |n| n.get().saturating_sub(1).clamp(1, 8))
-});
+/// Shared by playback, import, encoding and the image kernels. Sample once per
+/// process. The diagnostic override also limits work submitted to Win32.
+pub fn core_budget() -> usize {
+    static CORES: LazyLock<usize> = LazyLock::new(|| {
+        std::env::var("VRUST_CORES")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .filter(|n| (1..=256).contains(n))
+            .unwrap_or_else(|| std::thread::available_parallelism().map_or(4, usize::from))
+    });
+    *CORES
+}
+
+// Each call processes stripes itself. Share a bounded number of helper slots
+// across concurrent page, transition and poster work. Never wait for a slot:
+// if all are busy, the caller can still complete every row on its own.
+static ACTIVE: AtomicUsize = AtomicUsize::new(0);
+
+fn helpers(cores: usize, pixels: usize) -> usize {
+    // Reserve a logical core for the audio/UI scheduler, cap jobs on hybrid
+    // machines, and avoid dispatching a full pool to process small images.
+    cores.saturating_sub(2).min(7).min(pixels / 240_000)
+}
+
+struct Slots(usize);
+impl Slots {
+    fn claim(limit: usize) -> Self {
+        let mut active = ACTIVE.load(Ordering::Relaxed);
+        while active < limit {
+            match ACTIVE.compare_exchange_weak(active, limit, Ordering::Relaxed, Ordering::Relaxed)
+            {
+                Ok(_) => return Self(limit - active),
+                Err(n) => active = n,
+            }
+        }
+        Self(0)
+    }
+}
+
+impl Drop for Slots {
+    fn drop(&mut self) {
+        if self.0 > 0 {
+            ACTIVE.fetch_sub(self.0, Ordering::Relaxed);
+        }
+    }
+}
 
 unsafe extern "system" fn callback<F: Fn() + Sync>(_: Handle, context: Handle, _: Handle) {
     // SAFETY: bands keeps the closure alive until all callbacks finish.
@@ -52,13 +95,18 @@ fn dispatch<F: Fn() + Sync>(run: &F, count: usize) {
     }
 }
 pub fn bands(pixels: &mut [Color32], width: usize, f: impl Fn(usize, &mut [Color32]) + Sync) {
-    if pixels.len() < 240_000 || width == 0 || *WORKERS < 2 || !pixels.len().is_multiple_of(width) {
+    if pixels.len() < 240_000 || width == 0 || !pixels.len().is_multiple_of(width) {
+        f(0, pixels);
+        return;
+    }
+    let slots = Slots::claim(helpers(core_budget(), pixels.len()));
+    if slots.0 == 0 {
         f(0, pixels);
         return;
     }
     // Smaller bands let faster cores take more of a mixed P/E-core job,
     // including frames where only a small part of the image is changing.
-    let rows = (pixels.len() / width).div_ceil(*WORKERS * 4);
+    let rows = (pixels.len() / width).div_ceil((1 + slots.0) * 4);
     let queue = Mutex::new(pixels.chunks_mut(rows * width).enumerate());
     let failed = AtomicBool::new(false);
     dispatch(
@@ -74,7 +122,7 @@ pub fn bands(pixels: &mut [Color32], width: usize, f: impl Fn(usize, &mut [Color
                 failed.store(true, Ordering::Release);
             }
         },
-        *WORKERS,
+        1 + slots.0,
     );
     assert!(!failed.load(Ordering::Acquire), "image worker failed");
 }
@@ -90,4 +138,13 @@ fn disjoint_complete_stripes() {
     for (i, c) in image.iter().enumerate() {
         assert_eq!(*c, Color32::from_gray((i / 777) as u8));
     }
+}
+
+#[test]
+fn workers_share_the_core_budget_and_stay_useful() {
+    assert_eq!(helpers(1, 3840 * 2160), 0);
+    assert_eq!(helpers(2, 1920 * 1080), 0);
+    assert_eq!(helpers(4, 1920 * 1080), 2);
+    assert_eq!(helpers(8, 640 * 480), 1);
+    assert_eq!(helpers(24, 3840 * 2160), 7);
 }

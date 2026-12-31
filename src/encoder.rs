@@ -1,20 +1,22 @@
 //! Timed program encoder. Only the clean viewport supplies frames.
-/// Encoder errors are raised on the worker thread, so they stay in one
-/// language, like the media and document diagnostics.
-const L: crate::text::Lang = crate::text::Lang::Zh;
-
+mod backlog;
 mod mux;
-
+#[cfg(test)]
+mod regression;
+mod timeline;
+mod worker;
+use crate::audio::capture as audio;
 use crate::{Console, Dialog, media};
 use crossbeam_channel::{Receiver, Sender, bounded};
 use eframe::egui::*;
 use std::{
     path::PathBuf,
-    process::Stdio,
     sync::{Arc, atomic::Ordering},
     thread,
     time::{Duration, Instant},
 };
+pub(crate) use timeline::frame_count;
+use worker::encode;
 #[derive(Clone)]
 pub(crate) enum Capture {
     Pixels(Arc<ColorImage>),
@@ -27,16 +29,21 @@ impl Capture {
             Self::Gpu(img) => img.size(),
         }
     }
-    fn write(
-        &self,
-        mux: &mut mux::Mux<impl std::io::Write>,
-        scratch: &mut Vec<u8>,
-        pcm: &[f32],
-    ) -> std::io::Result<()> {
+    fn format(&self) -> stage_gpu::ReadbackFormat {
         match self {
-            Self::Pixels(img) => mux.push(rgba_bytes(img), pcm),
+            Self::Pixels(_) => stage_gpu::ReadbackFormat::Rgba,
+            Self::Gpu(img) => img.format(),
+        }
+    }
+    fn with_bytes<T>(
+        &self,
+        scratch: &mut Vec<u8>,
+        consume: impl FnOnce(&[u8]) -> std::io::Result<T>,
+    ) -> std::io::Result<T> {
+        match self {
+            Self::Pixels(img) => consume(rgba_bytes(img)),
             Self::Gpu(img) => img
-                .with_rgba(scratch, |rgba| mux.push(rgba, pcm))
+                .with_bytes(scratch, consume)
                 .map_err(std::io::Error::other)?,
         }
     }
@@ -44,37 +51,309 @@ impl Capture {
 
 pub(crate) type TimedCapture = (Instant, Capture);
 
+/// The serial Glow paint callback is the only writer. A full black canvas
+/// does not change until blackout is released. After one successful send the
+/// encoder can hold that image, just as it does on the native render path.
+#[derive(Default)]
+struct GlowCapture {
+    black_sent: std::sync::atomic::AtomicBool,
+}
+
+impl GlowCapture {
+    fn submit(&self, tx: &Sender<TimedCapture>, black: bool, read: impl FnOnce() -> ColorImage) {
+        if (black && self.black_sent.load(Ordering::Relaxed)) || tx.is_full() {
+            return;
+        }
+        let frame = (Instant::now(), Capture::Pixels(Arc::new(read())));
+        if tx.try_send(frame).is_ok() {
+            self.black_sent.store(black, Ordering::Relaxed);
+        }
+    }
+}
+
 pub struct Session {
+    notice: backlog::Notice,
+    glow: Option<Arc<GlowCapture>>,
     frames: Sender<TimedCapture>,
-    result: Receiver<Result<(), String>>,
-    stop: Sender<()>,
+    result: Receiver<Result<Delivery, Failure>>,
+    stop: Sender<Instant>,
+    tap: audio::Tap,
+    rate: u32,
     started: Instant,
     size: Option<[usize; 2]>,
     stopping: bool,
+    interrupted: bool,
     live: bool,
     exit_after: bool,
     fps: media::Fps,
+    capture_height: Option<u16>,
+    replaced_updates: u64,
 }
+
 struct EncodeRequest {
+    notice: backlog::Notice,
+    duration: Option<Duration>,
     path: Option<PathBuf>,
     url: String,
     rate: u32,
     fps: media::Fps,
     out_height: u16,
 }
+
+/// A successful FFmpeg exit and intact content are separate conditions.
+/// The UI and the benchmark consume these typed facts, never translated text.
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct Delivery {
+    pub requested_frames: u64,
+    pub written_frames: u64,
+    pub audio: timeline::AudioReport,
+    #[serde(default)]
+    pub backlog: backlog::Report,
+    pub interrupted: bool,
+}
+
+impl Delivery {
+    pub fn complete(&self) -> bool {
+        !self.interrupted
+            && self.backlog.interruption.is_none()
+            && self.requested_frames != 0
+            && self.requested_frames == self.written_frames
+            && self.audio.complete()
+    }
+
+    pub(crate) fn summary(&self, lang: crate::text::Lang) -> String {
+        let sound = &self.audio;
+        let (mode_zh, mode_en) = if sound.monitor_lost {
+            (
+                "监听中断，本次会话已转软件时钟",
+                "Monitor lost, software clock for the rest of this session",
+            )
+        } else if sound.software {
+            (
+                "本次会话用软件时钟，扬声器无声",
+                "Software clock for this session, no speaker output",
+            )
+        } else {
+            ("设备时钟", "Device clock")
+        };
+        let (mix_zh, mix_en) = if !sound.required {
+            (
+                "静音或无有声输入".to_owned(),
+                "Muted or no active audio source".to_owned(),
+            )
+        } else {
+            let ms = sound.missing_ms();
+            (
+                format!("音频缺口补静音约 {ms} ms"),
+                format!("Audio gaps filled with silence: ~{ms} ms"),
+            )
+        };
+        match lang {
+            crate::text::Lang::Zh => format!(
+                "交付 {}/{} 帧 · {mode_zh} · {mix_zh}",
+                self.written_frames, self.requested_frames
+            ),
+            crate::text::Lang::En => format!(
+                "Delivered {}/{} frames · {mode_en} · {mix_en}",
+                self.written_frames, self.requested_frames
+            ),
+        }
+    }
+
+    fn label(&self, lang: crate::text::Lang) -> String {
+        if let Some(why) = self.backlog.interruption {
+            use crate::text::Lang::*;
+            use backlog::Interruption::*;
+            let frames = self.written_frames;
+            return match (lang, why) {
+                (Zh, QueueFull) => {
+                    format!("编码积压已满，录制中断。仅保存了前 {frames} 帧，请检查录像。")
+                }
+                (Zh, Storage) => {
+                    format!(
+                        "画面回读或暂存失败，录制中断。仅保存了前 {frames} 帧，请检查临时盘和录像。"
+                    )
+                }
+                (En, QueueFull) => format!(
+                    "Encoder queue full. Recording interrupted. Only the first {frames} frames were saved. Check the file."
+                ),
+                (En, Storage) => format!(
+                    "Frame readback or temporary storage failed. Only the first {frames} frames were saved. Check temporary storage and the recording."
+                ),
+            };
+        }
+        if self.interrupted || self.written_frames != self.requested_frames {
+            return match lang {
+                crate::text::Lang::Zh => format!(
+                    "录制或推流中断，内容不完整（{}/{} 帧）。请检查留存文件。",
+                    self.written_frames, self.requested_frames
+                ),
+                crate::text::Lang::En => format!(
+                    "Recording or stream interrupted ({}/{} frames). Check the partial output.",
+                    self.written_frames, self.requested_frames
+                ),
+            };
+        }
+        if !self.audio.complete() {
+            return match lang {
+                crate::text::Lang::Zh => format!(
+                    "编码已结束，但音频不完整（缺少约 {} ms）。请检查音轨。",
+                    self.audio.missing_ms()
+                ),
+                crate::text::Lang::En => format!(
+                    "Encoding ended with incomplete audio (about {} ms missing). Check the audio track.",
+                    self.audio.missing_ms()
+                ),
+            };
+        }
+        if self.backlog.rescued_frames > 0 {
+            let saved = self.backlog.rescued_frames;
+            let updates = self.backlog.replaced_updates;
+            return match lang {
+                crate::text::Lang::Zh => format!(
+                    "暂存盘写入受阻，内存保住了 {saved} 帧。忙时覆盖 {updates} 次更新，请检查成片和临时盘。"
+                ),
+                crate::text::Lang::En => format!(
+                    "Temporary storage failed. Memory saved {saved} frames. {updates} updates were replaced. Check the recording and temporary storage."
+                ),
+            };
+        }
+        if self.backlog.replaced_updates > 0 {
+            // A canvas update need not correspond to an output frame. Surface
+            // pressure without claiming a specific number of lost frames.
+            let count = self.backlog.replaced_updates;
+            return match lang {
+                crate::text::Lang::Zh => {
+                    format!("编码结束。忙时有 {count} 次画面更新被覆盖，请核对成片。")
+                }
+                crate::text::Lang::En => format!(
+                    "Encoding finished. {count} pending picture updates were replaced. Check the recording."
+                ),
+            };
+        }
+        crate::text::en_finished(lang).into()
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Failure {
+    NoFrame,
+    Start,
+    NoPipe,
+    Interrupted,
+    Size,
+    Blocked,
+    Buffer,
+    Timeout,
+}
+impl Failure {
+    fn label(self, lang: crate::text::Lang) -> &'static str {
+        use crate::text::*;
+        match self {
+            Self::NoFrame => en_no_frame(lang),
+            Self::Start => en_ffmpeg_failed(lang),
+            Self::NoPipe => en_pipe_unavailable(lang),
+            Self::Interrupted => en_interrupted(lang),
+            Self::Size => en_frame_size(lang),
+            Self::Blocked => en_video_blocked(lang),
+            Self::Buffer => match lang {
+                Lang::Zh => {
+                    "本地录制积压超限或临时存储不可用。录制已中断，请检查文件、临时盘余量和写入速度。"
+                }
+                Lang::En => {
+                    "Recording interrupted. Check the partial file, free temporary space and write speed."
+                }
+            },
+            Self::Timeout => en_end_timeout(lang),
+        }
+    }
+}
+
+// Up to four short-latency input slots for a fast local recording. Bounded
+// by the uncompressed size, even when NV12 fails over to RGBA. Preserve the
+// original two-slot minimum for UHD and live streams.
+fn capture_depth(size: [usize; 2], fps: media::Fps, live: bool) -> usize {
+    if live {
+        return 2;
+    }
+    let bytes = size[0].saturating_mul(size[1]).saturating_mul(4).max(1);
+    let max_slots = (32 * 1024 * 1024 / bytes).clamp(2, 4);
+    ((fps.as_f64() / 15.).ceil() as usize).clamp(2, max_slots)
+}
+
 impl Session {
-    fn completed(rx: &Receiver<Result<(), String>>) -> Option<Result<(), String>> {
+    pub(crate) fn note_replacement(&mut self) {
+        self.replaced_updates += 1;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fixture(live: bool) -> Self {
+        Self {
+            notice: Default::default(),
+            frames: bounded(1).0,
+            result: bounded(1).1,
+            stop: bounded(1).0,
+            tap: audio::Tap::new().0,
+            rate: 48_000,
+            started: Instant::now(),
+            size: None,
+            stopping: false,
+            interrupted: false,
+            live,
+            exit_after: false,
+            capture_height: Some(0),
+            glow: None,
+            replaced_updates: 0,
+            fps: media::Fps::default(),
+        }
+    }
+
+    pub fn finish_interrupted(&mut self) {
+        self.interrupted = true;
+        self.finish();
+    }
+
+    fn completed<T>(rx: &Receiver<Result<T, Failure>>) -> Option<Result<T, Failure>> {
         match rx.try_recv() {
             Ok(outcome) => Some(outcome),
             Err(crossbeam_channel::TryRecvError::Empty) => None,
-            // A worker that vanished without its final status cannot leave
-            // the console waiting forever or the PCM tap running.
-            Err(crossbeam_channel::TryRecvError::Disconnected) => {
-                Some(Err(crate::text::en_interrupted(L).into()))
-            }
+            Err(crossbeam_channel::TryRecvError::Disconnected) => Some(Err(Failure::Interrupted)),
         }
     }
+
+    fn audio_warning(&self) -> Option<&'static str> {
+        use crate::text::tr;
+        let health = &self.tap.health;
+        if health.dropped.load(Ordering::Relaxed) != 0
+            || health.starved.load(Ordering::Relaxed) > u64::from(self.rate) / 10
+            || health.missing.load(Ordering::Relaxed) > u64::from(self.rate) / 20
+        {
+            Some(tr(
+                "录制音频存在缺口，结束后请检查文件。",
+                "Audio gaps detected. Check the recording when finished.",
+            ))
+        } else if health.software.load(Ordering::Relaxed) {
+            Some(tr(
+                "扬声器不可用。录制或推流使用软件混音。",
+                "Monitor offline. Recording or streaming uses the software mix.",
+            ))
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn capture_failed(&self) -> bool {
+        self.notice.get().is_some()
+    }
+
     pub fn label(&self, lang: crate::text::Lang) -> String {
+        if self.capture_failed() {
+            return match lang {
+                crate::text::Lang::Zh => "录制中断 · 正在保存片段",
+                crate::text::Lang::En => "Interrupted · Saving partial file",
+            }
+            .to_owned();
+        }
         let kind = if self.stopping {
             crate::text::en_muxing(lang)
         } else if self.live {
@@ -83,18 +362,51 @@ impl Session {
             crate::text::en_record_task(lang)
         };
         let t = self.started.elapsed().as_secs();
-        format!("{kind}  {:02}:{:02}:{:02}", t / 3600, t / 60 % 60, t % 60)
+        let mark = if self.audio_warning().is_some() {
+            "!"
+        } else {
+            ""
+        };
+        format!(
+            "{kind}{mark}  {:02}:{:02}:{:02}",
+            t / 3600,
+            t / 60 % 60,
+            t % 60
+        )
     }
     pub fn awaits_first_picture(&self) -> bool {
         !self.stopping && self.size.is_none()
     }
-    pub fn accepts_capture(&self, size: [usize; 2]) -> bool {
-        !self.stopping && self.size.is_none_or(|old| old == size)
+    pub(crate) fn is_stopping(&self) -> bool {
+        self.stopping
+    }
+    pub fn capture_mode(&self, size: [usize; 2]) -> Option<stage_gpu::Chroma> {
+        if self.stopping || self.size.is_some_and(|old| old != size) {
+            return None;
+        }
+        // The two original FFmpeg scale modes downsample chroma differently.
+        // Retain RGB through resizing and on explicit compatibility requests.
+        Some(match self.capture_height {
+            Some(0) => stage_gpu::Chroma::Bicubic,
+            Some(h) if h as usize == size[1] => stage_gpu::Chroma::Bilinear,
+            _ => stage_gpu::Chroma::Rgba,
+        })
+    }
+
+    pub(crate) fn first_picture_at(&self) -> Option<Instant> {
+        self.tap.first_picture_at()
     }
 
     pub fn finish(&mut self) {
-        self.stopping = true;
-        let _ = self.stop.try_send(());
+        self.finish_at(Instant::now());
+    }
+
+    pub(crate) fn finish_at(&mut self, at: Instant) {
+        if !self.stopping {
+            self.stopping = true;
+            self.tap.stop_at(at);
+            let _ = self.stop.try_send(at);
+        }
     }
 }
 impl Drop for Session {
@@ -104,7 +416,22 @@ impl Drop for Session {
 }
 impl Console {
     pub fn start_encoder(&mut self, path: Option<PathBuf>) {
+        self.begin_encoder(path, None);
+    }
+    pub(crate) fn start_benchmark_encoder(&mut self, path: PathBuf, duration: Duration) {
+        self.begin_encoder(Some(path), Some(duration));
+    }
+    fn begin_encoder(&mut self, path: Option<PathBuf>, duration: Option<Duration>) {
         if self.studio.session.is_some() {
+            return;
+        }
+        if !self.stage_can_capture() {
+            self.studio.result = crate::text::tr(
+                "请先确认外屏并切换为节目输出，再开始录制或推流。",
+                "Confirm the display and switch to program output before recording or streaming.",
+            )
+            .into();
+            self.note = self.studio.result.clone();
             return;
         }
         let live = path.is_none();
@@ -116,31 +443,42 @@ impl Console {
             self.studio.result = crate::text::en_need_url(self.prefs.lang).into();
             return;
         }
-        let (frames, rx) = bounded(2);
+        self.studio.last_delivery = None;
+        let (frames, rx) = bounded(if live { 2 } else { 4 });
         let (tx, result) = bounded(1);
         let (stop, done) = bounded(1);
-        let audio = self.audio.tap.clone();
-        while audio.try_recv().is_ok() {}
-        self.audio.enabled.store(true, Ordering::Relaxed);
         let rate = self.audio.rate;
+        let (tap, audio) = audio::Tap::with_rate(rate);
         let fps = self.output_fps();
         let out_height = self.studio.out_height;
-        self.controls.preview_out = false;
         self.studio.result = crate::text::en_starting(self.prefs.lang).into();
         self.studio.repeated = Default::default();
         let repeated = self.studio.repeated.clone();
+        let notice = backlog::Notice::default();
         self.studio.session = Some(Session {
+            notice: notice.clone(),
             frames,
             result,
             stop,
+            tap: tap.clone(),
+            rate,
+            interrupted: false,
             started: Instant::now(),
             size: None,
             stopping: false,
             live,
             exit_after: false,
             fps,
+            glow: None,
+            replaced_updates: 0,
+            capture_height: (std::env::var_os("VRUST_RECORD_RGBA").as_deref()
+                != Some(std::ffi::OsStr::new("1")))
+            .then_some(out_height),
         });
+        self.begin_recording_mix(tap);
         let request = EncodeRequest {
+            notice,
+            duration,
             path,
             url: endpoint,
             rate,
@@ -152,28 +490,52 @@ impl Console {
         });
     }
     pub fn encode_tick(&mut self, ctx: &Context) {
-        let Some(s) = &mut self.studio.session else {
+        let Some(session) = self.studio.session.as_mut() else {
             return;
         };
+        // Keep the session (and project guards) alive while the writer drains.
+        // A full queue must stop accepting captures before the child exits.
+        if session.capture_failed() && !session.interrupted {
+            session.finish_interrupted();
+            self.note = session.label(self.prefs.lang);
+        }
+        if !session.stopping {
+            self.check_recording_mix();
+        }
+        let s = self.studio.session.as_mut().unwrap();
         if self.exit {
             s.finish();
         }
         if let Some(result) = Session::completed(&s.result) {
-            let result_ok = result.is_ok();
-            self.audio.enabled.store(false, Ordering::Relaxed);
-            self.studio.result = result
-                .err()
-                .unwrap_or_else(|| crate::text::en_finished(self.prefs.lang).to_owned());
-            self.note = self.studio.result.clone();
             let exit_after = s.exit_after;
+            let lang = self.prefs.lang;
+            let delivery = match result {
+                Ok(mut outcome) => {
+                    outcome.interrupted |= s.interrupted;
+                    outcome.backlog.replaced_updates = s.replaced_updates;
+                    self.studio.result = outcome.label(lang);
+                    Some(outcome)
+                }
+                Err(failure) => {
+                    self.studio.result = failure.label(lang).to_owned();
+                    None
+                }
+            };
+            let complete = delivery.as_ref().is_some_and(Delivery::complete);
+            self.note = match &delivery {
+                Some(d) if complete && (d.audio.software || d.audio.missing_ms() != 0) => {
+                    format!("{} · {}", self.studio.result, d.summary(lang))
+                }
+                _ => self.studio.result.clone(),
+            };
+            self.studio.last_delivery = delivery;
+            self.end_recording_mix();
             self.studio.session = None;
-            if exit_after && result_ok {
+            if exit_after && complete {
                 self.request_exit(ctx);
             }
         } else {
             // The encoder repeats the last picture on its own clock.
-            // Only poll for completion here. Normal playback
-            // and input events drive repaints while the picture is changing.
             ctx.request_repaint_after(Duration::from_millis(100));
         }
     }
@@ -185,15 +547,15 @@ impl Console {
         let Some(tx) = self.capture_sender([size.x as usize, size.y as usize]) else {
             return;
         };
+        let black = self.playout.bus.dark();
+        let Some(session) = &mut self.studio.session else {
+            return;
+        };
+        let capture = session.glow.get_or_insert_default().clone();
         ui.painter().add(PaintCallback {
             rect: ui.max_rect(),
             callback: Arc::new(eframe::egui_glow::CallbackFn::new(move |info, painter| {
-                if !tx.is_full() {
-                    let _ = tx.try_send((
-                        Instant::now(),
-                        Capture::Pixels(Arc::new(painter.read_screen_rgba(info.screen_size_px))),
-                    ));
-                }
+                capture.submit(&tx, black, || painter.read_screen_rgba(info.screen_size_px));
             })),
         });
     }
@@ -205,11 +567,11 @@ impl Console {
             return None;
         }
         if s.size.is_some_and(|old| old != size) {
-            s.finish();
+            s.finish_interrupted();
             self.note = crate::text::en_size_changed(self.prefs.lang).into();
             return None;
         }
-        if s.frames.is_full() {
+        if s.frames.is_full() || s.frames.len() >= capture_depth(size, s.fps, s.live) {
             return None;
         }
         s.size = Some(size);
@@ -223,6 +585,9 @@ impl Console {
                 crate::text::en_record_task(self.prefs.lang)
             });
             ui.label(s.label(self.prefs.lang));
+            if let Some(warning) = s.audio_warning() {
+                ui.colored_label(crate::widgets::WARN, warning);
+            }
             ui.small(format!("{} fps", s.fps.label()));
             ui.small(format!(
                 "{} {}",
@@ -245,6 +610,15 @@ impl Console {
             crate::widgets::RED,
         );
         ui.small(crate::text::en_record_hint(self.prefs.lang));
+        if !self.audio.available() {
+            ui.colored_label(
+                crate::widgets::WARN,
+                crate::text::tr(
+                    "音频设备不可用。将使用软件混音，不会自动切换扬声器。",
+                    "Audio output offline. The software mix will not switch to another speaker.",
+                ),
+            );
+        }
         if ui
             .button(crate::text::en_pick_and_record(self.prefs.lang))
             .clicked()
@@ -292,6 +666,9 @@ impl Console {
             self.studio.confirm = true;
         }
         ui.small(&self.studio.result);
+        if let Some(record) = &self.studio.last_delivery {
+            ui.small(record.summary(self.prefs.lang));
+        }
     }
     pub fn request_exit(&mut self, ctx: &Context) {
         if let Some(s) = &mut self.studio.session {
@@ -305,215 +682,6 @@ impl Console {
         }
     }
 }
-// The encoder emits tick n after collecting its full block of audio. A
-// picture for n+1 can have arrived by then. Keep that picture for its slot
-// instead of draining it early and repeating on the next tick. If multiple
-// captures share one slot (e.g. 60 -> 30), take only the most recent one.
-fn take_due<T>(
-    rx: &Receiver<(Instant, T)>,
-    held: &mut Option<(Instant, T)>,
-    clock: Instant,
-    fps: media::Fps,
-    n: u64,
-) -> Option<T> {
-    let boundary = Duration::from_secs_f64((n as f64 + 0.5) / fps.as_f64().max(1.));
-    let mut due = None;
-    while let Some((at, image)) = held.take().or_else(|| rx.try_recv().ok()) {
-        if at.saturating_duration_since(clock) >= boundary {
-            *held = Some((at, image));
-            break;
-        }
-        due = Some(image);
-    }
-    due
-}
-
-fn encode(
-    request: EncodeRequest,
-    frames: Receiver<TimedCapture>,
-    stop: Receiver<()>,
-    audio: Receiver<Vec<f32>>,
-    repeated: Arc<std::sync::atomic::AtomicU64>,
-) -> Result<(), String> {
-    let EncodeRequest {
-        path,
-        url,
-        rate,
-        fps,
-        out_height,
-    } = request;
-    // Both tracks share the capture clock, including delayed writer startup.
-    let (clock, first) = frames
-        .recv_timeout(Duration::from_secs(8))
-        .map_err(|_| crate::text::en_no_frame(L))?;
-
-    let mut cmd = media::command("ffmpeg");
-    let fps_text = fps.ffmpeg();
-    let gop = ((fps.as_f64() * 2.).round() as u32).max(1).to_string();
-    let target = scaled_output_size(first.size(), out_height);
-    let filter = if out_height == 0 {
-        "scale=trunc(iw/2)*2:trunc(ih/2)*2".to_owned()
-    } else {
-        format!("scale={}:{}:flags=bilinear", target[0], target[1])
-    };
-    cmd.args([
-        "-n",
-        "-filter_threads",
-        "1",
-        "-f",
-        "matroska",
-        "-probesize",
-        "32",
-        "-analyzeduration",
-        "1",
-        "-threads:v",
-        "1",
-        "-i",
-        "pipe:0",
-        "-map",
-        "0:v:0",
-        "-map",
-        "0:a:0",
-        "-r",
-        &fps_text,
-        "-vf",
-        &filter,
-        "-c:v",
-        "libx264",
-        "-preset",
-        "ultrafast",
-        "-tune",
-        "zerolatency",
-        "-pix_fmt",
-        "yuv420p",
-        "-g",
-        &gop,
-        "-c:a",
-        "aac",
-        "-b:a",
-        "160k",
-    ]);
-    // x264 sizes its thread pool from the core count alone, so it claims cores
-    // the decoders and the paint loop are using. Cap it instead.
-    cmd.arg("-threads:v")
-        .arg(crate::hardware::encoder_threads().to_string());
-    let live_url = path.is_none();
-    if let Some(path) = path {
-        cmd.args(["-f", "mp4", "-movflags", "+frag_keyframe+empty_moov"])
-            .arg(path);
-    } else {
-        cmd.args(["-rw_timeout", "5000000", "-f", "flv", &url]);
-    }
-    if !live_url && std::env::args_os().any(|a| a == "--smoke" || a == "--benchmark") {
-        cmd.stderr(Stdio::inherit());
-    }
-    let mut child = cmd
-        .stdin(Stdio::piped())
-        .spawn()
-        .map_err(|_| crate::text::en_ffmpeg_failed(L))?;
-    let input = child
-        .stdin
-        .take()
-        .ok_or(crate::text::en_pipe_unavailable(L))?;
-    // Queue complete ticks. The writer takes the PCM and picture together, so a
-    // blocked pipe cannot advance one track, exhaust a socket, or hang a join.
-    let (vtx, vrx) = bounded::<Capture>(2);
-    let size = first.size();
-    let writer = thread::spawn(move || -> std::io::Result<()> {
-        let mut pipe = mux::Mux::new(input, size, rate, fps)?;
-        let mut pending = Vec::<f32>::new().into_iter();
-        let mut pcm = Vec::new();
-        let mut scratch = Vec::new();
-        for frame in vrx {
-            let count = pipe.audio_len();
-            pcm.clear();
-            while pcm.len() < count {
-                if pending.len() == 0 {
-                    let Ok(chunk) = audio.try_recv() else { break };
-                    pending = chunk.into_iter();
-                }
-                pcm.extend(pending.by_ref().take(count - pcm.len()));
-            }
-            // Preserve the timeline during a muted or unavailable audio device.
-            pcm.resize(count, 0.);
-            frame.write(&mut pipe, &mut scratch, &pcm)?;
-        }
-        Ok(())
-    });
-    let _task = stage_gpu::PlaybackTask::enter();
-    let mut current = first;
-    let mut held = None;
-    let mut failure = None;
-    let mut n = 0u64;
-    loop {
-        // Allow one sample block to arrive before the first video frame.
-        let until = Duration::from_secs_f64((n + 1) as f64 / fps.as_f64().max(1.));
-        let stopping = !matches!(
-            stop.recv_timeout(until.saturating_sub(clock.elapsed())),
-            Err(crossbeam_channel::RecvTimeoutError::Timeout)
-        );
-        if stopping && n > 0 && clock.elapsed().as_secs_f64() * fps.as_f64() < n as f64 + 0.5 {
-            break;
-        }
-        if writer.is_finished() {
-            failure = Some(crate::text::en_interrupted(L));
-            break;
-        }
-        let mut fresh = n == 0;
-        if n > 0
-            && let Some(img) = take_due(&frames, &mut held, clock, fps, n)
-        {
-            if img.size() != size {
-                failure = Some(crate::text::en_frame_size(L));
-                break;
-            }
-            current = img;
-            fresh = true;
-        }
-        if let Err(e) = vtx.send_timeout(current.clone(), Duration::from_secs(8)) {
-            failure = Some(if e.is_timeout() {
-                crate::text::en_video_blocked(L)
-            } else {
-                crate::text::en_interrupted(L)
-            });
-            break;
-        }
-        if !fresh {
-            repeated.fetch_add(1, Ordering::Relaxed);
-        }
-        n += 1;
-        if stopping {
-            break;
-        }
-    }
-    drop(vtx);
-    // EOF follows the final paired packet. Reap ffmpeg before waiting on
-    // the writer. Killing a wedged child also releases its blocked stdin.
-    let now = Instant::now();
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break Some(status),
-            Ok(None) if now.elapsed() < Duration::from_secs(10) && failure.is_none() => {
-                thread::sleep(Duration::from_millis(20));
-            }
-            _ => {
-                let _ = child.kill();
-                let _ = child.wait();
-                failure.get_or_insert(crate::text::en_end_timeout(L));
-                break None;
-            }
-        }
-    };
-    let delivered = matches!(writer.join(), Ok(Ok(())));
-    if let Some(reason) = failure {
-        return Err(reason.into());
-    }
-    if !delivered || n == 0 || !status.is_some_and(|s| s.success()) {
-        return Err(crate::text::en_interrupted(L).into());
-    }
-    Ok(())
-}
-
 /// Target capture size for a fixed output height; width follows the captured
 /// aspect ratio and is rounded to an even number for H.264 yuv420p.
 pub fn scaled_output_size(first: [usize; 2], height: u16) -> [usize; 2] {
@@ -535,7 +703,7 @@ mod tests {
 
     #[test]
     fn disconnected_worker_cannot_report_success_or_wait_forever() {
-        let (tx, rx) = bounded(1);
+        let (tx, rx) = bounded::<Result<(), Failure>>(1);
         assert!(Session::completed(&rx).is_none());
         drop(tx);
         assert!(Session::completed(&rx).unwrap().is_err());
@@ -546,22 +714,23 @@ mod tests {
     }
 
     #[test]
-    fn late_encoder_tick_does_not_consume_two_frame_slots() {
-        let (tx, rx) = bounded(4);
-        let t = Instant::now();
-        let fps = media::Fps::new(30000, 1001);
-        let mut held = None;
-        for ms in [32, 68, 97, 105] {
-            tx.try_send((t + Duration::from_millis(ms), ms)).unwrap();
-        }
-        assert_eq!(take_due(&rx, &mut held, t, fps, 1), Some(32));
-        assert_eq!(take_due(&rx, &mut held, t, fps, 2), Some(68));
-        assert_eq!(take_due(&rx, &mut held, t, fps, 3), Some(105));
-        assert_eq!(take_due(&rx, &mut held, t, fps, 4), None);
-        tx.try_send((t + Duration::from_millis(201), 201)).unwrap();
-        assert_eq!(take_due(&rx, &mut held, t, fps, 5), None);
-        assert_eq!(take_due(&rx, &mut held, t, fps, 6), Some(201));
+    fn recording_mode_retains_resizing_and_locks_canvas_until_stop() {
+        use stage_gpu::Chroma;
+        let mut session = Session::fixture(false);
+        let size = [1920, 1080];
+        assert_eq!(session.capture_mode(size), Some(Chroma::Bicubic));
+        session.capture_height = Some(1080);
+        assert_eq!(session.capture_mode(size), Some(Chroma::Bilinear));
+        session.capture_height = Some(720);
+        assert_eq!(session.capture_mode(size), Some(Chroma::Rgba));
+        session.capture_height = None;
+        assert_eq!(session.capture_mode(size), Some(Chroma::Rgba));
+        session.size = Some(size);
+        assert!(session.capture_mode([1280, 720]).is_none());
+        session.finish();
+        assert!(session.capture_mode(size).is_none());
     }
+
     #[test]
     fn encoder_borrows_exact_rgba_including_alpha() {
         let mut img = ColorImage::new([257, 3], Color32::BLACK);

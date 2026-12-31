@@ -295,7 +295,7 @@ impl Scene {
                 if cue.is_some() {
                     return None;
                 }
-                base = Some(ColorImage::from_rgba_unmultiplied(size, &rgba));
+                base = Some(crate::media::owned_rgba(rgba));
                 continue;
             }
             if let Some(c) = cue {

@@ -3,7 +3,7 @@ resolver = "3"
 
 [package]
 name = "v-rust"
-version = "0.18.9"
+version = "0.19.1"
 edition = "2024"
 publish = false
 license = "MIT OR Apache-2.0"
@@ -24,7 +24,8 @@ egui-winit = { version = "0.31.1", default-features = false }
 winit = { version = "0.30.13", default-features = false, features = ["rwh_06"] }
 stage-window = { path = "stage-window" }
 raw-window-handle = "0.6"
-bytemuck = "1"
+bytemuck = {version = "1", features = ["extern_crate_alloc"]}
+miniz_oxide = "0.9"
 zune-jpeg = "0.5"
 eframe = { version = "0.31.1", default-features = false, features = ["default_fonts", "glow"] }
 rfd = "0.15"
@@ -38,6 +39,7 @@ crc32fast = "1"
 tempfile = '3'
 image = {version='0.25', default-features=false, features=['png','jpeg','bmp']}
 [build-dependencies]
+miniz_oxide = "0.9"
 tauri-winres = "0.3"
 
 [dev-dependencies]

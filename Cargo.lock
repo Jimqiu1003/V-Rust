@@ -2859,7 +2859,7 @@ dependencies = [
 
 [[package]]
 name = "v-rust"
-version = "0.18.9"
+version = "0.19.1"
 dependencies = [
  "bytemuck",
  "cpal",
@@ -2868,6 +2868,7 @@ dependencies = [
  "eframe",
  "egui-winit",
  "image",
+ "miniz_oxide 0.9.1",
  "png",
  "proptest",
  "raw-window-handle",

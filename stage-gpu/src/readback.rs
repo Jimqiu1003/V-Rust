@@ -7,7 +7,14 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum ReadbackFormat {
+    Rgba,
+    Nv12,
+}
+
 pub struct Readback {
+    format: ReadbackFormat,
     gpu: Device,
     tex: ID3D11Texture2D,
     size: [usize; 2],
@@ -20,20 +27,37 @@ impl Surface {
     /// Snapshot before Present. A staging allocation is reusable only with
     /// exclusive ownership, on this device and at the same resolution.
     pub fn enqueue_readback(&self, spare: Option<Readback>) -> Result<Readback> {
-        let size = self.size.map(|v| v as usize);
         let source = self.buffer.as_ref().ok_or_else(|| invalid("no frame"))?;
+        Readback::snapshot(&self.gpu, source, self.size, ReadbackFormat::Rgba, spare)
+    }
+}
+
+impl Readback {
+    pub(super) fn snapshot(
+        gpu: &Device,
+        source: &ID3D11Texture2D,
+        [w, h]: [u32; 2],
+        format: ReadbackFormat,
+        spare: Option<Readback>,
+    ) -> Result<Readback> {
+        let size = [w as usize, h as usize];
+        let (physical, storage) = match format {
+            ReadbackFormat::Rgba => ([w, h], FORMAT),
+            ReadbackFormat::Nv12 => ([w / 4, h + h / 2], DXGI_FORMAT_R32_UINT),
+        };
         let frame = match spare {
-            Some(old) if old.size == size && old.gpu.dev == self.gpu.dev => old,
+            Some(old) if old.size == size && old.format == format && old.gpu.dev == gpu.dev => old,
             _ => Readback {
-                gpu: self.gpu.clone(),
-                tex: self.gpu.texture(self.size, FORMAT, D3D11_BIND_FLAG(0))?,
+                gpu: gpu.clone(),
+                tex: gpu.texture(physical, storage, D3D11_BIND_FLAG(0))?,
                 size,
+                format,
                 mapped: Mutex::new(()),
             },
         };
-        // SAFETY: both resources belong to this device and have equal format
-        // and dimensions. No consumer can still hold the recycled texture.
-        unsafe { self.gpu.ctx.CopyResource(&frame.tex, source) };
+        // SAFETY: both resources belong to this device with the same physical
+        // dimensions and format. The spare is owned only by this caller.
+        unsafe { gpu.ctx.CopyResource(&frame.tex, source) };
         Ok(frame)
     }
 }
@@ -51,9 +75,24 @@ impl Readback {
         self.size
     }
 
+    pub fn format(&self) -> ReadbackFormat {
+        self.format
+    }
+
+    pub fn with_rgba<T>(
+        &self,
+        scratch: &mut Vec<u8>,
+        consume: impl FnOnce(&[u8]) -> T,
+    ) -> Result<T> {
+        if self.format != ReadbackFormat::Rgba {
+            return Err(invalid("capture is not RGBA"));
+        }
+        self.with_bytes(scratch, consume)
+    }
+
     /// Use native bytes directly for tightly packed rows. For an aligned
     /// stride, remove only driver padding in the writer's reusable buffer.
-    pub fn with_rgba<T>(
+    pub fn with_bytes<T>(
         &self,
         scratch: &mut Vec<u8>,
         consume: impl FnOnce(&[u8]) -> T,
@@ -97,13 +136,16 @@ impl Readback {
         }
         let _guard = Mapped(self);
         let [w, h] = self.size;
-        let row = w * 4;
+        let (row, h) = match self.format {
+            ReadbackFormat::Rgba => (w * 4, h),
+            ReadbackFormat::Nv12 => (w, h + h / 2),
+        };
         let pitch = mapped.RowPitch as usize;
         if pitch < row || mapped.pData.is_null() {
             return Err(invalid("invalid staging pitch"));
         }
         // SAFETY: the viewport bounds are checked when creating the texture.
-        // Read exactly w * 4 initialized bytes of each row. The callback
+        // Read only initialized bytes from the actual packed texture rows. The callback
         // cannot retain the slice past Unmap, even on an error or unwind.
         unsafe {
             let ptr = mapped.pData.cast::<u8>();

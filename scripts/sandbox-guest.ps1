@@ -98,6 +98,9 @@ try {
     $liteMedia = "$work\Lite with tools"
     Copy-Item -LiteralPath $lite -Destination $liteMedia -Recurse
     foreach ($tool in 'ffmpeg.exe','ffprobe.exe','FFmpeg-LICENSE.txt') { Copy-Item -LiteralPath "$full\$tool" -Destination $liteMedia }
+    foreach ($dll in (Get-ChildItem -LiteralPath $full -File -Filter '*.dll')) {
+        Copy-Item -LiteralPath $dll.FullName -Destination $liteMedia
+    }
     Invoke-OfflinePlayback $liteMedia 'LiteWithMedia'
     $location = "$env:LOCALAPPDATA\Programs\V-Rust\$Version"
     if (Test-Path $location) { throw 'Not a clean install' }

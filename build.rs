@@ -19,7 +19,9 @@ fn main() {
         .join(r"Microsoft.NET\Framework64\v4.0.30319\csc.exe");
     println!("cargo:rerun-if-changed=scripts/LiveHtml.cs");
     println!("cargo:rerun-if-changed=vendor/webview2/Microsoft.Web.WebView2.Core.dll");
-    let live = PathBuf::from(env::var_os("OUT_DIR").unwrap()).join("LiveHtml.exe");
+    println!("cargo:rerun-if-changed=vendor/webview2/WebView2Loader.dll");
+    let dir = PathBuf::from(env::var_os("OUT_DIR").unwrap());
+    let live = dir.join("LiveHtml.exe");
     assert!(
         Command::new(&csc)
             .args([
@@ -34,7 +36,7 @@ fn main() {
             .unwrap()
             .success()
     );
-    let out = PathBuf::from(env::var_os("OUT_DIR").unwrap()).join("Presentation.exe");
+    let out = dir.join("Presentation.exe");
     assert!(
         Command::new(&csc)
             .arg(format!(
@@ -61,4 +63,24 @@ fn main() {
             .unwrap()
             .success()
     );
+    // Preserve the complete offline helper payloads. Only the selected helper
+    // is expanded when opening a document. Validate before embedding.
+    for path in [
+        out,
+        live,
+        PathBuf::from("vendor/webview2/WebView2Loader.dll"),
+        PathBuf::from("vendor/webview2/Microsoft.Web.WebView2.Core.dll"),
+    ] {
+        let source = std::fs::read(&path).unwrap();
+        let packed = miniz_oxide::deflate::compress_to_vec_zlib(&source, 9);
+        assert!(
+            miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(&packed, source.len()).unwrap()
+                == source,
+            "invalid embedded file {}",
+            path.display()
+        );
+        let mut name = path.file_name().unwrap().to_os_string();
+        name.push(".z");
+        std::fs::write(dir.join(name), packed).unwrap();
+    }
 }

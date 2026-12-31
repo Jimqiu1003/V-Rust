@@ -121,28 +121,28 @@ impl Console {
         let s = Switcher::new(area, horizontal);
         fill(ui, area, 0, PANEL);
         let lang = self.prefs.lang;
-        let locked = self.bus.locked();
+        let locked = self.playout.bus.locked();
         let ready = self.can_fire();
-        let live = self.transition.as_ref().map(|t| {
+        let live = self.playout.transition.as_ref().map(|t| {
             (
                 t.fx,
                 (t.start.elapsed().as_secs_f32() * 1000. / t.ms.max(1) as f32).min(1.),
             )
         });
-        let waiting = self.controls.queued.is_some() || self.page_request.is_some();
+        let waiting = self.controls.queued.is_some() || self.playout.page_request.is_some();
         let heading = if locked {
             text::fx_locked(lang)
         } else if let Some((fx, _)) = live {
             effect_name(fx)
         } else if waiting {
             text::fx_wait_frame(lang)
-        } else if self.manual > 0. {
-            if self.manual >= COMMIT {
+        } else if self.playout.manual > 0. {
+            if self.playout.manual >= COMMIT {
                 tr("松手切换", "Release to take")
             } else {
                 tr("松手取消", "Release to cancel")
             }
-        } else if self.sheet_view && self.sheet.current().is_some() {
+        } else if self.library.sheet_view && self.sheet.current().is_some() {
             tr("节目单执行", "Cue GO")
         } else if self.ready() {
             text::fx_control(lang)
@@ -151,7 +151,7 @@ impl Console {
         };
         let ink = if locked {
             RED_LIGHT
-        } else if live.is_some() || self.manual > 0. {
+        } else if live.is_some() || self.playout.manual > 0. {
             ICE
         } else if waiting {
             WARN
@@ -166,18 +166,22 @@ impl Console {
                 center(ui, r, heading, SMALL, ink);
             }
         }
-        let alt = if self.alternate { Fx::Wipe } else { Fx::Dip };
+        let alt = if self.playout.alternate {
+            Fx::Wipe
+        } else {
+            Fx::Dip
+        };
         for (i, (ic, fx, action)) in [
             (Go, Fx::Cut, Some(Action::Take)),
             (Cut, Fx::Cut, Some(Action::Cut)),
             (Fade, Fx::Fade, Some(Action::Fade)),
-            (if self.alternate { Wipe } else { Dip }, alt, None),
+            (if self.playout.alternate { Wipe } else { Dip }, alt, None),
         ]
         .into_iter()
         .enumerate()
         {
             let key = action.map(|a| self.keys.hint(a)).unwrap_or_default();
-            let sheet = i == 0 && self.sheet_view;
+            let sheet = i == 0 && self.library.sheet_view;
             let enabled = if sheet { self.sheet_allowed() } else { ready };
             let progress = live.filter(|(active, _)| i > 0 && *active == fx);
             let label = if i == 0 {
@@ -211,7 +215,7 @@ impl Console {
                     text::fx_locked(lang).to_owned()
                 } else if sheet && self.sheet.current().is_none() {
                     text::mn_sheet_empty(lang).to_owned()
-                } else if !enabled && (live.is_some() || waiting || self.manual > 0.) {
+                } else if !enabled && (live.is_some() || waiting || self.playout.manual > 0.) {
                     heading.to_owned()
                 } else if !enabled {
                     text::fx_need_ready(lang).to_owned()
@@ -222,7 +226,7 @@ impl Console {
                         0 => text::fx_go_hint(lang).replace("F8", &key),
                         1 => text::fx_cut_hint(lang).replace("F9", &key),
                         2 => text::fx_fade_hint(lang).replace("F10", &key),
-                        _ if self.alternate => text::fx_wipe_hint(lang).into(),
+                        _ if self.playout.alternate => text::fx_wipe_hint(lang).into(),
                         _ => text::fx_dip_hint(lang).into(),
                     }
                 };
@@ -257,7 +261,7 @@ impl Console {
             for (i, (n, label)) in PRESETS.into_iter().enumerate() {
                 let r = rect(row.left() + i as f32 * (w + 3.), row.top(), w, row.height());
                 let key = DeskKey {
-                    tone: if self.duration == n {
+                    tone: if self.playout.duration == n {
                         Tone::Chosen
                     } else {
                         Tone::Key
@@ -265,12 +269,13 @@ impl Console {
                     ..DeskKey::new(label)
                 };
                 if key.show(ui, r, ("preset", n)).clicked() {
-                    self.duration = n;
+                    self.playout.duration = n;
                 }
             }
         }
         self.manual_fader(ui, &s, heading, ink);
-        let can_step = self.manual == 0. && self.sources.iter().any(|s| s.kind != Kind::Music);
+        let can_step = self.playout.manual == 0.
+            && self.catalog.loaded().iter().any(|s| s.kind != Kind::Music);
         for (i, label) in [text::fx_prev(lang), text::fx_next(lang)]
             .into_iter()
             .enumerate()
@@ -313,8 +318,8 @@ impl Console {
                 (false, Dip, crate::text::fx_dip(self.prefs.lang)),
                 (true, Wipe, crate::text::fx_wipe(self.prefs.lang)),
             ] {
-                if menu_choice(ui, icon, title, WHITE, self.alternate == wipe).clicked() {
-                    self.alternate = wipe;
+                if menu_choice(ui, icon, title, WHITE, self.playout.alternate == wipe).clicked() {
+                    self.playout.alternate = wipe;
                 }
             }
             ui.separator();
@@ -323,10 +328,13 @@ impl Console {
                 for (ms, _) in PRESETS {
                     let name = format!("{ms} {}", crate::text::tr("毫秒", "ms"));
                     if ui
-                        .add_sized([74., 30.], Button::new(name).selected(self.duration == ms))
+                        .add_sized(
+                            [74., 30.],
+                            Button::new(name).selected(self.playout.duration == ms),
+                        )
                         .clicked()
                     {
-                        self.duration = ms;
+                        self.playout.duration = ms;
                     }
                 }
             });
@@ -343,7 +351,7 @@ impl Console {
             ui.visuals_mut().widgets.inactive.weak_bg_fill = BG;
             ui.put(
                 center,
-                DragValue::new(&mut self.duration)
+                DragValue::new(&mut self.playout.duration)
                     .range(MIN_MS..=MAX_MS)
                     .speed(10.)
                     .suffix(suffix)
@@ -353,12 +361,12 @@ impl Console {
         });
         for (increase, label, x) in [(false, "−", r.left()), (true, "+", r.right() - side)] {
             let value = if increase {
-                (self.duration + 100).min(MAX_MS)
+                (self.playout.duration + 100).min(MAX_MS)
             } else {
-                self.duration.saturating_sub(100).max(MIN_MS)
+                self.playout.duration.saturating_sub(100).max(MIN_MS)
             };
             let key = DeskKey {
-                enabled: self.duration != value,
+                enabled: self.playout.duration != value,
                 ..DeskKey::new(label)
             };
             if key
@@ -370,7 +378,7 @@ impl Console {
                 })
                 .clicked()
             {
-                self.duration = value;
+                self.playout.duration = value;
             }
         }
     }
@@ -383,7 +391,7 @@ impl Console {
         let y = rail.center().y;
         let enabled = self.ready()
             && self.dialog == crate::Dialog::None
-            && (self.manual > 0. || self.can_fire());
+            && (self.playout.manual > 0. || self.can_fire());
         let id = ui.make_persistent_id("manual-take");
         let res = ui.interact(
             rail,
@@ -417,13 +425,13 @@ impl Console {
             && dragging
             && let Some(p) = res.interact_pointer_pos()
         {
-            self.manual = pos(p);
+            self.playout.manual = pos(p);
         } else {
             let commit = active
                 && release
-                && self.manual >= COMMIT
+                && self.playout.manual >= COMMIT
                 && res.interact_pointer_pos().is_some_and(|p| pos(p) >= COMMIT);
-            self.manual = 0.;
+            self.playout.manual = 0.;
             if was_active.is_some() {
                 ui.data_mut(|d| d.remove::<Rect>(id));
             }
@@ -431,7 +439,9 @@ impl Console {
                 self.take(Fx::Cut);
             }
         }
-        res.widget_info(|| WidgetInfo::slider(enabled, self.manual as f64, text::fx_manual(lang)));
+        res.widget_info(|| {
+            WidgetInfo::slider(enabled, self.playout.manual as f64, text::fx_manual(lang))
+        });
         let highlight = enabled && (res.hovered() || active);
         if enabled {
             res.on_hover_cursor(CursorIcon::ResizeHorizontal)
@@ -443,7 +453,7 @@ impl Console {
             center(ui, s.bar, heading, SMALL, ink);
             return;
         }
-        let level = if self.manual >= COMMIT {
+        let level = if self.playout.manual >= COMMIT {
             GREEN_LIGHT
         } else if enabled {
             ICE
@@ -460,7 +470,7 @@ impl Console {
         right(
             ui,
             readout,
-            format!("{:.0}%", self.manual * 100.),
+            format!("{:.0}%", self.playout.manual * 100.),
             SMALL,
             level,
         );
@@ -475,10 +485,10 @@ impl Console {
             );
         }
         fill(ui, rect(x - 1., y - 2., w + 2., 4.), 2, RULE);
-        if self.manual > 0. {
-            fill(ui, rect(x, y - 2., w * self.manual, 4.), 2, level);
+        if self.playout.manual > 0. {
+            fill(ui, rect(x, y - 2., w * self.playout.manual, 4.), 2, level);
         }
-        let at = pos2(x + w * self.manual, y);
+        let at = pos2(x + w * self.playout.manual, y);
         fill(
             ui,
             Rect::from_center_size(at, vec2(16., 22.)),

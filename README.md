@@ -2,22 +2,33 @@
 
 # V-Rust
 
-[English](README.en.md) · [下载 0.18.9](https://github.com/Jimqiu1003/V-Rust/releases/tag/v0.18.9) · [操作手册](docs/OPERATOR.md) · [按键速查](docs/assets/controls-zh.png) · [版本记录](CHANGELOG.md) · [反馈问题](https://github.com/Jimqiu1003/V-Rust/issues/new/choose)
+[English](README.en.md) · [下载预发布版 0.19.1](https://github.com/Jimqiu1003/V-Rust/releases/tag/v0.19.1) · [操作手册](docs/OPERATOR.md) · [按键速查](docs/assets/controls-zh.png) · [版本记录](CHANGELOG.md) · [反馈问题](https://github.com/Jimqiu1003/V-Rust/issues/new/choose)
 
 **在一台 Windows 电脑上，预监下一项、切换大屏、混音并录制节目。** V-Rust 面向校园活动、报告厅和小型演出。可以按节目单走完整场，也可以临时从素材库切入一页 PPT、一段视频或一张字幕。日常导播与本地录制可离线使用，无需登录。
 
 ![V-Rust 深色控制台，左侧预监、中间转场、右侧节目，下方为素材库与三路调音台](docs/assets/screenshot.png)
 
-## 选择 Windows x64 版本
+## 0.19.1 预发布版
 
-首次使用或准备离线电脑，建议下载完整便携包。把整个 ZIP 解压到可写目录，双击 `V-Rust-0.18.9.exe`。完整包附带 FFmpeg、FFprobe，主程序静态链接 MSVC 运行库。
+供离线彩排和人工测试。请先备份设置，用工程副本试用。正式活动请保留[上一稳定版 0.18.9](https://github.com/Jimqiu1003/V-Rust/releases/tag/v0.18.9)和独立备录。
+
+- 主控和独立监看均可触发 F12。改进 H.264 录像切黑时的压缩残留。录制、推流及收尾期间保护当前工程。片尾等待短暂弹窗，手切和应急会取消旧动作。
+- 监听离线时，录像仍可使用软件混音。开始前检查指定设备，结束后查看声音完整性并回放。本地录像有声音不能证明礼堂扬声器有声音。
+- 录制短时积压按需使用少量内存，再使用临时盘。持续超限会提示中断并尝试保住前段，请检查成片。
+- D3D11 按帧大小分配预读和回读缓存。多图工程按需恢复原图。完整包内的 FFmpeg、FFprobe 和七个 DLL 必须一起保留。
+
+[查看 0.19.1 的改动与复测范围](docs/releases/0.19.1.md) · [现场清单](docs/HALL.md)
+
+## Windows x64 下载 · 0.19.1 预发布版
+
+首次使用或准备离线电脑，建议下载完整便携包。把整个 ZIP 解压到可写目录，双击 `V-Rust-0.19.1.exe`。完整包附带 FFmpeg、FFprobe，主程序静态链接 MSVC 运行库。
 
 | 下载 | 适用场景 |
 | --- | --- |
-| [完整便携包 · ZIP](https://github.com/Jimqiu1003/V-Rust/releases/download/v0.18.9/V-Rust-0.18.9-win64.zip) | U 盘转移、无管理员权限、离线彩排 |
-| [当前用户安装器 · EXE](https://github.com/Jimqiu1003/V-Rust/releases/download/v0.18.9/V-Rust-0.18.9-Setup-x64.exe) | 固定导播机，需要开始菜单或桌面快捷方式 |
-| [Lite 便携包 · ZIP](https://github.com/Jimqiu1003/V-Rust/releases/download/v0.18.9/V-Rust-0.18.9-win64-lite.zip) | 已有可用的 FFmpeg 和 FFprobe，见 [Lite 配置](docs/LITE.md) |
-| [SHA-256 清单](https://github.com/Jimqiu1003/V-Rust/releases/download/v0.18.9/V-Rust-0.18.9-SHA256SUMS.txt) | 校验上面三个文件 |
+| [完整便携包 · ZIP](https://github.com/Jimqiu1003/V-Rust/releases/download/v0.19.1/V-Rust-0.19.1-win64.zip) | U 盘转移、无管理员权限、离线彩排 |
+| [当前用户安装器 · EXE](https://github.com/Jimqiu1003/V-Rust/releases/download/v0.19.1/V-Rust-0.19.1-Setup-x64.exe) | 固定导播机，需要开始菜单或桌面快捷方式 |
+| [Lite 便携包 · ZIP](https://github.com/Jimqiu1003/V-Rust/releases/download/v0.19.1/V-Rust-0.19.1-win64-lite.zip) | 已有可用的 FFmpeg 和 FFprobe，见 [Lite 配置](docs/LITE.md) |
+| [SHA-256 清单](https://github.com/Jimqiu1003/V-Rust/releases/download/v0.19.1/V-Rust-0.19.1-SHA256SUMS.txt) | 校验上面三个文件 |
 
 目标为 Windows 10 1809 及以上或 Windows 11 x64，推荐 Direct3D 11。演示文稿原字体、动态 HTML 用的 WebView2 和可选 Office 功能各有独立要求。发布包未签名，请先[核对文件与运行条件](docs/OPERATOR.md#安装与验证)。
 
@@ -28,14 +39,14 @@
 3. **播出。** 确认扩展屏和信号路径后，再选择输出屏并核对识别图。`Page Up / Down` 控制节目。编排节目单后，`F8` 执行当前条目。
 4. **应急。** `F11` 冻结节目画面，声音继续。`F12` 立即黑场、主静音并锁定切换。恢复需要确认。外部 Office 直出需要另外核对大屏和声音。
 
-## 0.18.9 更新重点
+## 上一版 0.18.9 更新重点
 
 - **演示文稿**　PPT 默认记住页码，音乐和视频默认从头开始。设置可改全局行为，单个输入可覆盖。自动入场在切到节目时播放，再次切入可重播。
 - **画面与动画**　修正中英混排基线、渐变、透明色、阴影和倒影，改进路径、加减速、轮辐与旋转缩放。移动照片时复用静止区域。保留专用视频、音乐输入的控制能力。
 - **现场操作**　输出开关与选屏分开，转场区突出执行键，手动推杆可按 Esc 取消。六个主菜单分别排版。八页设置支持搜索，紧凑窗口可滚动操作。通过「帮助 → 快捷键」切换界面语言。
 - **播放与录制**　按视频时钟更新画面。录制采用异步回读，音频和画面通过同一条管道交给 FFmpeg。修复 Lite 使用外部媒体工具时出现的音频管道中断。
 
-本次汇总了 0.18.0 之后的开发版本。[阅读发布说明与验证边界](docs/releases/0.18.9.md)。
+0.18.9 汇总了 0.18.0 之后的开发版本。[阅读发布说明与验证边界](docs/releases/0.18.9.md)。
 
 ## 按需查阅
 

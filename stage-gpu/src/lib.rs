@@ -1,7 +1,9 @@
 //! The only Direct3D / Media Foundation boundary. No HWND ownership.
 mod bands;
 mod blend;
-pub use bands::bands;
+pub use bands::{bands, core_budget};
+mod capture;
+pub use capture::{CapturePlan, Chroma};
 mod pipeline;
 mod playback;
 pub use playback::PlaybackTask;
@@ -9,11 +11,11 @@ mod readback;
 pub use blend::crossfade_reuse;
 pub use blend::over;
 pub use blend::rotate_slide;
-pub use readback::Readback;
+pub use readback::{Readback, ReadbackFormat};
 #[cfg(test)]
 mod tests;
 mod video;
-pub use video::{Reader, VideoFrame};
+pub use video::{Nv12, Reader, VideoFrame};
 mod transfer;
 pub use transfer::{decoder_pipe, expand_rgb};
 
@@ -45,6 +47,15 @@ const FORMAT: DXGI_FORMAT = DXGI_FORMAT_R8G8B8A8_UNORM;
 pub struct Device {
     dev: ID3D11Device,
     ctx: ID3D11DeviceContext,
+}
+
+/// Per-process DXGI accounting on the actual rendering adapter, in bytes.
+/// A local segment on an integrated adapter can be backed by system memory.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct VideoMemory {
+    pub local: u64,
+    pub nonlocal: u64,
+    pub budget: u64,
 }
 fn prefer_high_performance(setting: Option<&str>, plugged_in: bool) -> bool {
     match setting {
@@ -174,6 +185,29 @@ impl Device {
         }
         required(srv)
     }
+    /// Optional on WARP and older drivers. Never reserve or evict memory.
+    pub fn video_memory(&self) -> Option<VideoMemory> {
+        let dxgi = self.dev.cast::<IDXGIDevice>().ok()?;
+        // SAFETY: query node zero of our own D3D11 device. Both temporary
+        // structures live through their respective synchronous calls.
+        unsafe {
+            let adapter = dxgi.GetAdapter().ok()?.cast::<IDXGIAdapter3>().ok()?;
+            let mut local = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
+            let mut shared = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
+            adapter
+                .QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &mut local)
+                .ok()?;
+            adapter
+                .QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL, &mut shared)
+                .ok()?;
+            Some(VideoMemory {
+                local: local.CurrentUsage,
+                nonlocal: shared.CurrentUsage,
+                budget: local.Budget,
+            })
+        }
+    }
+
     pub fn name(&self) -> Result<String> {
         // SAFETY: adapter description is returned by value.
         let name = unsafe {
@@ -198,9 +232,22 @@ enum Image {
     Video(VideoFrame),
 }
 
+/// A freed texture is no longer reachable by any active egui handle.
+/// Holding one app-owned allocation briefly avoids driver allocation churn
+/// when a still or slide is replaced by a different ID at the same size.
+struct Spare {
+    image: Image,
+    parked: std::time::Instant,
+}
+
+const RETIRED_LIMIT: u64 = 32 * 1024 * 1024;
+
 pub struct Renderer {
     gpu: Device,
     pipeline: Pipeline,
+    spare: Scene,
+    spare_rgba: Option<Spare>,
+    retired_bytes: u64,
     textures: HashMap<TextureId, Texture>,
     revision: u64,
 }
@@ -224,6 +271,9 @@ impl Renderer {
         Ok(Self {
             gpu,
             pipeline,
+            spare: Scene::default(),
+            spare_rgba: None,
+            retired_bytes: 0,
             textures: HashMap::new(),
             revision: 0,
         })
@@ -257,15 +307,19 @@ impl Renderer {
         if delta.pos.is_none()
             && !matches!(self.textures.get(&id).map(|t| &t.image),Some(Image::Rgba(_,_,s)) if *s==size)
         {
-            let tex = self.gpu.texture(size, FORMAT, D3D11_BIND_SHADER_RESOURCE)?;
-            let srv = self.gpu.view(&tex, FORMAT)?;
-            self.textures.insert(
-                id,
-                Texture {
-                    image: Image::Rgba(tex, srv, size),
-                    revision: 0,
-                },
-            );
+            // Only a complete, validated upload can reuse an allocation.
+            // D3D11 orders UpdateSubresource after earlier draws and copies.
+            let image = if let Some(spare) = self
+                .spare_rgba
+                .take_if(|s| matches!(s.image,Image::Rgba(_,_,old) if old==size))
+            {
+                spare.image
+            } else {
+                let tex = self.gpu.texture(size, FORMAT, D3D11_BIND_SHADER_RESOURCE)?;
+                let srv = self.gpu.view(&tex, FORMAT)?;
+                Image::Rgba(tex, srv, size)
+            };
+            self.replace(id, Texture { image, revision: 0 });
         }
         let t = self
             .textures
@@ -305,7 +359,7 @@ impl Renderer {
             return Err(invalid("video device mismatch"));
         }
         self.revision += 1;
-        self.textures.insert(
+        self.replace(
             id,
             Texture {
                 image: Image::Video(frame),
@@ -318,8 +372,42 @@ impl Renderer {
     pub fn batch_count(&self) -> usize {
         self.pipeline.batch_count()
     }
+    fn replace(&mut self, id: TextureId, texture: Texture) {
+        if let Some(old) = self.textures.insert(id, texture) {
+            self.retire(old.image);
+        }
+    }
+
+    fn retire(&mut self, image: Image) {
+        let Image::Rgba(_, _, [w, h]) = image else {
+            return;
+        };
+        drop(image);
+        // The immediate context can defer resource destruction, especially
+        // offscreen without Present. Batch submissions by actual texture bytes,
+        // never flush for every video frame, and never wait for GPU completion.
+        self.retired_bytes += u64::from(w) * u64::from(h) * 4;
+        if self.retired_bytes >= RETIRED_LIMIT {
+            // SAFETY: this renderer owns the multithread-protected context.
+            // All draw/upload operations have ended and no buffer is mapped here.
+            unsafe { self.gpu.ctx.Flush() };
+            self.retired_bytes = 0;
+        }
+    }
     pub fn free(&mut self, id: TextureId) {
-        self.textures.remove(&id);
+        let Some(Texture { image, .. }) = self.textures.remove(&id) else {
+            return;
+        };
+        if matches!(image,Image::Rgba(_,_,[w,h]) if (256*256..=2_100_000).contains(&(w*h))) {
+            if let Some(old) = self.spare_rgba.replace(Spare {
+                image,
+                parked: std::time::Instant::now(),
+            }) {
+                self.retire(old.image);
+            }
+        } else {
+            self.retire(image);
+        }
     }
     /// Equality includes every vertex, clip, texture id and content revision.
     /// The retained front buffer is valid until the scene or surface changes.
@@ -330,16 +418,23 @@ impl Renderer {
         jobs: Vec<egui::ClippedPrimitive>,
         force: bool,
     ) -> Result<bool> {
+        if let Some(old) = self
+            .spare_rgba
+            .take_if(|s| s.parked.elapsed().as_secs() >= 2)
+        {
+            self.retire(old.image);
+        }
         if self.gpu.dev != surface.gpu.dev {
             return Err(invalid("surface device mismatch"));
         }
-        let scene = Scene::new(ppp, jobs, &self.textures)?;
+        let scene = std::mem::take(&mut self.spare).prepare(ppp, jobs, &self.textures)?;
         let change = scene.change_from(surface.last.as_ref());
         if !force && change == Change::Unchanged {
+            self.spare = scene.recycle();
             return Ok(false);
         }
         // A failed buffer update must not validate a stale geometry cache.
-        surface.last = None;
+        self.spare = surface.last.take().unwrap_or_default().recycle();
         self.pipeline
             .draw(&self.gpu, surface, change, &scene, &self.textures)?;
         surface.last = Some(scene);
@@ -451,7 +546,11 @@ impl Surface {
                 }
                 swap.GetBuffer::<ID3D11Texture2D>(0)?
             } else {
-                self.gpu.texture(size, FORMAT, D3D11_BIND_RENDER_TARGET)?
+                self.gpu.texture(
+                    size,
+                    FORMAT,
+                    D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE,
+                )?
             };
             self.gpu
                 .dev

@@ -1,8 +1,21 @@
 # Windows 回归与发行工具
 
-[项目首页](../README.md) · [完整复测步骤](../docs/TESTING.md) · [本版测量范围](../docs/releases/0.18.9.md)
+[项目首页](../README.md) · [完整复测步骤](../docs/TESTING.md) · [本版测量范围](../docs/releases/0.19.1.md)
 
 使用 64 位 PowerShell 7，从仓库根目录运行。工程、课件和实拍画面只用于本机复测。发布前检查 `git status`，不要推送 `dist`、`target` 或学校的原始素材。
+
+## 资源对照与离屏录像
+
+- `measure-resources.py` 在独立且不切换到前台的 Windows 桌面运行可信的本地 V-Rust 基准。使用 64 位 Python 3.10 及以上版本。统计新建 Job Object 内进程的 CPU、内存、线程及 GPU 计数，另记整机 CPU 总负载与供电状态。报告和录像保存在全新目录。同一版本配合 `--record --rgba-a` 可对照两种回读路径。参数和口径见[复测方法](../docs/TESTING.md)。
+- `check-sync.py` 使用 FFmpeg 生成有固定闪光和双声道测试音的本地素材。先检查源文件，再检查录制 MP4 的帧数、频率和每次明暗切换的音画偏差。
+- `check-offscreen.ps1` 使用隔离配置和合成的 440 Hz 素材，覆盖无观众屏录制、主控和独立监看应急、工程替换、恢复与缺失监听。加 `-LoopCheck` 单独进行 120 秒双声道循环录制并核对每次脉冲。`verify-offscreen.py` 从成片独立核对像素、帧数和音轨。`check.ps1 -Hardware` 还覆盖混合尺寸纹理、32 张全高清静帧的驻留对照。
+- `VRUST_DIST_DIR` 可指定绝对输出目录，构建安装器、便携包和准备沙盒时须一致。完整共享运行库由 `ffmpeg-9.1-shared.sha256` 逐文件核对。历史 0.18.0 的可选测试在临时目录给两版配同一套媒体文件。
+
+### 完整包体积
+
+将 `VRUST_MEDIA_DIR` 指向预先核过来源的 FFmpeg 9.1 full shared 的 `bin` 目录。未指定时，`package.ps1` 优先从已有完整包中选择带对应共享库的目录，再按修改时间排序。缺件或摘要不符即停止。只有独立静态工具时仍可打包，会提示体积增加。
+
+检查日志中的 `full unpacked bytes` 与 `lite unpacked bytes`。脚本对照文件夹和 ZIP 里的文件数及解压字节总数，并列出主程序、音视频工具与 DLL、文档和其他文件所占字节。此数不含文件系统分配粒度、安装器本身、媒体缓存或用户工程。将整个目录复制到离线机器，保留配套 DLL。安装包与 ZIP 的下载体积另计。
 
 ## 动画耗时
 

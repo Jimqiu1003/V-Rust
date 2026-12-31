@@ -54,6 +54,12 @@ pub struct BenchmarkReport {
     pub software_fallback: bool,
     pub encoder_repeats: u64,
     pub encoder_ok: bool,
+    #[serde(default)]
+    pub(crate) recording: Option<crate::encoder::Delivery>,
+    #[serde(default)]
+    pub playback_grade: String,
+    #[serde(default)]
+    pub unconsumed_frames: u64,
     pub encoder_result: String,
     pub recorded_bytes: u64,
     pub grade: String,
@@ -67,6 +73,8 @@ pub struct BenchmarkReport {
     pub frame_size: [usize; 2],
     #[serde(default)]
     pub gpu_video: bool,
+    #[serde(default)]
+    pub nv12_upload: bool,
     #[serde(default)]
     pub samples: Vec<Sample>,
 }
@@ -245,15 +253,19 @@ pub fn write_error(cfg: &BenchConfig, message: &str) {
         software_fallback: false,
         encoder_repeats: 0,
         encoder_ok: false,
+        recording: None,
+        playback_grade: smoothness(true, 0.).into(),
+        unconsumed_frames: 0,
         encoder_result: message.to_owned(),
         playback_only: cfg.playback_only,
         media_ms: 0,
         measured_ms: 0,
         frame_size: [0, 0],
         gpu_video: false,
+        nv12_upload: false,
         samples: Vec::new(),
         recorded_bytes: 0,
-        grade: "D · 未通过".into(),
+        grade: smoothness(true, 0.).into(),
     };
     write_report(cfg, &report);
 }
@@ -265,12 +277,81 @@ fn now_secs() -> u64 {
         .unwrap_or(0)
 }
 
+/// Keep decode smoothness separate from the delivered recording. A clean
+/// process exit, the existence of an MP4, or its translated status alone
+/// cannot establish that the requested program was delivered.
+fn smoothness(failed: bool, losses: f64) -> &'static str {
+    use crate::text::tr;
+    if failed {
+        tr("D · 未通过", "D · Failed")
+    } else if losses == 0. {
+        tr("A · 流畅", "A · Smooth")
+    } else if losses <= 2. {
+        tr("B · 可用", "B · Usable")
+    } else {
+        tr("C · 有压力", "C · Overloaded")
+    }
+}
+
+/// Frames which never left the decoder are absent from Deck::dropped.
+/// Tolerate one rounding boundary at the end of the observation interval.
+fn playback_loss(frames_read: u64, dropped: u64, seconds: f64, fps: Fps) -> (u64, f64) {
+    let expected = (seconds * fps.as_f64()).round() as u64;
+    let missing = expected.saturating_sub(frames_read.saturating_add(1));
+    let total = frames_read.saturating_add(missing).max(1);
+    (
+        missing,
+        dropped.saturating_add(missing) as f64 * 100. / total as f64,
+    )
+}
+
+fn recording_grade(
+    delivery: Option<&crate::encoder::Delivery>,
+    valid_run: bool,
+    dropped_pct: f64,
+    repeats: u64,
+    source_fps: Fps,
+    output_fps: Fps,
+) -> (bool, &'static str) {
+    let Some(record) = delivery.filter(|d| d.complete() && valid_run) else {
+        return (false, smoothness(true, 0.));
+    };
+    // A lower-rate source legitimately repeats some frames on a faster output.
+    let frames = record.written_frames as f64;
+    let planned = (frames * (1. - source_fps.as_f64() / output_fps.as_f64()))
+        .max(0.)
+        .round() as u64;
+    let excess = repeats.saturating_sub(planned);
+    let loss = dropped_pct.max(excess as f64 * 100. / frames);
+    let grade = if loss <= 2. && record.backlog.rescued_frames > 0 {
+        crate::text::tr(
+            "B · 暂存盘受阻，已由内存接替",
+            "B · Temporary storage recovered in memory",
+        )
+    } else if loss <= 2. && record.audio.software && record.audio.required {
+        crate::text::tr(
+            "B · 软件混音，监听离线",
+            "B · Software mix, monitor offline",
+        )
+    } else if loss <= 2. && record.backlog.replaced_updates > 0 {
+        crate::text::tr("B · 录制队列繁忙", "B · Capture queue busy")
+    } else if loss <= 2. && record.audio.missing_ms() > 0 {
+        crate::text::tr("B · 音频有短暂缺口", "B · Brief audio gap")
+    } else {
+        smoothness(false, loss)
+    };
+    (true, grade)
+}
+
 impl Console {
     /// Child-process entry: load the generated benchmark clip and run it.
     pub fn init_benchmark(&mut self, ctx: &Context, cfg: BenchConfig) {
         self.studio.fps = Some(cfg.fps);
+        self.studio.result.clear();
+        self.studio.last_delivery = None;
+        self.studio.repeated = Default::default();
         self.studio.out_height = cfg.height;
-        let id = self.next;
+        let id = self.catalog.next_id();
         self.enqueue(vec![cfg.input.as_ref().unwrap_or(&cfg.clip).clone()]);
         self.bench_run = Some(BenchRun {
             cfg,
@@ -285,6 +366,15 @@ impl Console {
         )
         .into();
         ctx.request_repaint();
+    }
+
+    fn benchmark_deadline(&self, started: Instant, cfg: &BenchConfig) -> Option<Instant> {
+        let origin = if cfg.playback_only {
+            started
+        } else {
+            self.studio.session.as_ref()?.first_picture_at()?
+        };
+        Some(origin + Duration::from_secs_f64(cfg.seconds))
     }
 
     pub fn benchmark_tick(&mut self, ctx: &Context) {
@@ -309,7 +399,7 @@ impl Console {
         }
         match phase {
             BenchPhase::Waiting => {
-                if self.jobs.busy == 0 && self.sources.iter().any(|s| s.id == id) {
+                if self.jobs.busy == 0 && self.catalog.get(id).is_some() {
                     self.cue(id);
                     self.note = crate::text::tr(
                         "性能测试运行中：正在准备画面…",
@@ -322,7 +412,7 @@ impl Console {
                 }
             }
             BenchPhase::Arming => {
-                if self.decks[0].id == id && self.decks[0].ready() && self.ready() {
+                if self.playout.decks[0].id == id && self.playout.decks[0].ready() && self.ready() {
                     let result = self.take(Fx::Cut);
                     if result == TakeResult::Executed {
                         // TAKE happens after this pass's Deck::tick. Let the
@@ -334,7 +424,7 @@ impl Console {
                             .map(|r| r.cfg.record.clone())
                             .unwrap_or_default();
                         if !playback_only {
-                            self.start_encoder(Some(record));
+                            self.start_benchmark_encoder(record, Duration::from_secs_f64(seconds));
                         }
                         self.note = crate::text::tr(
                             "性能测试运行中：正在测量当前设置…",
@@ -352,9 +442,25 @@ impl Console {
             BenchPhase::Running { started } => {
                 let now = started.elapsed();
                 let elapsed = now.as_millis() as u64;
-                let d = &self.decks[1];
-                let early_error = d.error || (!playback_only && self.studio.session.is_none());
-                let done = early_error || now.as_secs_f64() >= seconds;
+                let d = &self.playout.decks[1];
+                let deadline = self.benchmark_deadline(started, &run.cfg);
+                // The worker can reach the planned cut and flush before this UI tick.
+                let record_ended = !playback_only && self.studio.session.is_none();
+                let early_error = d.error
+                    || self
+                        .studio
+                        .session
+                        .as_ref()
+                        .is_some_and(|s| s.capture_failed())
+                    || (record_ended
+                        && self
+                            .studio
+                            .last_delivery
+                            .as_ref()
+                            .is_none_or(|r| !r.complete()));
+                let done = early_error
+                    || record_ended
+                    || deadline.is_some_and(|end| Instant::now() >= end);
                 if let Some(run) = self.bench_run.as_mut()
                     && (run.samples.is_empty() || elapsed >= run.samples.len() as u64 * 250 || done)
                 {
@@ -368,9 +474,13 @@ impl Console {
                 if done {
                     // Do not count frames decoded while FFmpeg is flushing a
                     // finished recording as part of the measured playback.
-                    self.decks[1].playing = false;
+                    self.playout.decks[1].playing = false;
                     if let Some(session) = &mut self.studio.session {
-                        session.finish();
+                        if let Some(end) = deadline.filter(|t| *t <= Instant::now()) {
+                            session.finish_at(end);
+                        } else {
+                            session.finish();
+                        }
                     }
                     if let Some(run) = self.bench_run.as_mut() {
                         run.phase = BenchPhase::Finishing {
@@ -411,9 +521,12 @@ impl Console {
             // The media clock already requests every due frame. Only schedule
             // an independent deadline for the end (and a stalled-source poll).
             let wake = match run.phase {
-                BenchPhase::Running { started } => Duration::from_secs_f64(run.cfg.seconds)
-                    .saturating_sub(started.elapsed())
-                    .min(Duration::from_millis(125)),
+                BenchPhase::Running { started } => self
+                    .benchmark_deadline(started, &run.cfg)
+                    .map_or(Duration::from_millis(30), |end| {
+                        end.saturating_duration_since(Instant::now())
+                            .min(Duration::from_millis(125))
+                    }),
                 _ => Duration::from_millis(30),
             };
             ctx.request_repaint_after(wake);
@@ -421,7 +534,7 @@ impl Console {
     }
 
     fn build_benchmark_report(&self, early_error: bool) -> BenchmarkReport {
-        let d = &self.decks[1];
+        let d = &self.playout.decks[1];
         let frames_read = d.decoded().max(0) as u64;
         let dropped = d.dropped;
         let drop_percent = if frames_read > 0 {
@@ -429,28 +542,50 @@ impl Console {
         } else {
             0.
         };
-        let finished = self.studio.result == crate::text::en_finished(crate::text::Lang::Zh)
-            || self.studio.result == crate::text::en_finished(crate::text::Lang::En);
-        let playback_only = self.bench_run.as_ref().is_some_and(|r| r.cfg.playback_only);
-        let encoder_ok = !playback_only && finished && !early_error;
-        let recorded_bytes = self
-            .bench_run
-            .as_ref()
+        let run = self.bench_run.as_ref();
+        let playback_only = run.is_some_and(|r| r.cfg.playback_only);
+        let recording = self.studio.last_delivery.clone().filter(|_| !playback_only);
+        let recorded_bytes = run
+            .filter(|_| !playback_only)
             .and_then(|run| fs::metadata(&run.cfg.record).ok())
             .map(|m| m.len())
             .unwrap_or(0);
-        let grade = if (playback_only && (d.error || d.submitted == 0))
-            || (!playback_only && (!encoder_ok || recorded_bytes == 0))
-        {
-            "D · 未通过"
-        } else if dropped == 0 {
-            "A · 流畅"
-        } else if drop_percent <= 2.0 {
-            "B · 可用"
+        let encoder_repeats = self
+            .studio
+            .repeated
+            .load(std::sync::atomic::Ordering::Relaxed);
+        let failed = d.error || d.submitted == 0;
+        let (unconsumed_frames, loss) = playback_loss(
+            frames_read,
+            dropped,
+            run.map_or(0., |r| r.cfg.seconds),
+            d.fps,
+        );
+        let playback_grade = smoothness(failed, loss);
+        let (encoder_ok, grade) = if playback_only {
+            (false, playback_grade)
         } else {
-            "C · 有压力"
+            // A stalled first render can deliver a valid but unexpectedly short file.
+            let fps = self.output_fps();
+            let enough_frames = run.is_some_and(|run| {
+                recording.as_ref().is_some_and(|r| {
+                    r.written_frames
+                        == crate::encoder::frame_count(
+                            Duration::from_secs_f64(run.cfg.seconds),
+                            fps,
+                        )
+                })
+            });
+            recording_grade(
+                recording.as_ref(),
+                !failed && !early_error && recorded_bytes > 0 && enough_frames,
+                loss,
+                encoder_repeats,
+                d.fps,
+                fps,
+            )
         };
-        let cfg = self.bench_run.as_ref().map(|r| &r.cfg);
+        let cfg = run.map(|r| &r.cfg);
         BenchmarkReport {
             render: self.studio.render.clone(),
             version: env!("CARGO_PKG_VERSION").into(),
@@ -468,11 +603,11 @@ impl Console {
             drop_percent,
             first_ms: d.first_ms.map(|v| v as u64),
             software_fallback: d.fallback,
-            encoder_repeats: self
-                .studio
-                .repeated
-                .load(std::sync::atomic::Ordering::Relaxed),
+            encoder_repeats,
             encoder_ok,
+            playback_grade: playback_grade.into(),
+            unconsumed_frames,
+            recording,
             encoder_result: if playback_only {
                 String::new()
             } else {
@@ -487,6 +622,7 @@ impl Console {
                 .map_or(0, |v| v[0]),
             frame_size: d.frame_size,
             gpu_video: d.gpu_video,
+            nv12_upload: d.nv12_upload,
             samples: self
                 .bench_run
                 .as_ref()
@@ -504,7 +640,10 @@ impl Console {
         if self.studio.bench_running {
             return;
         }
-        if self.jobs.busy != 0 || self.output || self.studio.session.is_some() || self.bus.locked()
+        if self.jobs.busy != 0
+            || self.audience.active()
+            || self.studio.session.is_some()
+            || self.playout.bus.locked()
         {
             self.note = tr(
                 "请先停止输出/录制并等待导入完成，再运行性能测试",
@@ -524,9 +663,7 @@ impl Console {
         let result_dir = std::env::var_os("LOCALAPPDATA")
             .map(|p| PathBuf::from(p).join("V-Rust"))
             .unwrap_or_else(std::env::temp_dir);
-        let _ = fs::create_dir_all(&result_dir);
-        let result_path = result_dir.join("benchmark.json");
-        let _ = fs::remove_file(&result_path);
+        let published = result_dir.join("benchmark.json");
         let fps = self.output_fps().ffmpeg();
         let height = self.studio.out_height;
         let seconds = BENCH_SECONDS;
@@ -538,6 +675,17 @@ impl Console {
         )
         .into();
         self.jobs.run(ctx, move || {
+            // Never read a previous run if the child exits before publishing.
+            let Ok(run) =
+                fs::create_dir_all(&result_dir).and_then(|_| tempfile::tempdir_in(&result_dir))
+            else {
+                return Some(crate::project::Event::Benchmark(Err(tr(
+                    "无法创建测试目录",
+                    "Cannot create benchmark directory",
+                )
+                .into())));
+            };
+            let result_path = run.path().join("benchmark.json");
             let mut cmd = Command::new(exe);
             cmd.arg("--benchmark")
                 .env_remove("VRUST_BENCH_MEDIA")
@@ -555,6 +703,16 @@ impl Console {
                     .and_then(|b| serde_json::from_slice::<Box<BenchmarkReport>>(&b).ok())
                     .ok_or_else(|| {
                         tr("性能测试未生成结果", "Benchmark produced no result").to_owned()
+                    })
+                    .and_then(|report| {
+                        fs::rename(&result_path, &published)
+                            .map(|_| report)
+                            .map_err(|e| {
+                                format!(
+                                    "{} · {e}",
+                                    tr("无法保存测试结果", "Cannot save benchmark report")
+                                )
+                            })
                     }),
                 Ok(status) => Err(format!(
                     "{}: {status}",
@@ -571,46 +729,4 @@ impl Console {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn custom_benchmark_never_truncates_media_or_existing_reports() {
-        let dir = tempfile::tempdir().unwrap();
-        let file = dir.path().join("source.mp4");
-        let contents = b"preserve even when probe fails";
-        fs::write(&file, contents).unwrap();
-        let mut cfg = BenchConfig {
-            fps: Fps::new(30000, 1001),
-            height: 1080,
-            seconds: 10.,
-            clip: dir.path().join("generated.mp4"),
-            record: dir.path().join("capture.mp4"),
-            result: file.clone(),
-            input: Some(file.clone()),
-            playback_only: true,
-            keep_recording: false,
-        };
-        let failure = prepare(&cfg).unwrap_err();
-        write_error(&cfg, &failure);
-        assert_eq!(fs::read(&file).unwrap(), contents);
-        cfg.result = dir.path().join("report.json");
-        write_error(&cfg, "fixture failed");
-        let old = fs::read(&cfg.result).unwrap();
-        let report: BenchmarkReport = serde_json::from_slice(&old).unwrap();
-        assert!(!report.encoder_ok);
-        write_error(&cfg, "second run");
-        assert_eq!(fs::read(cfg.result).unwrap(), old);
-        assert_eq!(fs::read(&file).unwrap(), contents);
-        assert!(!cfg.clip.exists() && !cfg.record.exists());
-    }
-
-    #[test]
-    fn benchmark_accepts_integer_and_rational_rates() {
-        assert_eq!(parse_fps("25"), Some(Fps::new(25, 1)));
-        assert_eq!(parse_fps("30000/1001"), Some(Fps::new(30000, 1001)));
-        assert_eq!(parse_fps("60000/1001"), Some(Fps::new(60000, 1001)));
-        assert_eq!(parse_fps("0/1"), None);
-        assert_eq!(parse_fps("bad"), None);
-    }
-}
+mod tests;

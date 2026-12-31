@@ -9,7 +9,8 @@ under their own terms.
 The **full** Windows release packages bundle unmodified binaries from the
 [Gyan Doshi FFmpeg build](https://www.gyan.dev/ffmpeg/builds/):
 
-- `ffmpeg.exe` / `ffprobe.exe`: **FFmpeg 9.1-full_build-www.gyan.dev**
+- The 0.19.1 full package uses [Gyan FFmpeg 9.1 full shared](https://github.com/GyanD/codexffmpeg/releases/tag/9.1). It includes `ffmpeg.exe`, `ffprobe.exe`, `avcodec-63.dll`, `avdevice-63.dll`, `avfilter-12.dll`, `avformat-63.dll`, `avutil-61.dll`, `swresample-7.dll` and `swscale-10.dll`.
+- The original archive `ffmpeg-9.1-full_build-shared.7z` has [SHA-256](https://www.gyan.dev/ffmpeg/builds/packages/ffmpeg-9.1-full_build-shared.7z.sha256) `6bc6f09cd4379ed914489728044c1e0115861a9d47f7a1c07d71b8bec02708d7`.
 - The **Lite** packages do not bundle FFmpeg/FFprobe; users supply their own
   compatible binaries beside the executable or on `PATH` (see `docs/LITE.md`).
 - The build is configured with `--enable-gpl --enable-version3`, so the
@@ -22,7 +23,7 @@ The **full** Windows release packages bundle unmodified binaries from the
   into the V-Rust executable.
 
 If you redistribute a full release package, keep `FFmpeg-LICENSE.txt` and the
-FFmpeg/FFprobe binaries together and comply with GPLv3, including its
+FFmpeg/FFprobe binaries and their companion libraries together and comply with GPLv3, including its
 source-offer requirements. If you need a permissively licensed binary
 distribution, build a package without FFmpeg or replace it with an LGPL build.
 

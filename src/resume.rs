@@ -2,7 +2,55 @@
 use crate::{Console, Deck, Source, text::tr};
 use eframe::egui::{TextureHandle, Ui};
 
-pub enum Position {
+use std::collections::{HashMap, VecDeque};
+
+const RESUME_TEXTURE_BYTES: usize = 48 * 1024 * 1024;
+const MAX_FRAMES: usize = 6;
+
+/// The inexpensive playheads outlive their optional GPU textures.
+/// Order changes on leaving a deck, never when painting its library tile.
+#[derive(Default)]
+pub struct Positions {
+    points: HashMap<usize, Position>,
+    recent: VecDeque<(usize, usize)>,
+}
+
+impl Positions {
+    fn get(&self, id: &usize) -> Option<&Position> {
+        self.points.get(id)
+    }
+
+    pub fn remove(&mut self, id: &usize) {
+        self.recent.retain(|(key, _)| key != id);
+        self.points.remove(id);
+    }
+
+    fn insert(&mut self, id: usize, mut point: Position, limit: usize) {
+        self.remove(&id);
+        if let Position::Page { frame: slot, .. } = &mut point
+            && let Some(frame) = slot
+        {
+            let [w, h] = frame.size();
+            let bytes = w.saturating_mul(h).saturating_mul(4);
+            if bytes <= limit {
+                self.recent.push_back((id, bytes));
+            } else {
+                *slot = None;
+            }
+            let mut used: usize = self.recent.iter().map(|(_, bytes)| bytes).sum();
+            while used > limit || self.recent.len() > MAX_FRAMES {
+                let (old, bytes) = self.recent.pop_front().unwrap();
+                used -= bytes;
+                if let Some(Position::Page { frame, .. }) = self.points.get_mut(&old) {
+                    *frame = None;
+                }
+            }
+        }
+        self.points.insert(id, point);
+    }
+}
+
+enum Position {
     Time(f64),
     Page {
         index: usize,
@@ -34,7 +82,9 @@ fn eligible(s: &Source) -> bool {
 
 impl Console {
     fn default_resume(&self, id: usize) -> bool {
-        self.prefs.resume.unwrap_or_else(|| self.is_deck(id))
+        self.prefs
+            .resume
+            .unwrap_or_else(|| self.catalog.is_deck(id))
     }
 
     pub fn resumes(&self, id: usize) -> bool {
@@ -46,20 +96,20 @@ impl Console {
     }
 
     pub fn remember(&mut self, i: usize) {
-        let d = &self.decks[i];
+        let d = &self.playout.decks[i];
         let id = d.id;
-        let s = self.src(id);
+        let s = self.catalog.source(id);
         if !eligible(s) || !self.resumes(id) {
             self.controls.positions.remove(&id);
             return;
         }
         if d.error
             || (i == 0
-                && (self.page_request.is_some_and(|(n, _)| n == id)
+                && (self.playout.page_request.is_some_and(|r| r.id == id)
                     || (d.pending.is_some()
                         && d.page == 0
                         && matches!(self.controls.positions.get(&id),
-                Some(Position::Page { frame:None,index,.. }) if *index > 0))))
+                Some(Position::Page { frame:None,index,step,.. }) if *index > 0 || *step > 0))))
         {
             return;
         }
@@ -87,35 +137,26 @@ impl Console {
             self.controls.positions.remove(&id);
             return;
         };
-        // Bound the number of full-size slide textures retained on small GPUs.
-        // Eviction only costs a page reload, never the page number.
-        if matches!(point, Position::Page { frame: Some(_), .. }) {
-            let mut cached = self
-                .controls
-                .positions
-                .iter_mut()
-                .filter_map(|(&key, p)| match p {
-                    Position::Page { frame, .. } if key != id && frame.is_some() => Some(frame),
-                    _ => None,
-                });
-            if let Some(first) = cached.next()
-                && cached.take(5).count() == 5
-            {
-                *first = None;
-            }
-        }
-        self.controls.positions.insert(id, point);
+        let limit = if matches!(point, Position::Page { frame: Some(_), .. })
+            && crate::engine::memory_pressure()
+        {
+            RESUME_TEXTURE_BYTES / 3
+        } else {
+            RESUME_TEXTURE_BYTES
+        };
+        self.controls.positions.insert(id, point, limit);
     }
 
     pub fn office_page(&self, id: usize) -> Option<usize> {
-        self.slides
+        self.office
+            .session
             .as_ref()
-            .filter(|h| self.slides_for == Some(id) && h.total > 0)
+            .filter(|h| self.office.source == Some(id) && h.total > 0)
             .and_then(|h| h.page.checked_sub(1))
     }
 
     pub fn library_page(&self, id: usize) -> Option<usize> {
-        if let Some(d) = self.decks[..2].iter().rev().find(|d| d.id == id) {
+        if let Some(d) = self.playout.decks[..2].iter().rev().find(|d| d.id == id) {
             return Some(self.office_page(id).or(d.office_page).unwrap_or(d.page));
         }
         match self.controls.positions.get(&id) {
@@ -134,7 +175,7 @@ impl Console {
     }
 
     pub fn library_deck(&mut self, id: usize) -> Deck {
-        let s = self.src(id);
+        let s = self.catalog.source(id);
         let point = self
             .controls
             .positions
@@ -162,8 +203,21 @@ impl Console {
                 deck.size = tex.size();
                 deck.page = *index;
                 deck.step = *step;
-            } else if *index > 0 {
-                self.page_request = Some((id, *index));
+            } else {
+                // Automatic entrances replay on TAKE. A manually reached
+                // step, including one on page zero, must survive eviction.
+                let step = if pages.opening(*index, *step) {
+                    0
+                } else {
+                    *step
+                };
+                if *index > 0 || step > 0 {
+                    self.playout.page_request = Some(crate::playout::PageRequest {
+                        id,
+                        page: *index,
+                        step,
+                    });
+                }
             }
         }
         deck
@@ -171,9 +225,9 @@ impl Console {
 
     pub fn load_music(&mut self, id: usize) {
         self.remember(2);
-        self.decks[2] = self.library_deck(id);
-        self.decks[2].repeat = self.controls.repeat.contains(&id);
-        if self.decks[2].pos > 0. {
+        self.playout.decks[2] = self.library_deck(id);
+        self.playout.decks[2].repeat = self.controls.repeat.contains(&id);
+        if self.playout.decks[2].pos > 0. {
             self.route(2);
         }
     }
@@ -211,7 +265,7 @@ impl Console {
     }
 
     pub fn input_resume_ui(&mut self, ui: &mut Ui, id: usize) {
-        let s = self.src(id);
+        let s = self.catalog.source(id);
         if !eligible(s) {
             return;
         }
@@ -254,6 +308,47 @@ mod tests {
     use std::time::{Duration, Instant};
 
     #[test]
+    fn resume_cache_evicts_old_pixels_by_cost_and_preserves_every_playhead() {
+        let ctx = Context::default();
+        let texture = |w| crate::media::texture(&ctx, ColorImage::new([w, 1], Color32::YELLOW));
+        let mut cache = Positions::default();
+        let hold = texture(10);
+        let page = |frame: TextureHandle, index| Position::Page {
+            index,
+            step: 2,
+            frame: Some(frame),
+            thumb: Some(texture(1)),
+        };
+        let saved = |store: &Positions, id| {
+            matches!(store.get(&id), Some(Position::Page { frame: Some(_), .. }))
+        };
+        cache.insert(0, page(hold.clone(), 0), 120);
+        for id in 1..=2 {
+            cache.insert(id, page(texture(10), id), 120);
+        }
+        cache.insert(0, page(hold.clone(), 0), 120);
+        cache.insert(3, page(texture(20), 3), 120);
+        assert!(saved(&cache, 0) && saved(&cache, 3));
+        assert!(!saved(&cache, 1) && !saved(&cache, 2));
+        cache.insert(4, page(texture(31), 4), 120);
+        assert!(!saved(&cache, 4));
+        for id in 5..20 {
+            cache.insert(id, page(texture(2), id), 120);
+        }
+        assert_eq!(cache.recent.len(), MAX_FRAMES);
+        assert_eq!(cache.recent.front().unwrap().0, 14);
+        assert_eq!(hold.size(), [10, 1]);
+        for id in 0..20 {
+            assert!(
+                matches!(cache.get(&id),Some(Position::Page{index,step:2,thumb:Some(_),..}) if *index==id)
+            );
+        }
+        cache.remove(&19);
+        assert_eq!(cache.recent.len(), MAX_FRAMES - 1);
+        assert!(cache.get(&19).is_none());
+    }
+
+    #[test]
     fn ppt_returns_from_both_buses_and_explicit_cue_wins() {
         let ctx = Context::default();
         let mut app = Console::new(&ctx);
@@ -265,8 +360,8 @@ mod tests {
         let wait = |a: &mut Console| {
             let start = Instant::now();
             while a.jobs.busy > 0
-                || a.page_request.is_some()
-                || a.decks[..2]
+                || a.playout.page_request.is_some()
+                || a.playout.decks[..2]
                     .iter()
                     .any(|d| d.pending.is_some() || d.motion.is_some())
             {
@@ -280,16 +375,29 @@ mod tests {
         wait(&mut app);
         app.add_title("other".into());
         app.cue(5);
+        app.step_forward(0, &ctx);
+        wait(&mut app);
+        assert_eq!(app.playout.decks[0].step, 1);
+        app.cue(6);
+        let point = app.controls.positions.points.remove(&5).unwrap();
+        app.controls.positions.insert(5, point, 0);
+        app.cue(5);
+        assert!(!app.ready());
+        wait(&mut app);
+        assert_eq!(
+            (app.playout.decks[0].page, app.playout.decks[0].step),
+            (0, 1)
+        );
+        assert!(app.playout.decks[0].motion.is_none());
         app.jump(0, 1, &ctx);
         wait(&mut app);
-        assert_eq!(app.decks[0].page, 1);
-        let tex = app.decks[0].frame.as_ref().unwrap().id();
+        assert_eq!(app.playout.decks[0].page, 1);
+        let tex = app.playout.decks[0].frame.as_ref().unwrap().id();
         app.cue(6);
         assert_eq!(app.library_page(5), Some(1));
         assert_eq!(app.saved_page_texture(5).unwrap().id(), tex);
-        if let Some(Position::Page { frame, .. }) = app.controls.positions.get_mut(&5) {
-            *frame = None;
-        }
+        let point = app.controls.positions.points.remove(&5).unwrap();
+        app.controls.positions.insert(5, point, 0);
         assert!(
             app.saved_page_texture(5)
                 .unwrap()
@@ -302,30 +410,30 @@ mod tests {
         app.cue(5);
         assert!(!app.ready());
         wait(&mut app);
-        assert_eq!(app.decks[0].page, 1);
+        assert_eq!(app.playout.decks[0].page, 1);
         app.jump(0, 0, &ctx);
         wait(&mut app);
         app.take(Fx::Cut);
-        assert_eq!(app.bus.program, 5);
+        assert_eq!(app.playout.bus.program, 5);
         app.jump(1, 1, &ctx);
         wait(&mut app);
         app.cue(6);
-        app.last_take = None;
+        app.playout.last_take = None;
         app.take(Fx::Cut);
-        assert_eq!(app.bus.program, 6);
+        assert_eq!(app.playout.bus.program, 6);
         app.cue(6);
         app.cue(5);
-        assert_eq!(app.decks[0].page, 1);
+        assert_eq!(app.playout.decks[0].page, 1);
         app.cue(6);
         app.prefs.resume = Some(false);
         app.cue(5);
-        assert_eq!(app.decks[0].page, 0);
+        assert_eq!(app.playout.decks[0].page, 0);
         app.controls.resume.insert(5, true);
         app.jump(0, 1, &ctx);
         wait(&mut app);
         app.cue(6);
         app.cue(5);
-        assert_eq!(app.decks[0].page, 1);
+        assert_eq!(app.playout.decks[0].page, 1);
         app.sheet.push(crate::cue::Cue {
             source: Some(5),
             page: 1,
@@ -334,15 +442,15 @@ mod tests {
         app.prepare_row();
         assert!(!app.ready());
         wait(&mut app);
-        assert_eq!(app.decks[0].page, 0);
+        assert_eq!(app.playout.decks[0].page, 0);
         app.controls.resume.insert(5, false);
         app.prefs.resume = Some(true);
         app.jump(0, 1, &ctx);
         wait(&mut app);
         app.cue(6);
         app.cue(5);
-        assert_eq!(app.decks[0].page, 0);
-        assert_eq!(app.bus.program, 6);
+        assert_eq!(app.playout.decks[0].page, 0);
+        assert_eq!(app.playout.bus.program, 6);
     }
 
     #[test]
@@ -357,7 +465,7 @@ mod tests {
             ("other", Kind::Still),
         ] {
             app.add_title(name.into());
-            let s = app.sources.last_mut().unwrap();
+            let s = app.catalog.loaded_mut().last_mut().unwrap();
             s.kind = kind;
             s.length = if kind == Kind::Still { 0. } else { 90. };
             s.caption.clear();
@@ -365,29 +473,29 @@ mod tests {
         for (policy, want) in [(None, 0.), (Some(true), 24.), (Some(false), 0.)] {
             app.prefs.resume = policy;
             app.cue(5);
-            app.decks[0].pos = 24.;
+            app.playout.decks[0].pos = 24.;
             app.cue(8);
             app.cue(5);
             app.preview_start(false);
-            assert_eq!(app.decks[0].pos, want);
+            assert_eq!(app.playout.decks[0].pos, want);
             app.load_music(6);
-            app.decks[2].pos = 24.;
+            app.playout.decks[2].pos = 24.;
             app.input_action(7, Action::Play);
             app.input_action(6, Action::Play);
-            assert_eq!(app.decks[2].pos, want);
+            assert_eq!(app.playout.decks[2].pos, want);
         }
         app.controls.resume.insert(5, true);
-        app.decks[0].pos = 17.;
+        app.playout.decks[0].pos = 17.;
         app.take(Fx::Cut);
-        assert_eq!(app.bus.program, 5);
+        assert_eq!(app.playout.bus.program, 5);
         app.cue(8);
-        app.last_take = None;
+        app.playout.last_take = None;
         app.take(Fx::Cut);
-        assert_eq!(app.decks[0].pos, 17.);
-        app.decks[0].pos = 90.;
+        assert_eq!(app.playout.decks[0].pos, 17.);
+        app.playout.decks[0].pos = 90.;
         app.cue(8);
         app.cue(5);
-        assert_eq!(app.decks[0].pos, 0.);
+        assert_eq!(app.playout.decks[0].pos, 0.);
     }
 
     #[test]
@@ -396,8 +504,8 @@ mod tests {
         let mut app = Console::new(&ctx);
         app.prefs.resume = None;
         app.add_title("music".into());
-        app.sources[0].kind = Kind::Music;
-        app.sources[0].length = 90.;
+        app.catalog.loaded_mut()[0].kind = Kind::Music;
+        app.catalog.loaded_mut()[0].length = 90.;
         let draw = |app: &mut Console, global, events| {
             ctx.run(
                 RawInput {

@@ -3,7 +3,7 @@ param([string]$BaselineKit)
 $ErrorActionPreference = 'Stop'
 $repo = Split-Path -Parent $PSScriptRoot
 $version = (Select-String -Path "$repo\Cargo.toml" -Pattern '^version\s*=\s*"([^"]+)"').Matches[0].Groups[1].Value
-$dist = Join-Path $repo 'dist'
+$dist = if ($env:VRUST_DIST_DIR) { [IO.Path]::GetFullPath($env:VRUST_DIST_DIR) } else { Join-Path $repo 'dist' }
 $prefix = "V-Rust-$version"
 $root = (New-Item -ItemType Directory -Path "$dist\Sandbox-$version-$([guid]::NewGuid())").FullName
 $kit = (New-Item -ItemType Directory -Path "$root\Kit").FullName
@@ -31,6 +31,7 @@ if ($BaselineKit) {
         Copy-Item -LiteralPath "$previous\$file" -Destination "$kit\$file"
     }
     Copy-Item -LiteralPath "$PSScriptRoot\hall-ab.ps1" -Destination $kit
+    Copy-Item -LiteralPath "$PSScriptRoot\ffmpeg-9.1-shared.sha256" -Destination $kit
     $inputs = @(Get-ChildItem -LiteralPath $kit -File -Recurse)
     $inputs | ForEach-Object {
         $name = $_.FullName.Substring($kit.Length+1)

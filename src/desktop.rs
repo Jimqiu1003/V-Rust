@@ -19,6 +19,15 @@ use winit::{
     window::{Window, WindowId},
 };
 
+mod capture;
+mod input;
+#[cfg(test)]
+mod offscreen;
+mod output;
+pub(crate) use output::Audience;
+#[cfg(test)]
+mod tests;
+
 type Failure = Box<dyn std::error::Error + Send + Sync>;
 #[derive(Default, Clone, Debug, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
@@ -32,12 +41,26 @@ pub struct RenderStats {
     pub stage_elapsed_us: Vec<u64>,
     pub reused: u64,
     pub readbacks: u64,
+    pub readback_reuses: u64,
+    pub nv12_readbacks: u64,
+    /// Logical staging payload. Excludes row alignment and writer repeats.
+    pub readback_payload_bytes: u64,
     pub console_draws: u64,
     pub console_geometry_reuses: u64,
     pub console_meshes: u64,
     pub console_batches: u64,
     pub minimized_passes: u64,
+    /// Live state. This may already be false while finalizing a benchmark.
     pub multimedia_scheduling: bool,
+    /// Number of measured submissions with the playback scheduling guard
+    /// active. Compare with stage_elapsed_us.len(), not the shutdown state.
+    pub scheduled_stage_draws: u64,
+    /// Process video-memory use sampled only during the benchmark. A zero
+    /// sample count means that no suitable adapter measurement was available.
+    pub video_memory_samples: u32,
+    pub local_peak_bytes: u64,
+    pub nonlocal_peak_bytes: u64,
+    pub local_budget_bytes: u64,
     pub gpu_frames: u64,
     pub canvas: [u32; 2],
     pub draw_ms: f32,
@@ -48,6 +71,8 @@ pub struct RenderStats {
     fps_frames: u32,
     #[serde(skip)]
     fps_since: Option<Instant>,
+    #[serde(skip)]
+    last_memory_query: Option<Instant>,
 }
 fn ema(old: f32, sample: f32) -> f32 {
     if old > 0. {
@@ -57,6 +82,33 @@ fn ema(old: f32, sample: f32) -> f32 {
     }
 }
 impl RenderStats {
+    fn record_submission(&mut self, elapsed: Duration) {
+        if self.stage_elapsed_us.len() < 16_384 {
+            self.stage_elapsed_us.push(elapsed.as_micros() as u64);
+            self.scheduled_stage_draws += u64::from(self.multimedia_scheduling);
+        }
+    }
+
+    fn sample_video_memory(
+        &mut self,
+        now: Instant,
+        read: impl FnOnce() -> Option<stage_gpu::VideoMemory>,
+    ) {
+        if self
+            .last_memory_query
+            .is_some_and(|last| now.saturating_duration_since(last) < Duration::from_millis(250))
+        {
+            return;
+        }
+        self.last_memory_query = Some(now);
+        if let Some(sample) = read() {
+            self.video_memory_samples += 1;
+            self.local_peak_bytes = self.local_peak_bytes.max(sample.local);
+            self.nonlocal_peak_bytes = self.nonlocal_peak_bytes.max(sample.nonlocal);
+            self.local_budget_bytes = sample.budget;
+        }
+    }
+
     pub fn reset(&mut self) {
         *self = Self {
             adapter: std::mem::take(&mut self.adapter),
@@ -75,6 +127,8 @@ fn record() -> ViewportId {
 
 struct Native {
     window: Arc<Window>,
+    hwnd: isize,
+    title: Option<String>,
     input: egui_winit::State,
     close: bool,
     refresh: bool,
@@ -86,11 +140,15 @@ impl Native {
         id: ViewportId,
         builder: ViewportBuilder,
     ) -> Result<Self> {
+        let title = builder.title.clone();
         let window = Arc::new(egui_winit::create_window(
             ctx,
             event_loop,
             &builder.with_visible(false),
         )?);
+        let RawWindowHandle::Win32(handle) = window.window_handle()?.as_raw() else {
+            return Err("missing Win32 window handle".into());
+        };
         let input = egui_winit::State::new(
             ctx.clone(),
             id,
@@ -101,6 +159,8 @@ impl Native {
         );
         Ok(Self {
             window,
+            hwnd: handle.hwnd.get(),
+            title,
             input,
             close: false,
             refresh: true,
@@ -128,8 +188,7 @@ impl Native {
 struct Target {
     surface: Surface,
     native: Option<Native>,
-    pending: Option<(Instant, Arc<stage_gpu::Readback>)>,
-    pool: Vec<Arc<stage_gpu::Readback>>,
+    readbacks: capture::Readbacks,
     shown: bool,
 }
 impl Target {
@@ -152,8 +211,7 @@ impl Target {
         Ok(Self {
             surface,
             native,
-            pending: None,
-            pool: Vec::new(),
+            readbacks: Default::default(),
             shown: false,
         })
     }
@@ -235,6 +293,7 @@ struct Desktop {
     playback: Option<stage_gpu::PlaybackTask>,
     builder: ViewportBuilder,
     targets: HashMap<ViewportId, Target>,
+    release: Vec<TextureId>,
     children: Rc<RefCell<Children>>,
     next: Instant,
     failure: Option<Failure>,
@@ -242,7 +301,7 @@ struct Desktop {
 impl Desktop {
     fn paint(&mut self, event_loop: &ActiveEventLoop) -> Result<()> {
         let now = Instant::now();
-        let mut input = {
+        let (mut input, mut from_child) = {
             let mut children = self.children.borrow_mut();
             children.inputs.clear();
             for (&id, target) in &mut self.targets {
@@ -250,15 +309,18 @@ impl Desktop {
                     children.inputs.insert(id, n.take(&self.ctx));
                 }
             }
-            children.inputs.remove(&ROOT).unwrap()
+            children.take_root_input(&self.app.keys, self.app.audience.controller)
         };
         self.app.raw_input_hook(&self.ctx, &mut input);
-        let mut root = self.ctx.run(input, |ctx| self.app.update_console(ctx));
+        let mut root = self.ctx.run(input, |ctx| {
+            self.app
+                .update_with_emergency(ctx, std::mem::take(&mut from_child));
+        });
         // Only schedule time-sensitive work. Give up the association
         // immediately on returning to an idle operator console.
-        if self.app.decks.iter().any(|d| d.playing || d.live)
+        if self.app.playout.decks.iter().any(|d| d.playing || d.live)
             || self.app.studio.session.is_some()
-            || self.app.transition.is_some()
+            || self.app.playout.transition.is_some()
         {
             let task = self
                 .playback
@@ -290,40 +352,42 @@ impl Desktop {
         self.next = now + delay.clamp(Duration::from_millis(4), Duration::from_secs(1));
         let mut views = std::mem::take(&mut self.children.borrow_mut().outputs);
         views.push((ROOT, self.builder.clone(), std::mem::take(&mut root)));
-        let videos = self.link.drain();
+        let videos = self.link.pending();
         self.app.studio.render.gpu_frames += videos.len() as u64;
-        let mut release = Vec::new();
+        debug_assert!(self.release.is_empty());
         for (_, _, out) in &mut views {
             for (id, delta) in out.textures_delta.set.drain(..) {
                 if !videos.contains_key(&id) {
                     self.renderer.upload(id, &delta)?
                 }
             }
-            release.append(&mut out.textures_delta.free);
+            self.release.append(&mut out.textures_delta.free);
         }
-        for (id, frame) in videos {
+        for (id, frame) in videos.drain() {
             self.renderer.bind_video(id, frame)?
         }
         self.targets
             .retain(|id, _| views.iter().any(|(v, _, _)| v == id));
         // Multipass layouts may emit an earlier child pass. Upload its deltas
         // above, but present only the final state for each child.
-        let mut final_pass = HashMap::new();
-        for (i, (id, _, _)) in views.iter().enumerate() {
-            final_pass.insert(*id, i);
-        }
-
-        for (i, (id, builder, out)) in views.into_iter().enumerate() {
-            if final_pass[&id] != i || (id == stage() && !self.app.output) {
+        // The fixed set of console/preview/stage/recorder views is tiny.
+        // Look ahead for a duplicate instead of allocating a per-frame map.
+        for i in 0..views.len() {
+            let id = views[i].0;
+            if views[i + 1..].iter().any(|(v, _, _)| *v == id)
+                || (id == stage() && !self.app.audience.active())
+            {
                 continue;
             }
+            let builder = std::mem::take(&mut views[i].1);
+            let out = std::mem::take(&mut views[i].2);
             let shot = if id == ROOT { shot.clone() } else { None };
             if let Err(err) = self.paint_view(event_loop, id, builder, out, shot) {
                 if id == ROOT {
                     return Err(err);
                 }
                 if id == stage() || id == record() {
-                    self.app.close_output()
+                    self.app.interrupt_output()
                 } else {
                     self.app.controls.solo = None
                 }
@@ -336,8 +400,22 @@ impl Desktop {
                 self.next = Instant::now();
             }
         }
-        for id in release {
+        views.clear();
+        self.children.borrow_mut().outputs = views;
+        for id in self.release.drain(..) {
             self.renderer.free(id)
+        }
+        if self.app.bench_run.as_ref().is_some_and(|run| {
+            matches!(
+                run.phase,
+                crate::benchmark::BenchPhase::Running { .. }
+                    | crate::benchmark::BenchPhase::Finishing { .. }
+            )
+        }) {
+            self.app
+                .studio
+                .render
+                .sample_video_memory(Instant::now(), || self.gpu.video_memory());
         }
         Ok(())
     }
@@ -364,6 +442,11 @@ impl Desktop {
         let t = self.targets.get_mut(&id).unwrap();
         let mut force = shot.is_some();
         let size = if let Some(n) = &mut t.native {
+            if builder.title != n.title {
+                n.window
+                    .set_title(builder.title.as_deref().unwrap_or_default());
+                n.title = builder.title;
+            }
             n.input
                 .handle_platform_output(&n.window, out.platform_output);
             force |= std::mem::take(&mut n.refresh);
@@ -376,14 +459,17 @@ impl Desktop {
             record_size()
         };
         t.surface.resize(size)?;
-        let capture_active = is_program
-            && self
-                .app
-                .studio
-                .session
-                .as_ref()
-                .is_some_and(|s| s.accepts_capture(size.map(|n| n as usize)));
-        force |= capture_active
+        if id == stage() && self.app.studio.session.is_some() && !self.app.stage_can_capture() {
+            return Err(crate::text::out_fixed(self.app.prefs.lang).into());
+        }
+        let capture = self
+            .app
+            .studio
+            .session
+            .as_ref()
+            .filter(|_| is_program)
+            .and_then(|s| s.capture_mode(size.map(|n| n as usize)));
+        force |= capture.is_some()
             && self
                 .app
                 .studio
@@ -395,10 +481,6 @@ impl Desktop {
         } else {
             None
         };
-        if !capture_active {
-            t.pending = None;
-            t.pool.clear();
-        }
         let started = Instant::now();
         let jobs = self.ctx.tessellate(out.shapes, out.pixels_per_point);
         let meshes = jobs.len();
@@ -418,11 +500,8 @@ impl Desktop {
                 let now = Instant::now();
                 if let Some(run) = &self.app.bench_run
                     && let crate::benchmark::BenchPhase::Running { started } = run.phase
-                    && stats.stage_elapsed_us.len() < 16_384
                 {
-                    stats
-                        .stage_elapsed_us
-                        .push(now.duration_since(started).as_micros() as u64);
+                    stats.record_submission(now.duration_since(started));
                 }
                 match stats.fps_since {
                     Some(t0) if now.duration_since(t0).as_secs_f32() >= 1. => {
@@ -441,33 +520,16 @@ impl Desktop {
             stats.console_batches += self.renderer.batch_count() as u64;
             stats.console_ms = ema(stats.console_ms, draw_ms);
         }
-        // Issue a GPU copy before Present. Reuse only a slot exclusively
-        // owned by this viewport. The encoder keeps the last picture for
-        // static scenes. If it stalls, replace only the undelivered frame.
-        if capture_active && changed {
-            let started = Instant::now();
-            t.pending = None;
-            let spare = t
-                .pool
-                .iter()
-                .position(|v| Arc::strong_count(v) == 1)
-                .and_then(|i| Arc::try_unwrap(t.pool.swap_remove(i)).ok());
-            let frame = Arc::new(t.surface.enqueue_readback(spare)?);
-            if t.pool.len() < 3 {
-                t.pool.push(frame.clone());
-            }
-            t.pending = Some((started, frame));
-            let stats = &mut self.app.studio.render;
-            stats.readback_ms = ema(stats.readback_ms, started.elapsed().as_secs_f32() * 1000.);
-            stats.readbacks += 1;
-        }
-        if let Some(tx) = tx
-            && let Some((at, frame)) = &t.pending
-            && tx
-                .try_send((*at, crate::encoder::Capture::Gpu(frame.clone())))
-                .is_ok()
-        {
-            t.pending = None;
+        // Copy before Present. The shared capture path owns pending leases.
+        let replaced = t.readbacks.submit(
+            &t.surface,
+            capture,
+            changed,
+            tx,
+            &mut self.app.studio.render,
+        )?;
+        if replaced && let Some(session) = &mut self.app.studio.session {
+            session.note_replacement();
         }
         if let Some(user_data) = shot {
             let image = Arc::new(t.surface.read()?);
@@ -488,10 +550,15 @@ impl Desktop {
             t.surface.present()?
         }
         if id == stage() {
-            let screen = self.app.output_target.ok_or("no external screen")?;
-            let title = builder.title.as_deref().ok_or("missing output title")?;
-            if !stage_window::present(title, self.app.control_hwnd, screen, self.app.full) {
-                return Err(crate::text::out_missing(self.app.prefs.lang).into());
+            let screen = self.app.audience.target().ok_or("no external screen")?;
+            let stage = t.native.as_ref().ok_or("missing stage window")?;
+            if !stage_window::present(
+                stage.hwnd,
+                self.app.audience.controller,
+                screen,
+                self.app.audience.full,
+            ) {
+                return Err(crate::text::out_changed(self.app.prefs.lang).into());
             }
         } else if !t.shown
             && let Some(n) = &t.native
@@ -502,7 +569,7 @@ impl Desktop {
         Ok(())
     }
     fn fail(&mut self, event_loop: &ActiveEventLoop, e: Failure) {
-        self.app.close_output();
+        self.app.interrupt_output();
         self.app.emergency();
         self.failure = Some(e);
         event_loop.exit();
@@ -517,10 +584,7 @@ impl ApplicationHandler<Instant> for Desktop {
         match Target::new(&self.ctx, el, &self.gpu, ROOT, self.builder.clone()) {
             Ok(root) => {
                 let n = root.native.as_ref().unwrap();
-                if let Ok(RawWindowHandle::Win32(h)) = n.window.window_handle().map(|h| h.as_raw())
-                {
-                    self.app.control_hwnd = h.hwnd.get();
-                }
+                self.app.audience.controller = n.hwnd;
                 self.targets.insert(ROOT, root);
                 self.next = Instant::now();
             }
@@ -607,6 +671,7 @@ pub fn run(
         playback: None,
         builder,
         targets: HashMap::new(),
+        release: Vec::new(),
         children,
         next: Instant::now(),
         failure: None,

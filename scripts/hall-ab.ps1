@@ -56,8 +56,30 @@ foreach ($v in $Candidate, '0.18.0') {
     } elseif (Test-Path "$folder\vcruntime*.dll") { throw 'Unexpected app-local CRT' }
     Write-ProgressLine "$v exe $((Get-FileHash "$folder\V-Rust-$v.exe").Hash)"
 }
+# The historical baseline shipped standalone tools. When comparing to
+# shared 9.1, put its verified app and CRT beside a second copy of the
+# exact same pinned media files. Never change the extracted baseline.
+$baseline = "$work\0.18.0"
+if (Test-Path -LiteralPath "$work\$Candidate\avcodec-63.dll") {
+    $paired = (New-Item -ItemType Directory -Path "$work\paired").FullName
+    foreach ($file in 'V-Rust-0.18.0.exe','vcruntime140.dll') {
+        Copy-Item -LiteralPath "$baseline\$file" -Destination $paired
+    }
+    $pinned = @(Get-Content -LiteralPath "$PSScriptRoot\ffmpeg-9.1-shared.sha256" -Encoding ASCII)
+    if ($pinned.Count -ne 10) { throw 'Incomplete media manifest' }
+    foreach ($line in $pinned) {
+        $hash,$file = $line -split '  ',2
+        if ($file -notmatch '^[a-zA-Z0-9.-]+$' -or (Get-FileHash -LiteralPath "$work\$Candidate\$file").Hash -ne $hash) {
+            throw "Unverified media runtime: $file"
+        }
+        Copy-Item -LiteralPath "$work\$Candidate\$file" -Destination $paired
+        if ((Get-FileHash -LiteralPath "$paired\$file").Hash -ne $hash) { throw "Mismatched $file" }
+    }
+    $baseline = $paired
+    Write-ProgressLine 'Both arms use the verified FFmpeg 9.1 shared runtime'
+}
 foreach ($tool in 'ffmpeg.exe','ffprobe.exe') {
-    if ((Get-FileHash "$work\0.18.0\$tool").Hash -ne (Get-FileHash "$work\$Candidate\$tool").Hash) { throw "Mismatched $tool" }
+    if ((Get-FileHash "$baseline\$tool").Hash -ne (Get-FileHash "$work\$Candidate\$tool").Hash) { throw "Mismatched $tool" }
 }
 $self = Get-Process -Id $PID
 $original = $self.ProcessorAffinity
@@ -74,7 +96,8 @@ try {
         $env:VRUST_BENCH_HEIGHT = '1080'
         $env:VRUST_BENCH_FPS = '30/1'
         $env:VRUST_BENCH_SECONDS = '10'
-        $p = Start-Process -FilePath "$work\$v\V-Rust-$v.exe" -ArgumentList '--benchmark' -WorkingDirectory $d -WindowStyle Hidden -PassThru -RedirectStandardError "$root\$id.stderr.txt"
+        $bin = if ($v -eq '0.18.0') { $baseline } else { "$work\$v" }
+        $p = Start-Process -FilePath "$bin\V-Rust-$v.exe" -ArgumentList '--benchmark' -WorkingDirectory $d -WindowStyle Hidden -PassThru -RedirectStandardError "$root\$id.stderr.txt"
         if ($p.ProcessorAffinity.ToInt64() -ne $Mask) { $p.ProcessorAffinity = [IntPtr]$Mask }
         if ($p.ProcessorAffinity.ToInt64() -ne $Mask) { throw 'CPU mask mismatch' }
         Write-ProgressLine "$id PID $($p.Id) affinity $($p.ProcessorAffinity.ToInt64())"

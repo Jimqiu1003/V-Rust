@@ -10,7 +10,7 @@ impl Console {
         }
         // Same pace as a real session (see Console::tick); a tighter loop here
         // would inflate the UI cost that the smoke run is supposed to measure.
-        if !self.decks[1].playing {
+        if !self.playout.decks[1].playing {
             ctx.request_repaint_after(Duration::from_millis(33));
         }
         if std::env::var_os("VRUST_INSPECT_CHECK").is_some() {
@@ -26,10 +26,10 @@ impl Console {
         if self.started.elapsed().as_secs_f64() > 40. + seconds {
             panic!(
                 "smoke timeout at {} s, playing={}, error={}, frames={}",
-                self.decks[1].pos,
-                self.decks[1].playing,
-                self.decks[1].error,
-                self.decks[1].decoded()
+                self.playout.decks[1].pos,
+                self.playout.decks[1].playing,
+                self.playout.decks[1].error,
+                self.playout.decks[1].decoded()
             );
         }
         if self.jobs.busy > 0 {
@@ -39,29 +39,31 @@ impl Console {
             panic!("import failed {:?}", self.errors);
         }
         let clip = self
-            .sources
+            .catalog
+            .loaded()
             .iter()
             .find(|s| s.kind == Kind::Clip)
             .map(|s| s.id);
         if let Some(id) = clip {
-            if self.bus.program == 0 {
-                if self.bus.preview != id {
-                    self.bus.mute();
+            if self.playout.bus.program == 0 {
+                if self.playout.bus.preview != id {
+                    self.playout.bus.mute();
                     self.cue(id);
                     return;
                 }
                 if !self.ready() {
                     return;
                 }
-                assert!(self.bus.silent());
+                assert!(self.playout.bus.silent());
                 self.take(Fx::Fade);
-                self.decks[1].repeat = soak;
-                if self.available_input(1) {
+                self.playout.decks[1].repeat = soak;
+                if self.catalog.is_online(1) {
                     self.cue(1);
                 }
                 if std::env::var_os("VRUST_WORKSPACE_CHECK").is_some() {
                     if let Some(id) = self
-                        .sources
+                        .catalog
+                        .loaded()
                         .iter()
                         .find(|s| s.id != id && s.kind == Kind::Clip)
                         .map(|s| s.id)
@@ -80,19 +82,19 @@ impl Console {
                 }
             }
             if std::env::var_os("VRUST_FREEZE_CHECK").is_some() {
-                let pos = self.decks[1].pos;
+                let pos = self.playout.decks[1].pos;
                 let freeze = (2.0..5.0).contains(&pos);
-                if freeze != self.bus.still() {
-                    self.bus.freeze();
+                if freeze != self.playout.bus.still() {
+                    self.playout.bus.freeze();
                     if freeze {
                         self.input_action(4, crate::controls::Action::Overlay(0));
                         self.pin_program();
                         self.controls.layers[0] = None;
                     } else {
-                        self.still = None;
+                        self.playout.still = None;
                     }
                 }
-                if pos > 7. && !self.bus.locked() {
+                if pos > 7. && !self.playout.bus.locked() {
                     self.emergency();
                 }
             }
@@ -111,22 +113,23 @@ impl Console {
             if (if soak {
                 self.started.elapsed().as_secs_f64()
             } else {
-                self.decks[1].pos
+                self.playout.decks[1].pos
             }) < seconds
-                || self.transition.is_some()
-                || (soak && !self.decks[1].ready())
+                || self.playout.transition.is_some()
+                || (soak && !self.playout.decks[1].ready())
             {
                 return;
             }
-            assert_eq!(self.bus.program, id);
-            assert!(self.decks[1].ready());
+            assert_eq!(self.playout.bus.program, id);
+            assert!(self.playout.decks[1].ready());
             if let Some(s) = &mut self.studio.session {
                 s.finish();
                 return;
             }
         } else if std::env::var_os("VRUST_DOC_CHECK").is_some() {
             let ids: Vec<_> = self
-                .sources
+                .catalog
+                .loaded()
                 .iter()
                 .filter(|s| s.pages.is_some())
                 .map(|s| {
@@ -135,38 +138,38 @@ impl Console {
                 })
                 .collect();
             assert_eq!(ids.len(), 3);
-            if self.bus.program == 0 {
-                if self.bus.preview != ids[0] {
+            if self.playout.bus.program == 0 {
+                if self.playout.bus.preview != ids[0] {
                     self.cue(ids[0]);
                     return;
                 }
-                if self.decks[0].page != 1 {
+                if self.playout.decks[0].page != 1 {
                     self.jump(0, 1, ctx);
                     return;
                 }
                 self.take(Fx::Cut);
-                assert_eq!(self.decks[1].page, 1);
+                assert_eq!(self.playout.decks[1].page, 1);
                 self.cue(ids[0]);
                 assert!(self.ready());
-                self.last_take = None; // exercise a second page take independently of the repeat guard
+                self.playout.last_take = None; // exercise a second page take independently of the repeat guard
                 self.take(Fx::Cut);
-                assert_eq!(self.decks[1].page, 0);
+                assert_eq!(self.playout.decks[1].page, 0);
                 self.cue(ids[1]);
                 return;
             }
-            if std::env::var_os("VRUST_EVENT_CHECK").is_some() && self.sheet_view {
+            if std::env::var_os("VRUST_EVENT_CHECK").is_some() && self.library.sheet_view {
                 if self.sheet.live.is_none() {
                     self.cue_go();
                     return;
                 }
-                assert_eq!(self.bus.program, ids[1]);
-                assert_eq!(self.decks[1].page, 2);
+                assert_eq!(self.playout.bus.program, ids[1]);
+                assert_eq!(self.playout.decks[1].page, 2);
                 assert_eq!(self.sheet.armed, 2);
-                if !self.sheet_allowed() || !self.decks[0].ready() {
+                if !self.sheet_allowed() || !self.playout.decks[0].ready() {
                     return;
                 }
             }
-            if self.decks[1].page != 2 {
+            if self.playout.decks[1].page != 2 {
                 self.jump(1, 2, ctx);
                 return;
             }
@@ -187,9 +190,9 @@ impl Console {
         } {
             return;
         }
-        if std::env::var_os("VRUST_EVENT_CHECK").is_some() && !self.sheet_view {
+        if std::env::var_os("VRUST_EVENT_CHECK").is_some() && !self.library.sheet_view {
             self.preset(1);
-            for s in self.sources.iter().filter(|s| s.id >= 5) {
+            for s in self.catalog.loaded().iter().filter(|s| s.id >= 5) {
                 self.sheet.push(crate::cue::Cue {
                     source: Some(s.id),
                     page: if s.pages.is_some() { 3 } else { 0 },
@@ -231,23 +234,27 @@ impl Console {
                 .unwrap()
                 .write_image_data(&bytes)
                 .unwrap();
-            let d = &self.decks[1];
+            let d = &self.playout.decks[1];
             let stats = serde_json::json!({
-                "render":self.studio.render,"native_video":d.gpu_video,"decode_size":d.frame_size,
+                "render":self.studio.render,"native_video":d.gpu_video,"nv12_upload":d.nv12_upload,"decode_size":d.frame_size,
                 "elapsed_ms":self.started.elapsed().as_millis(),"submitted":d.submitted,"first_ms":d.first_ms,"software_retry":d.fallback,"encoder_repeats":self.studio.repeated.load(std::sync::atomic::Ordering::Relaxed),
                 "program_seconds":d.pos,"frames_read":d.decoded(),"skipped_frames":d.dropped,
-                "audio_output":self.audio.available(),"program_id":self.bus.program,
-                "encoder":self.studio.result,"page":d.page,"output_window":self.output,"pixels":image.size,
+                "audio_output":self.audio.available(),"program_id":self.playout.bus.program,
+                "encoder":self.studio.result,"page":d.page,"output_window":self.audience.active(),"pixels":image.size,
                 "hardware":crate::hardware::summary()
             });
-            let before = self.bus.program;
+            let before = self.playout.bus.program;
             self.emergency();
             self.take(Fx::Cut);
-            assert!(self.bus.silent() && self.bus.dark() && self.bus.program == before);
-            self.bus.restore();
-            assert!(!self.bus.dark());
+            assert!(
+                self.playout.bus.silent()
+                    && self.playout.bus.dark()
+                    && self.playout.bus.program == before
+            );
+            self.playout.bus.restore();
+            assert!(!self.playout.bus.dark());
             std::fs::write("smoke.json", stats.to_string()).unwrap();
-            self.output = false;
+            self.close_output();
             self.exit = true;
             ctx.send_viewport_cmd(ViewportCommand::Close);
         }

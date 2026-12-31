@@ -74,12 +74,12 @@ impl Console {
             (
                 Pool,
                 crate::text::panel_pool(self.prefs.lang),
-                !self.sheet_view,
+                !self.library.sheet_view,
             ),
             (
                 List,
                 crate::text::panel_sheet(self.prefs.lang),
-                self.sheet_view,
+                self.library.sheet_view,
             ),
             (Title, crate::text::panel_title(self.prefs.lang), false),
             (Folder, crate::text::panel_open(self.prefs.lang), false),
@@ -99,11 +99,11 @@ impl Console {
             ) {
                 match j {
                     0 | 1 => {
-                        self.sheet_view = j == 1;
+                        self.library.sheet_view = j == 1;
                         self.zoomed = None;
-                        if self.sheet_view {
-                            self.filter = 0;
-                            self.search.clear();
+                        if self.library.sheet_view {
+                            self.library.filter = 0;
+                            self.library.search.clear();
                         }
                     }
                     2 => self.dialog = Dialog::Title,
@@ -161,9 +161,9 @@ impl Console {
             }
         }
         let room = (right_start - at - 12.).max(0.);
-        let title = if let Some(label) = self.office_label() {
+        let title = if let Some(label) = self.office.label() {
             label
-        } else if self.bus.locked() {
+        } else if self.playout.bus.locked() {
             if room < 195. {
                 crate::text::fx_locked(self.prefs.lang).into()
             } else {
@@ -172,13 +172,13 @@ impl Console {
         } else {
             format!(
                 "{} · {}{}",
-                if self.sheet_view {
+                if self.library.sheet_view {
                     crate::text::tr("节目单控制", "Cue GO")
                 } else {
                     crate::text::tr("素材控制", "Pool GO")
                 },
-                if self.dirty { "● " } else { "" },
-                self.name
+                if self.project.dirty { "● " } else { "" },
+                self.project.name
             )
         };
         let width = room.min(text_width(ui, &title, 14.) + 4.);
@@ -188,7 +188,7 @@ impl Console {
             rect(tx, y, width, bh),
             &title,
             14.,
-            if self.bus.locked() || self.office_alarm {
+            if self.playout.bus.locked() || self.office.alarm {
                 RED
             } else {
                 WHITE
@@ -201,7 +201,7 @@ impl Console {
     fn safety_bar(&mut self, ui: &mut Ui, bar: SafetyBar) {
         use crate::text::{self, tr};
         let lang = self.prefs.lang;
-        let checking = self.identify || (!self.armed && !self.controls.preview_out);
+        let checking = self.audience.identifying() || !self.audience.confirmed();
         let busy = self.studio.session.is_some();
         // The feed picker and output switch are separate hit areas. Only a
         // hairline marks the split until the pointer enters either action.
@@ -218,7 +218,7 @@ impl Console {
                 BORDER,
             );
         }
-        let (route, tint) = if !self.output {
+        let (route, tint) = if !self.audience.active() {
             (text::out_show_output(lang), Tone::Tool)
         } else if checking {
             (text::out_close_output(lang), Tone::Check)
@@ -234,7 +234,7 @@ impl Console {
         };
         let hint = if busy {
             text::out_busy(lang)
-        } else if self.output && checking {
+        } else if self.audience.active() && checking {
             tr(
                 "屏幕待确认。此键关闭输出，右侧菜单可确认屏幕。",
                 "Screen pending. Close here, or confirm in the adjacent menu.",
@@ -251,7 +251,7 @@ impl Console {
                 self.note = crate::text::out_busy(self.prefs.lang).into();
                 self.dialog = Dialog::Settings;
                 self.studio.tab = 2;
-            } else if self.output {
+            } else if self.audience.active() {
                 self.close_output();
             } else {
                 self.open_display(None);
@@ -266,11 +266,13 @@ impl Console {
         );
         popup_below_widget(ui, id, &menu, PopupCloseBehavior::CloseOnClick, |ui| {
             menu_layout(ui, 248.);
-            ui.label(
-                RichText::new(self.stage_label())
-                    .strong()
-                    .color(if self.output && checking { WARN } else { WHITE }),
-            );
+            ui.label(RichText::new(self.stage_label()).strong().color(
+                if self.audience.active() && checking {
+                    WARN
+                } else {
+                    WHITE
+                },
+            ));
             let free = self.studio.session.is_none();
             section(ui, tr("输出内容", "Feed"));
             ui.add_enabled_ui(free, |ui| {
@@ -288,22 +290,22 @@ impl Console {
                     .clicked()
                     {
                         self.controls.preview_out = pv;
-                        if !self.output {
+                        if !self.audience.active() {
                             self.open_display(None);
                         }
                     }
                 }
                 ui.separator();
-                let full = if self.full {
+                let full = if self.audience.full {
                     text::out_exit_full(lang)
                 } else {
                     text::out_full(lang)
                 };
                 if menu_row(ui, Grid, full, WHITE).clicked() {
-                    if !self.output {
+                    if !self.audience.active() {
                         self.open_display(None);
                     } else {
-                        self.full = !self.full;
+                        self.audience.full = !self.audience.full;
                     }
                 }
                 if menu_row(ui, Loop, text::out_refresh(lang), WHITE).clicked() {
@@ -315,7 +317,7 @@ impl Console {
                     });
                 }
                 let mut chosen = None;
-                let control = stage_window::control(self.control_hwnd);
+                let control = stage_window::control(self.audience.controller);
                 if !self.studio.screens.is_empty() {
                     ScrollArea::vertical()
                         .id_salt("screen_list")
@@ -335,7 +337,7 @@ impl Console {
                                             Screen,
                                             &label,
                                             WHITE,
-                                            self.output_target.as_ref() == Some(screen),
+                                            self.audience.target().as_ref() == Some(screen),
                                         )
                                     })
                                     .inner
@@ -355,17 +357,18 @@ impl Console {
                 self.studio.tab = 0;
                 self.dialog = Dialog::Settings;
             }
-            let identity = if self.identify {
+            let identity = if self.audience.identifying() {
                 text::out_confirm(lang)
             } else {
                 text::out_identify(lang)
             };
-            let visible = !self.bus.dark() && (free || self.output);
             if ui
-                .add_enabled_ui(visible, |ui| menu_row(ui, Alert, identity, WARN))
+                .add_enabled_ui(self.can_identify(), |ui| {
+                    menu_row(ui, Alert, identity, WARN)
+                })
                 .inner
                 .on_hover_text(text::out_identify_hint(lang))
-                .on_disabled_hover_text(if self.bus.dark() {
+                .on_disabled_hover_text(if self.playout.bus.dark() {
                     tr(
                         "请先退出黑场，再识别或确认屏幕。",
                         "Exit blackout before identifying or confirming a screen.",
@@ -375,25 +378,15 @@ impl Console {
                 })
                 .clicked()
             {
-                if !self.output && !self.open_display(None) {
-                    return;
-                }
-                if self.identify {
-                    self.identify = false;
-                    self.armed = true;
-                    self.note = text::out_armed(lang).into();
-                } else {
-                    self.identify = true;
-                    self.armed = false;
-                }
+                self.toggle_identify();
             }
             if !free {
                 ui.small(crate::text::out_fixed(self.prefs.lang));
             }
         });
-        let locked = self.bus.locked();
-        let black = self.bus.dark();
-        let muted = self.bus.silent();
+        let locked = self.playout.bus.locked();
+        let black = self.playout.bus.dark();
+        let muted = self.playout.bus.silent();
         let latch_hint = tr(
             "应急已锁定。请先确认恢复。",
             "Panic is latched. Confirm restore first.",
@@ -446,9 +439,9 @@ impl Console {
             if button.show(ui, area, id).on_hover_text(tip).clicked() && !locked {
                 match (id, active) {
                     ("black", true) => self.dialog = Dialog::Black,
-                    ("black", false) => self.bus.black(),
+                    ("black", false) => self.playout.bus.black(),
                     (_, true) => self.dialog = Dialog::Mute,
-                    (_, false) => self.bus.mute(),
+                    (_, false) => self.playout.bus.mute(),
                 }
             }
         }
@@ -486,19 +479,25 @@ impl Console {
     pub(crate) fn stage_label(&self) -> String {
         use crate::text::tr;
         let stage = self.studio.stage_pixels;
-        if !self.output {
+        if !self.audience.active() {
             return crate::text::out_closed(self.prefs.lang).into();
         }
-        if self.office_alarm || self.slides.as_ref().is_some_and(|h| h.capture.is_none()) {
+        if self.office.alarm
+            || self
+                .office
+                .session
+                .as_ref()
+                .is_some_and(|h| h.capture.is_none())
+        {
             return tr("核查 Office", "Check Office").into();
         }
         if stage.x <= 0. {
             return crate::text::out_starting(self.prefs.lang).into();
         }
-        if self.bus.dark() {
+        if self.playout.bus.dark() {
             return tr("黑场", "Blackout").into();
         }
-        if self.identify || !self.armed && !self.controls.preview_out {
+        if self.audience.identifying() || !self.audience.confirmed() {
             return tr("待确认", "Check screen").into();
         }
         format!(
@@ -581,7 +580,7 @@ impl Console {
             left(
                 ui,
                 rect(at, y, 86., 28.),
-                crate::text::inputs(self.prefs.lang, self.sources.len()),
+                crate::text::inputs(self.prefs.lang, self.catalog.loaded().len()),
                 SMALL,
                 DIM,
             );
@@ -603,7 +602,7 @@ impl Console {
             self.note.clone()
         };
         let external = self.stage_label();
-        let msg = if self.decks[1].fallback {
+        let msg = if self.playout.decks[1].fallback {
             format!("CPU · {msg}")
         } else {
             msg
@@ -613,11 +612,11 @@ impl Console {
         } else {
             msg
         };
-        let msg = if let Some(label) = self.office_label() {
+        let msg = if let Some(label) = self.office.label() {
             label
-        } else if self.bus.locked() {
+        } else if self.playout.bus.locked() {
             crate::text::sos_forced(self.prefs.lang).into()
-        } else if self.bus.dark() {
+        } else if self.playout.bus.dark() {
             crate::text::forced_black(self.prefs.lang, &msg)
         } else {
             msg
@@ -646,10 +645,14 @@ impl Console {
                 format!(
                     "{}   {}",
                     external,
-                    crate::text::dropped(self.prefs.lang, self.decks[1].dropped)
+                    crate::text::dropped(self.prefs.lang, self.playout.decks[1].dropped)
                 ),
                 12.,
-                if self.decks[1].dropped > 0 { WARN } else { DIM },
+                if self.playout.decks[1].dropped > 0 {
+                    WARN
+                } else {
+                    DIM
+                },
             );
             return;
         }
@@ -688,7 +691,7 @@ impl Console {
             if self.audio.available() { DIM } else { RED },
             12.,
         ) && self.dialog == Dialog::None
-            && !self.bus.locked()
+            && !self.playout.bus.locked()
         {
             self.studio.tab = 5;
             self.studio.find_setting.clear();
@@ -697,9 +700,13 @@ impl Console {
         center(
             ui,
             rect(x + 269., y, 85., 28.),
-            crate::text::dropped(self.prefs.lang, self.decks[1].dropped),
+            crate::text::dropped(self.prefs.lang, self.playout.decks[1].dropped),
             12.,
-            if self.decks[1].dropped > 0 { WARN } else { DIM },
+            if self.playout.decks[1].dropped > 0 {
+                WARN
+            } else {
+                DIM
+            },
         );
         draw(ui, Clock, pos2(x + 380., y + 14.), TITLE, DIM);
         left(

@@ -16,12 +16,26 @@ $required = @('README.md', 'README.en.md', 'CONTRIBUTING.md', 'SECURITY.md', 'CH
 foreach ($name in $required) {
     if ((Get-Item -LiteralPath (Join-Path $rootPath $name)).Length -eq 0) { throw "Empty file: $name" }
 }
+$publicVersion = $null
 foreach ($name in @('README.md', 'README.en.md', 'docs/OPERATOR.md', 'docs/assets/banner.svg', $release)) {
     $source = [IO.File]::ReadAllText((Join-Path $rootPath $name))
     if (!$source.Contains($version)) { throw "Missing $version in $name" }
     if ($name -like 'README*') {
+        # A local candidate must name each local artifact and still point
+        # to one complete, earlier public release in both language editions.
+        $download = $version
+        if ($source -match "(?m)^## $([regex]::Escape($version)) (\u672c\u5730\u5019\u9009\u7248|local candidate)\s*$") {
+            if (!$source.Contains("($release)") -or !$source.Contains("V-Rust-$version.exe")) { throw "Missing local candidate details in $name" }
+            $tag = [regex]::Match($source, '/releases/tag/v(\d+\.\d+\.\d+)\)')
+            if (!$tag.Success) { throw "Missing public release link in $name" }
+            $download = $tag.Groups[1].Value
+            if ([version]$download -ge [version]$version) { throw "Invalid earlier release in $name" }
+        }
+        if ($publicVersion -and $publicVersion -ne $download) { throw 'README release tables disagree' }
+        $publicVersion = $download
         foreach ($suffix in 'win64.zip','win64-lite.zip','Setup-x64.exe','SHA256SUMS.txt') {
-            $asset = "/releases/download/v$version/V-Rust-$version-$suffix"
+            if (!$source.Contains("V-Rust-$version-$suffix")) { throw "Missing artifact $suffix in $name" }
+            $asset = "/releases/download/v$download/V-Rust-$download-$suffix"
             if (!$source.Contains($asset)) { throw "Missing $asset in $name" }
         }
     }

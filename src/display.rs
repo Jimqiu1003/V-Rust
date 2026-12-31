@@ -102,6 +102,7 @@ pub struct Studio {
     pub stage_pixels: Vec2,
     pub repeated: std::sync::Arc<std::sync::atomic::AtomicU64>,
     pub session: Option<Session>,
+    pub(crate) last_delivery: Option<crate::encoder::Delivery>,
     pub ratio: usize,
     /// None = follow the current program source; otherwise an explicit output rate.
     pub fps: Option<Fps>,
@@ -173,14 +174,8 @@ impl Console {
         if let Some(fps) = self.studio.fps {
             return fps;
         }
-        let id = self.bus.program;
-        let fps = self
-            .sources
-            .iter()
-            .chain(self.plates.iter())
-            .find(|s| s.id == id)
-            .map(|s| s.fps)
-            .unwrap_or(Fps::default());
+        let id = self.playout.bus.program;
+        let fps = self.catalog.active(id).map(|s| s.fps).unwrap_or_default();
         nearest_output_fps(fps)
     }
 
@@ -232,7 +227,7 @@ impl Console {
         ui.add_space(8.);
         ui.separator();
         section(ui, tr("当前节目", "Current program"));
-        let d = &self.decks[1];
+        let d = &self.playout.decks[1];
         ui.label(format!(
             "{}: {} fps  →  {}: {} fps",
             tr("源帧率", "Source FPS"),
@@ -278,7 +273,7 @@ impl Console {
             );
         }
         if ui.button(tr("清零统计", "Reset stats")).clicked() {
-            let d = &mut self.decks[1];
+            let d = &mut self.playout.decks[1];
             d.dropped = 0;
             d.submitted = 0;
             d.first_ms = None;
@@ -304,10 +299,12 @@ impl Console {
             "视频重新加载或定位后生效。动态 HTML 保持 1080p，节目目标 30 fps。",
             "Reload or seek video to apply. Live HTML stays at 1080p with a 30 fps program target.",
         ));
-        if self.decks[1].streaming() {
-            let d = &self.decks[1];
+        if self.playout.decks[1].streaming() {
+            let d = &self.playout.decks[1];
             let mode = if d.gpu_video {
                 "D3D11 · NV12"
+            } else if d.nv12_upload {
+                "FFmpeg CPU · NV12"
             } else {
                 "FFmpeg · RGB"
             };
@@ -328,9 +325,9 @@ impl Console {
         ));
         let can_run = !self.studio.bench_running
             && self.jobs.busy == 0
-            && !self.output
+            && !self.audience.active()
             && self.studio.session.is_none()
-            && !self.bus.locked();
+            && !self.playout.bus.locked();
         if ui
             .add_enabled(
                 can_run,
@@ -356,6 +353,28 @@ impl Console {
             };
             ui.add_space(4.);
             ui.colored_label(color, format!("{} · {}", tr("结论", "Result"), r.grade));
+            if !r.playback_grade.is_empty() {
+                ui.small(format!(
+                    "{} · {}",
+                    tr("播放流畅度", "Playback"),
+                    r.playback_grade
+                ));
+            }
+            if let Some(delivery) = &r.recording {
+                ui.small(delivery.summary(self.prefs.lang));
+            }
+            if r.render.local_budget_bytes > 0 {
+                let mib = |n: u64| n as f64 / 1_048_576.;
+                ui.small(format!(
+                    "{} {:.1} MiB   {} {:.1} MiB   {} {:.0} MiB",
+                    tr("本地显存峰值", "Peak local GPU memory"),
+                    mib(r.render.local_peak_bytes),
+                    tr("非本地峰值", "Peak non-local"),
+                    mib(r.render.nonlocal_peak_bytes),
+                    tr("本地预算", "Local budget"),
+                    mib(r.render.local_budget_bytes),
+                ));
+            }
             ui.label(format!(
                 "{}: {} fps → {} fps · {}: {}p · {}: {}",
                 tr("帧率", "FPS"),
@@ -382,6 +401,16 @@ impl Console {
                 tr("首帧", "First frame"),
                 r.first_ms.unwrap_or_default()
             ));
+            if r.unconsumed_frames > 0 {
+                ui.colored_label(
+                    WARN,
+                    format!(
+                        "{} {}",
+                        tr("估算未读取帧数", "Estimated unread frames"),
+                        r.unconsumed_frames
+                    ),
+                );
+            }
             ui.label(format!(
                 "{} {}   {}: {} ({:.1} MB)",
                 tr("编码复用帧", "Encoder repeats"),
@@ -644,7 +673,7 @@ impl Console {
                                             "Auto follows the program frame rate and output window height. Fixed heights preserve the aspect ratio. A recording keeps its starting rate and height.",
                                         ));
         ui.add_space(6.);
-        let d = &self.decks[1];
+        let d = &self.playout.decks[1];
         if d.decoded() > 0 {
             ui.small(format!(
                 "{}   {} {}   {} {}   {} {}   {} ms",
@@ -706,7 +735,7 @@ impl Console {
                 let mode = if i == 2 {
                     &mut self.studio.fit
                 } else {
-                    &mut self.decks[i].fit
+                    &mut self.playout.decks[i].fit
                 };
                 ComboBox::from_id_salt(i)
                     .width(87.)
@@ -785,9 +814,13 @@ impl Console {
         }
         for name in self.studio.cameras.clone() {
             if menu_row(ui, crate::glyph::Icon::Video, &name, WHITE).clicked() {
-                let id = self.next;
-                self.next += 1;
-                self.sources.push(Source {
+                if !self.catalog.available() {
+                    self.note = crate::text::pj_too_many(lang).into();
+                    return;
+                }
+                let id = self.catalog.issue();
+                self.catalog.append(Source {
+                    offline: false,
                     matrix: None,
                     id,
                     name,
@@ -802,7 +835,6 @@ impl Console {
                     audio: false,
                     caption: String::new(),
                 });
-                self.order.push(id);
                 self.cue(id);
                 self.dialog = Dialog::None;
             }

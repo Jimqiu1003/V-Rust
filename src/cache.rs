@@ -198,7 +198,11 @@ impl Entry {
             if w.checked_mul(h)?.checked_mul(4)? != bytes.len() {
                 return None;
             }
-            Some(ColorImage::from_rgba_premultiplied([w, h], &bytes))
+            let pixels = bytemuck::try_cast_vec(bytes).ok()?;
+            Some(ColorImage {
+                size: [w, h],
+                pixels,
+            })
         } else if h.kind == Kind::Music {
             None
         } else {
@@ -212,7 +216,7 @@ impl Entry {
             kind: h.kind,
             length: h.length,
             audio: h.audio,
-            poster,
+            poster: poster.map(Into::into),
             pages,
         })
     }
@@ -282,12 +286,9 @@ impl Entry {
                 }
             }
         } else if let Some(image) = &p.poster {
-            let bytes = image
-                .pixels
-                .iter()
-                .flat_map(|c| c.to_array())
-                .collect::<Vec<_>>();
-            write_block(out, &bytes)?;
+            // Preserve the exact premultiplied sRGBA disk format without
+            // a second full-size byte buffer.
+            write_block(out, bytemuck::cast_slice(&image.pixels))?;
         }
         let added = tmp.as_file().metadata()?.len();
         tmp.persist(&self.file)?;
@@ -363,6 +364,11 @@ mod tests {
         entry.save(&p).unwrap();
         let hit = Entry::new(root.path(), &path).unwrap().load().unwrap();
         assert_eq!(p.poster, hit.poster);
+        let queued = p.clone();
+        assert!(std::sync::Arc::ptr_eq(
+            p.poster.as_ref().unwrap(),
+            queued.poster.as_ref().unwrap()
+        ));
         let mut cache = fs::read(&entry.file).unwrap();
         *cache.last_mut().unwrap() ^= 1;
         fs::write(&entry.file, cache).unwrap();

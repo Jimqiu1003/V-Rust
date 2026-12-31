@@ -4,6 +4,8 @@
 //! is armed; the console decides when a take is allowed.
 use serde::{Deserialize, Serialize};
 
+mod advance;
+
 /// When a cue is allowed to run without an operator GO.
 #[derive(Clone, Copy, PartialEq, Eq, Default, Debug, Serialize, Deserialize)]
 pub enum Trigger {
@@ -50,6 +52,11 @@ pub struct Sheet {
     /// Input played before the armed one, used by [`End::Return`].
     pub last: Option<usize>,
     pub live: Option<usize>,
+    /// Do not bind a delayed action to a different cue at the same index.
+    revision: u64,
+    // The delayed end action belongs to this exact sheet and is never
+    // serialized or carried over when the project replaces the sheet.
+    run: Option<advance::Run>,
 }
 
 impl Sheet {
@@ -81,6 +88,7 @@ impl Sheet {
     pub fn insert(&mut self, at: usize, cue: Cue) {
         let at = at.min(self.cues.len());
         self.cues.insert(at, cue);
+        self.revision = self.revision.wrapping_add(1);
         self.live = self.live.map(|i| i + usize::from(i >= at));
         if at <= self.armed {
             self.arm(self.armed + 1);
@@ -93,6 +101,7 @@ impl Sheet {
             return None;
         }
         let cue = self.cues.remove(i);
+        self.revision = self.revision.wrapping_add(1);
         self.live = self
             .live
             .filter(|n| *n != i)
@@ -110,6 +119,7 @@ impl Sheet {
             return;
         }
         self.cues.swap(a, b);
+        self.revision = self.revision.wrapping_add(1);
         self.live = self.live.map(|i| {
             if i == a {
                 b
@@ -135,165 +145,21 @@ impl Sheet {
     ///
     /// Returns the input that should reach program, if the cue names one.
     pub fn commit(&mut self) -> Option<usize> {
-        let cue = self.cues.get(self.armed)?.clone();
-        if cue.source.is_some() {
+        let source = self.cues.get(self.armed)?.source;
+        if source.is_some() {
             self.live = Some(self.armed);
         }
-        self.last = cue.source.or(self.last);
+        self.last = source.or(self.last);
         if self.armed + 1 < self.cues.len() {
             self.armed += 1;
         }
-        cue.source
+        source
     }
 }
 
 /// Row height of one cue line.
 const ROW: f32 = 32.;
 /// Height of the action bar under the list.
-pub struct Run {
-    pub end: End,
-    pub previous: usize,
-    pub follow: Option<(usize, usize)>,
-}
-impl crate::Console {
-    pub fn prepare_row(&mut self) {
-        if let Some(c) = self.sheet.current().cloned()
-            && let Some(id) = c.source
-        {
-            self.cue(id);
-            if self.bus.preview == id {
-                self.preview_start(c.end == End::Loop);
-            }
-            if self.bus.preview == id && c.page > 0 {
-                self.page_request = Some((id, c.page - 1));
-            }
-        }
-    }
-    pub fn sheet_allowed(&self) -> bool {
-        !self.bus.locked()
-            && self.manual == 0.
-            && self.transition.is_none()
-            && self
-                .last_take
-                .is_none_or(|t| t.elapsed() >= crate::TAKE_GUARD)
-            && self.sheet.current().is_some()
-    }
-    pub fn cue_go(&mut self) {
-        if !self.sheet_allowed() {
-            if self.sheet.current().is_none() {
-                self.note = crate::text::mn_sheet_empty(self.prefs.lang).into();
-            }
-            return;
-        }
-        let Some(c) = self.sheet.current().cloned() else {
-            return;
-        };
-        let before = self.sheet.armed;
-        if let Some(id) = c.source {
-            if self.slides.as_ref().is_some_and(|h| h.capture.is_some()) {
-                self.note = crate::text::tr(
-                    "PPT 合成中，请手动切换或停止捕获后使用节目单",
-                    "Use manual TAKE or stop PPT capture before cue GO",
-                )
-                .into();
-                return;
-            }
-            if !self.available_input(id)
-                || self.src(id).kind == crate::Kind::Music
-                || self.slides.is_some()
-            {
-                self.note = crate::text::tr(
-                    "请检查画面输入或关闭 Office 直出",
-                    "Check video input or stop Office",
-                )
-                .into();
-                return;
-            }
-            if c.page > 0 && self.src(id).pages.as_ref().is_none_or(|p| p.count < c.page) {
-                self.note = crate::text::tr("起始页无效", "Invalid start page").into();
-                return;
-            }
-            if self.bus.preview != id || (c.page > 0 && self.decks[0].page + 1 != c.page) {
-                if self.decks[0].pending.is_none() {
-                    self.prepare_row();
-                }
-                self.note = crate::text::mn_armed(self.prefs.lang, &self.src(id).name);
-                return;
-            }
-            self.preview_start(c.end == End::Loop);
-            if !self.decks[0].ready()
-                || self.page_request.is_some()
-                || (self.src(id).length > 0. && self.decks[0].pos >= self.src(id).length)
-            {
-                self.note = crate::text::mn_not_ready(self.prefs.lang).into();
-                return;
-            }
-            let previous = self.bus.program;
-            if self.execute(crate::Fx::Cut, true) != crate::TakeResult::Executed {
-                return;
-            }
-            self.decks[1].repeat = c.end == End::Loop;
-            self.sheet.commit();
-            let next = self.sheet.current().filter(|_| before != self.sheet.armed);
-            let follow = next
-                .filter(|row| row.trigger == Trigger::FollowPrevious)
-                .and_then(|row| row.source)
-                .map(|id| (self.sheet.armed, id));
-            self.run = Some(Run {
-                end: c.end,
-                previous,
-                follow,
-            });
-            if c.end == End::Return && self.src(id).length > 0. {
-                self.cue(previous);
-            } else if next.is_some() {
-                self.prepare_row();
-            }
-        } else {
-            self.sheet.commit();
-            self.prepare_row();
-        }
-    }
-    pub fn finish_row(&mut self) {
-        if self.run.is_none() {
-            return;
-        }
-        if self.bus.locked()
-            || self.bus.still()
-            || self.manual > 0.
-            || self.dialog != crate::Dialog::None
-            || self.transition.is_some()
-            || self.controls.queued.is_some()
-        {
-            return;
-        }
-        let Some(run) = self.run.take() else {
-            return;
-        };
-        match run.end {
-            End::Stop => self.seek(1, 0., false),
-            End::Return if self.sheet_view => {
-                if self.bus.preview == run.previous && self.ready() {
-                    self.take(crate::Fx::Cut);
-                } else {
-                    self.note =
-                        crate::text::tr("返回画面未就绪", "Return source unavailable").into();
-                }
-            }
-            End::HoldLast
-                if self.sheet_view
-                    && run.follow == Some((self.sheet.armed, self.bus.preview))
-                    && self.sheet.current().is_some_and(|c| {
-                        c.source == Some(self.bus.preview) && c.trigger == Trigger::FollowPrevious
-                    })
-                    && self.decks[0].ready() =>
-            {
-                self.cue_go()
-            }
-            _ => {}
-        }
-    }
-}
 const BAR: f32 = 40.;
 
 /// One deferred edit, applied after the list borrow ends.
@@ -335,15 +201,17 @@ impl crate::Console {
                             Some(id)
                                 if self.sheet.live == Some(i)
                                     && armed
-                                    && id == self.bus.program
-                                    && id == self.bus.preview =>
+                                    && id == self.playout.bus.program
+                                    && id == self.playout.bus.preview =>
                             {
                                 (crate::text::tr("节目+预监", "PGM+PVW"), RED)
                             }
-                            Some(id) if self.sheet.live == Some(i) && id == self.bus.program => {
+                            Some(id)
+                                if self.sheet.live == Some(i) && id == self.playout.bus.program =>
+                            {
                                 (crate::text::tr("节目", "PGM"), RED)
                             }
-                            Some(id) if armed && id == self.bus.preview => {
+                            Some(id) if armed && id == self.playout.bus.preview => {
                                 (crate::text::tr("预监", "PVW"), GREEN)
                             }
                             _ => ("", RULE),
@@ -373,11 +241,11 @@ impl crate::Console {
                             if armed { WHITE } else { MID },
                         );
                         let title = match cue.source {
-                            Some(id) if !self.available_input(id) => {
+                            Some(id) if !self.catalog.is_online(id) => {
                                 crate::text::tr("离线 / 加载中", "Offline / loading").into()
                             }
                             Some(id) => {
-                                let s = self.src(id);
+                                let s = self.catalog.source(id);
                                 s.path
                                     .as_ref()
                                     .and_then(|p| p.file_name())
@@ -510,8 +378,8 @@ impl crate::Console {
                 }
                 Act::Go => self.cue_go(),
                 Act::Add => {
-                    let id = self.bus.preview;
-                    if self.src(id).camera || !self.available_input(id) {
+                    let id = self.playout.bus.preview;
+                    if self.catalog.online(id).is_none_or(|s| s.camera) {
                         self.note = crate::text::tr(
                             "请选择可用的文件或内置画面",
                             "Choose an available file or built-in visual",
@@ -558,7 +426,7 @@ mod tests {
         use eframe::egui::*;
         let ctx = Context::default();
         let mut app = crate::Console::new(&ctx);
-        let program = app.bus.program;
+        let program = app.playout.bus.program;
         app.add_title("Finale".into());
         app.sheet.cues = vec![Cue::default(); 1000];
         app.sheet.cues[999].source = Some(5);
@@ -603,8 +471,8 @@ mod tests {
                 );
             }
             assert_eq!(app.sheet.armed, 999);
-            assert_eq!(app.bus.preview, 5);
-            assert_eq!(app.bus.program, program);
+            assert_eq!(app.playout.bus.preview, 5);
+            assert_eq!(app.playout.bus.program, program);
             assert_eq!(app.dialog == crate::Dialog::Cue, click == 1);
         }
     }

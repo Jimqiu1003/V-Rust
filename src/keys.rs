@@ -1,4 +1,5 @@
 //! User-editable key bindings, persisted outside the project file.
+mod dispatch;
 use eframe::egui::{Context, Event, Key};
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, fs, path::PathBuf};

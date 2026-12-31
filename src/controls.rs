@@ -9,18 +9,41 @@ use std::{
 pub struct Controls {
     pub preview_out: bool,
     pub layers: [Option<Deck>; 4],
+    pub loading_layer: [Option<(usize, Instant)>; 4],
     pub solo: Option<usize>,
     pub gain: HashMap<usize, f32>,
     pub muted: HashSet<usize>,
     pub repeat: HashSet<usize>,
     pub resume: HashMap<usize, bool>,
-    pub positions: HashMap<usize, crate::resume::Position>,
+    pub positions: crate::resume::Positions,
     pub fit: HashMap<usize, crate::display::Fit>,
     pub queued: Option<(usize, Fx, Instant)>,
     pub selected: HashSet<usize>,
     pub draft: Option<(usize, String)>,
     pub focus: Option<usize>,
     pub inspector: Option<usize>,
+}
+impl Controls {
+    fn forget(&mut self, id: usize) {
+        for pending in &mut self.loading_layer {
+            if pending.is_some_and(|(n, _)| n == id) {
+                *pending = None;
+            }
+        }
+        self.selected.remove(&id);
+        if self.focus == Some(id) {
+            self.focus = self.selected.iter().min().copied();
+        }
+        if self.draft.as_ref().is_some_and(|(n, _)| *n == id) {
+            self.draft = None;
+        }
+        self.fit.remove(&id);
+        self.resume.remove(&id);
+        self.positions.remove(&id);
+        self.muted.remove(&id);
+        self.gain.remove(&id);
+        self.repeat.remove(&id);
+    }
 }
 #[derive(Clone, Copy)]
 pub enum Action {
@@ -37,7 +60,7 @@ pub enum Action {
 }
 impl Console {
     pub fn inspect(&mut self, ui: &mut Ui, r: Rect) {
-        let id = self.controls.focus.unwrap_or(self.bus.preview);
+        let id = self.controls.focus.unwrap_or(self.playout.bus.preview);
         fill(ui, r, 0, PANEL);
         ui.scope_builder(
             UiBuilder::new()
@@ -54,7 +77,7 @@ impl Console {
                             crate::text::ctl_inspector(self.prefs.lang),
                             BLUE,
                         );
-                        let Some(s) = self.sources.iter().find(|s| s.id == id) else {
+                        let Some(s) = self.catalog.get(id) else {
                             ui.weak(crate::text::tr("选择素材以查看属性", "Select an input"));
                             return;
                         };
@@ -90,8 +113,8 @@ impl Console {
         );
     }
     pub fn properties(&mut self, ui: &mut Ui, id: usize) {
-        let s = self.src(id);
-        if self.bus.program == id {
+        let s = self.catalog.source(id);
+        if self.playout.bus.program == id {
             ui.colored_label(RED, crate::text::ctl_pgm_warning(self.prefs.lang));
         }
         if let Some(p) = &s.pages {
@@ -104,98 +127,102 @@ impl Console {
                 crate::text::tr("节目原声 → 主输出", "Program → Master")
             });
         }
-        ui.add_enabled_ui(!self.bus.locked() && self.manual == 0., |ui| {
-            self.input_resume_ui(ui, id);
-            let s = self.src(id);
-            let (music, audio, loopable) = (s.kind == crate::Kind::Music, s.audio, s.length > 0.);
-            if !s.caption.is_empty() {
-                let original = s.caption.clone();
-                if self
-                    .controls
-                    .draft
-                    .as_ref()
-                    .is_none_or(|(edit, _)| *edit != id)
-                {
-                    self.controls.draft = Some((id, original.clone()));
-                }
-                if let Some((_, text)) = &mut self.controls.draft {
-                    ui.add(TextEdit::singleline(text).char_limit(48));
-                    let live = self.bus.program == id
-                        || self.controls.layers.iter().flatten().any(|d| d.id == id);
-                    if ui
-                        .add_enabled(
-                            !text.trim().is_empty() && *text != original,
-                            Button::new(if live {
-                                crate::text::tr("更新播出字幕", "Update on air")
-                            } else {
-                                crate::text::tr("应用字幕", "Apply title")
-                            }),
-                        )
-                        .clicked()
-                        && let Some(src) = self.sources.iter_mut().find(|s| s.id == id)
+        ui.add_enabled_ui(
+            !self.playout.bus.locked() && self.playout.manual == 0.,
+            |ui| {
+                self.input_resume_ui(ui, id);
+                let s = self.catalog.source(id);
+                let (music, audio, loopable) =
+                    (s.kind == crate::Kind::Music, s.audio, s.length > 0.);
+                if !s.caption.is_empty() {
+                    let original = s.caption.clone();
+                    if self
+                        .controls
+                        .draft
+                        .as_ref()
+                        .is_none_or(|(edit, _)| *edit != id)
                     {
-                        src.name = text.clone();
-                        src.caption = text.clone();
+                        self.controls.draft = Some((id, original.clone()));
                     }
-                }
-            }
-            if !music {
-                ui.separator();
-                section(ui, crate::text::ctl_fit(self.prefs.lang));
-                let mut mode = self
-                    .controls
-                    .fit
-                    .get(&id)
-                    .copied()
-                    .unwrap_or(self.studio.fit);
-                ui.horizontal_wrapped(|ui| {
-                    for (value, name, _) in crate::display::fits(self.prefs.lang) {
-                        if ui.selectable_value(&mut mode, value, name).clicked() {
-                            self.controls.fit.insert(id, mode);
-                            for d in self.decks[..2]
-                                .iter_mut()
-                                .chain(self.controls.layers.iter_mut().flatten())
-                                .filter(|d| d.id == id)
-                            {
-                                d.fit = mode;
-                            }
+                    if let Some((_, text)) = &mut self.controls.draft {
+                        ui.add(TextEdit::singleline(text).char_limit(48));
+                        let live = self.playout.bus.program == id
+                            || self.controls.layers.iter().flatten().any(|d| d.id == id);
+                        if ui
+                            .add_enabled(
+                                !text.trim().is_empty() && *text != original,
+                                Button::new(if live {
+                                    crate::text::tr("更新播出字幕", "Update on air")
+                                } else {
+                                    crate::text::tr("应用字幕", "Apply title")
+                                }),
+                            )
+                            .clicked()
+                            && let Some(src) = self.catalog.get_mut(id)
+                        {
+                            src.name = text.clone();
+                            src.caption = text.clone();
                         }
                     }
-                });
-                ui.small(crate::text::ctl_fit_note(self.prefs.lang));
-            }
-            if audio {
-                let mut value = self.controls.gain.get(&id).copied().unwrap_or(1.);
-                ui.separator();
-                section(ui, crate::text::ctl_volume(self.prefs.lang));
-                if ui
-                    .add(Slider::new(&mut value, 0.0..=1.0).fixed_decimals(2))
-                    .changed()
-                {
-                    self.controls.gain.insert(id, value);
                 }
-            }
-            if audio
-                && ui
-                    .checkbox(
-                        &mut !self.controls.muted.contains(&id),
-                        crate::text::ctl_audio_on(self.prefs.lang),
-                    )
-                    .changed()
-            {
-                self.input_action(id, crate::controls::Action::Audio);
-            }
-            if loopable
-                && ui
-                    .checkbox(
-                        &mut self.controls.repeat.contains(&id),
-                        crate::text::ctl_loop(self.prefs.lang),
-                    )
-                    .changed()
-            {
-                self.input_action(id, crate::controls::Action::Looping);
-            }
-        });
+                if !music {
+                    ui.separator();
+                    section(ui, crate::text::ctl_fit(self.prefs.lang));
+                    let mut mode = self
+                        .controls
+                        .fit
+                        .get(&id)
+                        .copied()
+                        .unwrap_or(self.studio.fit);
+                    ui.horizontal_wrapped(|ui| {
+                        for (value, name, _) in crate::display::fits(self.prefs.lang) {
+                            if ui.selectable_value(&mut mode, value, name).clicked() {
+                                self.controls.fit.insert(id, mode);
+                                for d in self.playout.decks[..2]
+                                    .iter_mut()
+                                    .chain(self.controls.layers.iter_mut().flatten())
+                                    .filter(|d| d.id == id)
+                                {
+                                    d.fit = mode;
+                                }
+                            }
+                        }
+                    });
+                    ui.small(crate::text::ctl_fit_note(self.prefs.lang));
+                }
+                if audio {
+                    let mut value = self.controls.gain.get(&id).copied().unwrap_or(1.);
+                    ui.separator();
+                    section(ui, crate::text::ctl_volume(self.prefs.lang));
+                    if ui
+                        .add(Slider::new(&mut value, 0.0..=1.0).fixed_decimals(2))
+                        .changed()
+                    {
+                        self.controls.gain.insert(id, value);
+                    }
+                }
+                if audio
+                    && ui
+                        .checkbox(
+                            &mut !self.controls.muted.contains(&id),
+                            crate::text::ctl_audio_on(self.prefs.lang),
+                        )
+                        .changed()
+                {
+                    self.input_action(id, crate::controls::Action::Audio);
+                }
+                if loopable
+                    && ui
+                        .checkbox(
+                            &mut self.controls.repeat.contains(&id),
+                            crate::text::ctl_loop(self.prefs.lang),
+                        )
+                        .changed()
+                {
+                    self.input_action(id, crate::controls::Action::Looping);
+                }
+            },
+        );
     }
     pub fn remove_selection(&mut self) {
         let chosen = self.controls.selected.clone();
@@ -236,25 +263,31 @@ impl Console {
             ));
         }
         use crate::text::tr;
-        if self.bus.locked() || self.manual > 0. || self.transition.is_some() {
+        if self.playout.bus.locked()
+            || self.playout.manual > 0.
+            || self.playout.transition.is_some()
+        {
             return Some(tr(
                 "应急或转场中，暂不能移除",
                 "Emergency or transition active",
             ));
         }
-        if (self.bus.program == id || self.decks[1].id == id)
+        if (self.playout.bus.program == id || self.playout.decks[1].id == id)
             && id != 0
-            && (id >= 5 || self.output || self.studio.session.is_some() || self.bus.still())
+            && (id >= 5
+                || self.audience.active()
+                || self.studio.session.is_some()
+                || self.playout.bus.still())
         {
             return Some(tr(
                 "正在播出，请先切换节目",
                 "On program. Take another input first",
             ));
         }
-        if self.output && self.controls.preview_out && self.bus.preview == id {
+        if self.audience.active() && self.controls.preview_out && self.playout.bus.preview == id {
             return Some(tr("正在外部输出预监，请先切离", "Preview is on the output"));
         }
-        if self.decks[2].id == id && self.decks[2].playing {
+        if self.playout.decks[2].id == id && self.playout.decks[2].playing {
             return Some(tr("请先暂停背景音乐", "Pause BGM first"));
         }
         if self.sheet.cues.iter().any(|c| c.source == Some(id)) {
@@ -267,19 +300,20 @@ impl Console {
             return Some(tr("请先关闭该画中画", "Disable this overlay first"));
         }
         if self.controls.queued.is_some_and(|(n, _, _)| n == id)
-            || self.page_request.is_some_and(|(n, _)| n == id)
             || self
-                .run
-                .as_ref()
-                .is_some_and(|r| r.end == crate::cue::End::Return && r.previous == id)
+                .playout
+                .page_request
+                .is_some_and(|request| request.id == id)
+            || self.sheet.needs_return_input(id)
         {
             return Some(tr(
                 "待执行命令正在使用该输入",
                 "Input needed by a pending action",
             ));
         }
-        if self.jobs.pending.contains_key(&id)
-            || self.slides_for == Some(id)
+        if self.catalog.get(id).is_none()
+            || self.jobs.pending.contains_key(&id)
+            || self.office.source == Some(id)
             || self.controls.inspector == Some(id)
             || self.controls.solo == Some(id)
         {
@@ -294,44 +328,20 @@ impl Console {
         self.remove_block(id).is_none()
     }
     fn remove_input(&mut self, id: usize) {
-        self.hall = self.hall.remap(|n| (n != id).then_some(n));
-        self.hall_draft = self.hall_draft.map(|d| d.remap(|n| (n != id).then_some(n)));
+        // Validate references against the original layout. On rejection the
+        // operator must be able to restore the previous program unchanged.
         if let Some(why) = self.remove_block(id) {
             self.note = why.into();
             return;
         }
-        if self.bus.program == id || self.decks[1].id == id {
-            self.bus.program = 0;
-            self.decks[1] = Deck::cue(self.src(0), 0., false, false);
-        }
-        if self.bus.preview == id || self.decks[0].id == id {
-            self.page_request = None;
-            self.decks[0] = Deck::cue(self.src(0), 0., false, false);
-            self.bus.preview = 0;
-        }
-        if self.pending_music == Some(id) {
-            self.pending_music = None;
-        }
-        if self.decks[2].id == id {
+        self.hall = self.hall.remap(|n| (n != id).then_some(n));
+        self.hall_draft = self.hall_draft.map(|d| d.remap(|n| (n != id).then_some(n)));
+        if self.playout.detach_input(id, self.catalog.black()) {
             self.audio.route(1, None);
-            self.decks[2] = Deck::default();
         }
-        self.jobs.offline.remove(&id);
-        self.controls.selected.remove(&id);
-        if self.controls.focus == Some(id) {
-            self.controls.focus = self.controls.selected.iter().min().copied();
-        }
-        if self.controls.draft.as_ref().is_some_and(|(n, _)| *n == id) {
-            self.controls.draft = None;
-        }
-        self.sources.retain(|s| s.id != id);
-        self.order.retain(|&i| i != id);
-        self.controls.fit.remove(&id);
-        self.controls.resume.remove(&id);
-        self.controls.positions.remove(&id);
-        self.controls.muted.remove(&id);
-        self.controls.gain.remove(&id);
-        self.controls.repeat.remove(&id);
+        self.controls.forget(id);
+        self.catalog.remove(id);
+        self.project.mark_edited();
         self.note = crate::text::tr(
             "已从工程移除，原文件保留",
             "Removed from project. File kept",
@@ -343,16 +353,17 @@ impl Console {
             self.remove_input(id);
             return;
         }
-        if !self.available_input(id) {
+        if !self.catalog.is_online(id) {
             self.note = crate::text::tr("请右键重新定位", "Right-click to relink").into();
             return;
         }
-        let music = self.src(id).kind == Kind::Music;
-        if self.bus.locked() || self.manual > 0. {
+        let music = self.catalog.source(id).kind == Kind::Music;
+        if self.playout.bus.locked() || self.playout.manual > 0. {
             return;
         }
         if matches!(a, Action::Take(_))
             && self
+                .playout
                 .last_take
                 .is_some_and(|t| t.elapsed() < Duration::from_millis(180))
         {
@@ -361,7 +372,7 @@ impl Console {
         self.controls.queued = None;
         match a {
             Action::Append => {
-                if !music && !self.src(id).camera {
+                if !music && !self.catalog.source(id).camera {
                     self.sheet.push(crate::cue::Cue {
                         source: Some(id),
                         ..Default::default()
@@ -371,8 +382,12 @@ impl Console {
             }
             Action::Page(_) => {}
             Action::Remove => unreachable!(),
-            Action::Take(fx) if !music && self.transition.is_none() && self.bus.program != id => {
-                if self.bus.preview != id {
+            Action::Take(fx)
+                if !music
+                    && self.playout.transition.is_none()
+                    && self.playout.bus.program != id =>
+            {
+                if self.playout.bus.preview != id {
                     self.cue(id);
                 }
                 if matches!(self.dialog, crate::Dialog::Html(_)) {
@@ -388,15 +403,15 @@ impl Console {
             }
             Action::Take(_) => {}
             Action::Play if music => {
-                self.pending_music = None;
-                if self.decks[2].id != id {
+                self.playout.pending_music = None;
+                if self.playout.decks[2].id != id {
                     self.load_music(id);
                 }
                 self.toggle(2);
             }
             Action::Play => {
-                let index = usize::from(self.bus.program == id);
-                if index == 0 && self.bus.preview != id {
+                let index = usize::from(self.playout.bus.program == id);
+                if index == 0 && self.playout.bus.preview != id {
                     self.cue(id);
                 }
                 self.toggle(index);
@@ -408,6 +423,7 @@ impl Console {
             }
             Action::Looping => {
                 let on = !self
+                    .playout
                     .decks
                     .iter()
                     .rev()
@@ -418,6 +434,7 @@ impl Console {
                     self.controls.repeat.insert(id);
                 }
                 for d in self
+                    .playout
                     .decks
                     .iter_mut()
                     .chain(self.controls.layers.iter_mut().flatten())
@@ -430,7 +447,7 @@ impl Console {
                 if self.controls.solo == Some(id) {
                     self.controls.solo = None;
                 } else {
-                    if self.bus.program != id && self.bus.preview != id {
+                    if self.playout.bus.program != id && self.playout.bus.preview != id {
                         self.cue(id);
                     }
                     self.controls.solo = Some(id);
@@ -441,31 +458,61 @@ impl Console {
                 self.dialog = Dialog::Input;
             }
             Action::Overlay(n) => {
+                if self.controls.loading_layer[n]
+                    .take()
+                    .is_some_and(|(pending, _)| pending == id)
+                {
+                    return;
+                }
                 if self.controls.layers[n].as_ref().is_some_and(|d| d.id == id) {
                     self.controls.layers[n] = None;
                     return;
                 }
-                let mut deck = Deck::cue(self.src(id), 0., true, false);
-                if let Some(d) = self.decks[..2].iter().find(|d| d.id == id)
-                    && self.src(id).pages.is_some()
-                {
-                    deck.frame = d.frame.clone();
-                    deck.page = d.page;
-                    deck.step = d.step;
-                    deck.size = d.size;
+                if self.catalog.needs_picture(id) {
+                    // Keep the old layer until the replacement is ready.
+                    self.controls.loading_layer[n] = Some((id, Instant::now()));
+                    self.note = crate::text::ctl_wait_frame(self.prefs.lang).into();
+                    return;
                 }
-                deck.repeat = self.controls.repeat.contains(&id);
-                deck.fit = self.controls.fit.get(&id).copied().unwrap_or_default();
-                self.controls.layers[n] = Some(deck);
+                self.install_layer(id, n);
             }
         }
     }
+    fn install_layer(&mut self, id: usize, n: usize) {
+        let mut deck = Deck::cue(self.catalog.source(id), 0., true, false);
+        if let Some(d) = self.playout.decks[..2].iter().find(|d| d.id == id)
+            && self.catalog.source(id).pages.is_some()
+        {
+            deck.frame = d.frame.clone();
+            deck.page = d.page;
+            deck.step = d.step;
+            deck.size = d.size;
+        }
+        deck.repeat = self.controls.repeat.contains(&id);
+        deck.fit = self.controls.fit.get(&id).copied().unwrap_or_default();
+        self.controls.layers[n] = Some(deck);
+    }
     pub fn poll_controls(&mut self, ctx: &Context) {
-        if let Some((id, fx, start)) = self.controls.queued {
-            if self.bus.locked()
-                || self.bus.preview != id
+        for (n, pending) in self.controls.loading_layer.into_iter().enumerate() {
+            let Some((id, start)) = pending else { continue };
+            if self.playout.bus.locked()
+                || self.playout.manual > 0.
                 || self.dialog != Dialog::None
-                || self.decks[0].error
+                || !self.catalog.is_online(id)
+                || start.elapsed() > Duration::from_secs(5)
+                || ctx.input(|i| i.key_pressed(Key::Escape))
+            {
+                self.controls.loading_layer[n] = None;
+            } else if !self.catalog.needs_picture(id) {
+                self.controls.loading_layer[n] = None;
+                self.install_layer(id, n);
+            }
+        }
+        if let Some((id, fx, start)) = self.controls.queued {
+            if self.playout.bus.locked()
+                || self.playout.bus.preview != id
+                || self.dialog != Dialog::None
+                || self.playout.decks[0].error
                 || start.elapsed() > Duration::from_secs(5)
                 || ctx.input(|i| i.key_pressed(Key::Escape))
             {
@@ -480,7 +527,7 @@ impl Console {
                 continue;
             };
             let id = d.id;
-            let len = self.src(id).length;
+            let len = self.catalog.source(id).length;
             let d = self.controls.layers[i].as_mut().unwrap();
             match d.tick(ctx, len) {
                 Tick::Failed => {
@@ -489,7 +536,7 @@ impl Console {
                 }
                 Tick::Loop => {
                     let fit = d.fit;
-                    let mut next = Deck::cue(self.src(id), 0., true, false);
+                    let mut next = Deck::cue(self.catalog.source(id), 0., true, false);
                     next.repeat = true;
                     next.fit = fit;
                     self.controls.layers[i] = Some(next);
@@ -514,41 +561,47 @@ impl Console {
                     p,
                     Rect::from_min_size(origin, size),
                     tex,
-                    &self.src(d.id).caption,
+                    &self.catalog.source(d.id).caption,
                     1.,
                     self.studio.relative(d.size) * (1. / 0.3),
                 );
             }
         }
     }
-    pub fn solo_window(&mut self, ctx: &Context) {
-        let Some(id) = self.controls.solo else { return };
-        let Some(d) = self.decks[..2].iter().rev().find(|d| d.id == id) else {
+    /// Returns true if the monitor requested an emergency on this pass.
+    pub fn solo_window(&mut self, ctx: &Context) -> bool {
+        let Some(id) = self.controls.solo else {
+            return false;
+        };
+        let Some(d) = self.playout.decks[..2].iter().rev().find(|d| d.id == id) else {
             self.controls.solo = None;
-            return;
+            return false;
         };
         let mut close = false;
+        let mut emergency = false;
         ctx.show_viewport_immediate(
             ViewportId::from_hash_of("input-monitor"),
             ViewportBuilder::default()
                 .with_inner_size([640., 360.])
                 .with_title(crate::text::ctl_monitor(
                     self.prefs.lang,
-                    &self.src(id).name,
+                    &self.catalog.source(id).name,
                 )),
             |out, _| {
+                emergency |= self.emergency_requested(out);
                 close = out.input(|i| i.viewport().close_requested() || i.key_pressed(Key::Escape));
                 CentralPanel::default()
                     .frame(Frame::NONE.fill(BLACK))
                     .show(out, |ui| {
-                        if !self.bus.locked()
+                        if !emergency
+                            && !self.playout.bus.locked()
                             && let Some(tex) = d.picture()
                         {
                             d.fit.paint(
                                 ui.painter(),
                                 ui.max_rect(),
                                 tex,
-                                &self.src(id).caption,
+                                &self.catalog.source(id).caption,
                                 1.,
                                 self.studio.relative(d.size),
                             );
@@ -556,9 +609,14 @@ impl Console {
                     });
             },
         );
+        if emergency {
+            self.emergency();
+            ctx.request_repaint_of(ViewportId::ROOT);
+        }
         if close {
             self.controls.solo = None;
         }
+        emergency
     }
     // Measure both play states once per grid so pausing never moves adjacent keys.
     pub fn minimum_tile_width(&self, ui: &Ui) -> f32 {
@@ -581,7 +639,7 @@ impl Console {
     pub fn input_keys(&self, ui: &mut Ui, s: &Source, r: Rect) -> Option<Action> {
         let mut result = None;
         let music = s.kind == Kind::Music;
-        let deck = self.decks.iter().rev().find(|d| d.id == s.id);
+        let deck = self.playout.decks.iter().rev().find(|d| d.id == s.id);
         let playing = deck.is_some_and(|d| d.playing);
         let looped = deck.map_or_else(|| self.controls.repeat.contains(&s.id), |d| d.repeat);
         let sound = !self.controls.muted.contains(&s.id);
@@ -595,7 +653,7 @@ impl Console {
                        enabled: bool,
                        active: bool| {
             let b = b.shrink(0.5);
-            let enabled = enabled && !self.bus.locked() && self.manual == 0.;
+            let enabled = enabled && !self.playout.bus.locked() && self.playout.manual == 0.;
             let resp = hit(ui, b, Sense::click()).on_hover_text(tip);
             let t = ui.ctx().animate_bool_with_time(
                 resp.id.with("input"),
@@ -627,15 +685,15 @@ impl Console {
 
         let u = w / 7.;
         let take = !music
-            && self.available_input(s.id)
-            && self.bus.program != s.id
-            && self.transition.is_none()
-            && self.last_take.is_none();
+            && self.catalog.is_online(s.id)
+            && self.playout.bus.program != s.id
+            && self.playout.transition.is_none()
+            && self.playout.last_take.is_none();
         let b = |i: f32, len: f32| rect(x + u * i, y, u * len, 24.);
         use crate::text::tr;
         let lang = self.prefs.lang;
         let timed = s.length > 0. && s.pages.is_none();
-        let online = self.available_input(s.id);
+        let online = self.catalog.is_online(s.id);
         key(
             ui,
             b(0., 1.35),

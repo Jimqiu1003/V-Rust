@@ -1,267 +1,6 @@
-//! Secondary output window and modal prompts.
+//! Modal prompts and dialogs.
 use crate::{Console, Dialog, widgets::*};
 use eframe::egui::*;
-impl Console {
-    /// Arm a fresh output session. A deliberate open/move must never show the
-    /// identify card: only a later, unexpected monitor change does.
-    pub fn arm_output(&mut self) {
-        self.out_device = None;
-        self.identify = false;
-        self.armed = true;
-        self.monitor_settle = Some(std::time::Instant::now());
-    }
-
-    pub fn open_display(&mut self, requested: Option<crate::display::Screen>) -> bool {
-        let list = crate::display::scan_screens();
-        let control = stage_window::control(self.control_hwnd);
-        let target = requested.or_else(|| crate::display::preferred_screen(&list, control));
-        self.studio.screens = list;
-        let Some(target) =
-            target.filter(|s| self.studio.screens.contains(s) && s.external(control))
-        else {
-            self.note = crate::text::out_missing(self.prefs.lang).into();
-            return false;
-        };
-        self.arm_output();
-        self.output_target = Some(target);
-        self.output = true;
-        self.full = true;
-        true
-    }
-
-    pub fn close_output(&mut self) {
-        stage_window::hide();
-        self.output_target = None;
-        if let Some(session) = &mut self.studio.session {
-            session.finish();
-        }
-        self.output = false;
-        self.full = false;
-        self.out_device = None;
-        self.monitor_settle = None;
-        self.identify = false;
-        self.armed = true;
-    }
-
-    /// Handle monitor_size reports from the output window. A short settle
-    /// window absorbs the move/fullscreen transition; a real replacement after
-    /// that still disarms and shows the identify card.
-    pub fn observe_output_monitor(&mut self, key: (f32, f32), now: std::time::Instant) {
-        if self
-            .monitor_settle
-            .is_some_and(|t| now.saturating_duration_since(t) < std::time::Duration::from_secs(2))
-        {
-            self.out_device = Some(key);
-            return;
-        }
-        self.monitor_settle = None;
-        match self.out_device {
-            None => self.out_device = Some(key),
-            Some(old) if old != key => {
-                self.out_device = Some(key);
-                self.armed = false;
-                self.identify = true;
-                self.note = crate::text::out_changed(self.prefs.lang).into();
-            }
-            _ => {}
-        }
-    }
-
-    pub fn stage(&mut self, ctx: &Context) {
-        let target = self.output_target.filter(|_| self.output);
-        if self.output && target.is_none() {
-            self.close_output();
-            self.note = crate::text::out_missing(self.prefs.lang).into();
-            return;
-        }
-        // The playback benchmark must composite the same full-size clean
-        // picture as recording, even when the monitor window is minimized.
-        // This only uses the native offscreen surface, never an audience HWND.
-        let measure_program = crate::engine::active()
-            && self.bench_run.as_ref().is_some_and(|run| {
-                run.cfg.playback_only
-                    && matches!(
-                        run.phase,
-                        crate::benchmark::BenchPhase::Running { .. }
-                            | crate::benchmark::BenchPhase::Finishing { .. }
-                    )
-            });
-        if !self.output && self.studio.session.is_none() && !measure_program {
-            self.studio.stage_pixels = Vec2::ZERO;
-            return;
-        }
-        // Invisible until the native guard has verified both the physical
-        // destination and the console. Recording alone never opens a display.
-        let title = format!(
-            "{} [{}-{}]",
-            crate::text::out_title(self.prefs.lang),
-            std::process::id(),
-            target.is_some()
-        );
-        let size = target.map_or([1920., 1080.], |s| [s.width() as f32, s.height() as f32]);
-        let ppp = ctx.pixels_per_point();
-        ctx.show_viewport_immediate(
-            ViewportId::from_hash_of(if target.is_some() {
-                "program"
-            } else {
-                "record-only"
-            }),
-            ViewportBuilder::default()
-                .with_title(&title)
-                .with_visible(false)
-                .with_active(false)
-                .with_taskbar(false)
-                .with_decorations(false)
-                .with_minimize_button(false)
-                .with_inner_size([size[0] / ppp, size[1] / ppp]),
-            |out, _| {
-                if out.input(|i| i.viewport().close_requested()) {
-                    if self.studio.session.is_some() {
-                        out.send_viewport_cmd(ViewportCommand::CancelClose);
-                        self.dialog = Dialog::Settings;
-                        self.studio.tab = 2;
-                    } else {
-                        self.close_output();
-                    }
-                }
-                if out.input(|i| i.key_pressed(Key::F12))
-                    || self.keys.matches(crate::keys::Action::Emergency, out)
-                {
-                    self.emergency();
-                    ctx.request_repaint_of(ViewportId::ROOT);
-                }
-                if !self.bus.locked()
-                    && self.dialog == Dialog::None
-                    && let Some(forward) = out.input(|i| {
-                        if i.key_pressed(Key::PageDown) {
-                            Some(true)
-                        } else if i.key_pressed(Key::PageUp) {
-                            Some(false)
-                        } else {
-                            None
-                        }
-                    })
-                {
-                    let index = usize::from(!self.controls.preview_out);
-                    if forward {
-                        self.step_forward(index, out)
-                    } else {
-                        self.step_back(index, out)
-                    }
-                    ctx.request_repaint_of(ViewportId::ROOT);
-                }
-                if self.studio.session.is_none() && out.input(|i| i.key_pressed(Key::Escape)) {
-                    self.full = false;
-                }
-                CentralPanel::default()
-                    .frame(Frame::NONE.fill(BLACK))
-                    .show(out, |ui| {
-                        let r = ui.max_rect();
-                        self.studio.stage = r.size();
-                        self.studio.stage_pixels = r.size() * out.pixels_per_point();
-                        // A changed monitor footprint after an intentional
-                        // open/move settles still demands confirmation.
-                        if target.is_some()
-                            && let Some(size) = out.input(|i| i.viewport().monitor_size)
-                        {
-                            self.observe_output_monitor(
-                                (size.x, size.y),
-                                std::time::Instant::now(),
-                            );
-                        }
-                        if self.bus.dark() {
-                            ui.painter().rect_filled(r, 0, BLACK);
-                        } else if self.identify {
-                            ui.painter().rect_filled(r, 0, BLACK);
-                            let w = r.width();
-                            let h = r.height();
-                            center(
-                                ui,
-                                r.shrink2(vec2(0., 90.)),
-                                if self.controls.preview_out {
-                                    crate::text::out_identify_pvw(self.prefs.lang)
-                                } else {
-                                    crate::text::out_identify_pgm(self.prefs.lang)
-                                },
-                                46.,
-                                WHITE,
-                            );
-                            center(
-                                ui,
-                                r,
-                                format!(
-                                    "{:.0} × {:.0}",
-                                    w * out.pixels_per_point(),
-                                    h * out.pixels_per_point()
-                                ),
-                                26.,
-                                DIM,
-                            );
-                            center(
-                                ui,
-                                r.shrink2(vec2(0., -90.)),
-                                crate::text::out_identify_ask(self.prefs.lang),
-                                22.,
-                                GREEN,
-                            );
-                            ui.painter().rect_stroke(
-                                r.shrink(24.),
-                                0,
-                                Stroke::new(4_f32, GREEN),
-                                StrokeKind::Inside,
-                            );
-                        } else if !self.armed && !self.controls.preview_out {
-                            ui.painter().rect_filled(r, 0, BLACK);
-                            center(ui, r, crate::text::out_unarmed(self.prefs.lang), 28., RED);
-                        } else if self.controls.preview_out {
-                            if !self.bus.dark()
-                                && let Some(tex) = self.decks[0].picture()
-                            {
-                                let d = &self.decks[0];
-                                d.fit.paint(
-                                    ui.painter(),
-                                    self.studio.canvas(r),
-                                    tex,
-                                    &self.src(d.id).caption,
-                                    1.,
-                                    self.studio.relative(d.size),
-                                );
-                            }
-                        } else {
-                            self.program(ui.painter(), r);
-                        }
-                        if out.input(|i| i.key_pressed(Key::Enter))
-                            && self.identify
-                            && !self.bus.dark()
-                        {
-                            self.identify = false;
-                            self.armed = true;
-                            self.note = crate::text::out_armed(self.prefs.lang).into();
-                        }
-                        self.capture_stage(ui);
-                        if self.studio.session.is_none()
-                            && hit(ui, r, Sense::click()).double_clicked()
-                        {
-                            self.full = !self.full;
-                        }
-                        if self.full {
-                            out.set_cursor_icon(CursorIcon::None);
-                        }
-                    });
-            },
-        );
-        // The native host verifies and presents only after the program draw
-        // has succeeded. Glow renders synchronously inside the call above.
-        if !crate::engine::active()
-            && let Some(screen) = target
-            && self.output
-            && !stage_window::present(&title, self.control_hwnd, screen, self.full)
-        {
-            self.close_output();
-            self.note = crate::text::out_missing(self.prefs.lang).into();
-        }
-    }
-}
 
 impl Console {
     fn keyboard_help(&mut self, ui: &mut Ui) {
@@ -401,9 +140,7 @@ impl Console {
                     if d == Dialog::Cue {
                         panel_title(ui, Icon::List, tr("编辑节目", "Edit cue"), BLUE);
                         if let Some(row) = self.sheet.current().cloned() {
-                            let src = row
-                                .source
-                                .and_then(|id| self.sources.iter().find(|s| s.id == id));
+                            let src = row.source.and_then(|id| self.catalog.get(id));
                             let pages = src.and_then(|s| s.pages.as_ref().map(|p| p.count));
                             let timed = src.is_some_and(|s| s.length > 0.);
                             if let Some(s) = src {
@@ -471,19 +208,19 @@ impl Console {
                             if self.jobs.checking {
                                 ui.label(tr("正在核对文件路径…", "Checking media paths…"));
                             }
-                            if let Some(t) = self.office_label() {
+                            if let Some(t) = self.office.label() {
                                 ui.colored_label(WARN, t);
                             }
-                            if self.bus.silent() {
+                            if self.playout.bus.silent() {
                                 ui.colored_label(WARN, tr("主输出静音", "Master muted"));
                             }
-                            if self.bus.dark() {
+                            if self.playout.bus.dark() {
                                 ui.colored_label(WARN, tr("黑场", "Blackout"));
                             }
                             ui.label(format!(
                                 "{} {}   ·   {} {}",
                                 tr("输入", "Inputs"),
-                                self.sources.len(),
+                                self.catalog.loaded().len(),
                                 tr("加载中", "Loading"),
                                 self.jobs.busy
                             ));
@@ -492,9 +229,13 @@ impl Console {
                         ScrollArea::vertical()
                             .max_height((ctx.screen_rect().height() - 328.).clamp(68., 260.))
                             .show(ui, |ui| {
-                                for s in &self.sources {
-                                    if self.jobs.offline.contains(&s.id)
-                                        || self.decks.iter().any(|d| d.id == s.id && d.error)
+                                for s in self.catalog.loaded() {
+                                    if s.offline
+                                        || self
+                                            .playout
+                                            .decks
+                                            .iter()
+                                            .any(|d| d.id == s.id && d.error)
                                     {
                                         ui.colored_label(
                                             RED,
@@ -508,10 +249,11 @@ impl Console {
                                 }
                                 for (i, c) in self.sheet.cues.iter().enumerate() {
                                     if let Some(id) = c.source
-                                        && (!self.available_input(id)
+                                        && (!self.catalog.is_online(id)
                                             || c.page > 0
                                                 && self
-                                                    .src(id)
+                                                    .catalog
+                                                    .source(id)
                                                     .pages
                                                     .as_ref()
                                                     .is_none_or(|p| c.page > p.count))
@@ -555,7 +297,7 @@ impl Console {
                 .frame(Frame::window(&ctx.style()).fill(PANEL).inner_margin(14))
                 .show(ctx, |ui| {
                     ui.set_width(462.);
-                    let s = self.src(id);
+                    let s = self.catalog.source(id);
                     panel_title(
                         ui,
                         Icon::Sliders,
@@ -625,7 +367,7 @@ Dialog::Errors=>(526.,Icon::Alert,WARN),
                 Dialog::New => crate::text::dlg_new_body(lang),
                 Dialog::Open => crate::text::dlg_open_body(lang),
                 Dialog::Exit => crate::text::dlg_exit_body(lang),
-                Dialog::Restore if self.office_alarm=>crate::text::tr("确认已手动检查并关闭 Office 直出，解除应急？","Verify Office is closed before releasing panic."),Dialog::Restore => crate::text::dlg_restore_body(lang),
+                Dialog::Restore if self.office.alarm=>crate::text::tr("确认已手动检查并关闭 Office 直出，解除应急？","Verify Office is closed before releasing panic."),Dialog::Restore => crate::text::dlg_restore_body(lang),
                 Dialog::Mute => crate::text::dlg_mute_body(lang),
                 Dialog::Black => crate::text::dlg_black_body(lang),
                 Dialog::Title => crate::text::dlg_add_title(lang),
@@ -642,8 +384,8 @@ Dialog::Errors=>(526.,Icon::Alert,WARN),
             panel_title(ui,icon,header,accent);
             if header!=body {surface().show(ui,|ui|{ui.set_min_width(ui.available_width());ui.label(body);});}
             ui.add_space(4.);
-            if let Dialog::Html(id)=d && id==self.decks[0].id {
-                if let Some(path)=&self.src(id).path{ui.add(Label::new(RichText::new(path.display().to_string()).small()).truncate()).on_hover_text(path.display().to_string());}
+            if let Dialog::Html(id)=d && id==self.playout.decks[0].id {
+                if let Some(path)=&self.catalog.source(id).path{ui.add(Label::new(RichText::new(path.display().to_string()).small()).truncate()).on_hover_text(path.display().to_string());}
                 ui.label(crate::text::tr("动态放映会运行本地脚本和配套资源，网页静音。请只信任来源可靠的课件。本次工程中再次选择该素材会沿用此选择。","Live playback runs local scripts and assets with audio muted. Only enable trusted decks. This choice lasts for the current project session."));
             }
         match d {
@@ -671,7 +413,7 @@ Dialog::Errors=>(526.,Icon::Alert,WARN),
             Dialog::OfficeCapture => Some(tr("开始捕获","Start capture")),
             Dialog::Exit => Some(tr("退出","Quit")),
             Dialog::New => Some(tr("新建工程","New project")),
-            Dialog::Open => Some(tr("选择工程","Choose project")),
+            Dialog::Open => Some(self.project.open_label()),
             Dialog::Mute => Some(tr("复音","Unmute")),
             Dialog::Black => Some(tr("退出黑场","Show program")),
             Dialog::Restore => Some(tr("解除应急锁","Release lock")),
@@ -701,42 +443,35 @@ Dialog::Errors=>(526.,Icon::Alert,WARN),
         if self.dialog != Dialog::Help {
             self.capturing = None;
         }
+        if d == Dialog::Open && !confirm && self.dialog != Dialog::Open {
+            self.project.cancel_open();
+        }
         if confirm {
             self.dialog = Dialog::None;
             match d {
                 Dialog::Exit => {
                     self.request_exit(ctx);
                 }
-                Dialog::New => {
-                    if self.output
-                        || self.jobs.busy != 0
-                        || self.bus.locked()
-                        || self.studio.session.is_some()
-                    {
-                        self.note = crate::text::dlg_need_idle(self.prefs.lang).into();
-                    } else {
-                        self.new_show(ctx);
-                    }
-                }
-                Dialog::Open => self.jobs.open(ctx),
+                Dialog::New => self.new_show(ctx),
+                Dialog::Open => self.accept_project_open(ctx),
                 Dialog::Title => {
                     if !self.title.trim().is_empty() {
                         let title = std::mem::take(&mut self.title);
                         self.add_title(title);
                     }
                 }
-                Dialog::Mute => self.bus.mute(),
-                Dialog::Black => self.bus.black(),
+                Dialog::Mute => self.playout.bus.mute(),
+                Dialog::Black => self.playout.bus.black(),
                 Dialog::Html(id) => self.start_html(id, ctx),
                 Dialog::Office | Dialog::OfficeCapture => {
                     self.toggle_slides(d == Dialog::OfficeCapture)
                 }
                 Dialog::Restore => {
-                    if self.slides.is_none() {
-                        self.office_alarm = false;
-                        self.bus.restore();
+                    if self.office.session.is_none() {
+                        self.office.alarm = false;
+                        self.playout.bus.restore();
                     } else {
-                        self.stop_office();
+                        self.office.stop();
                     }
                 }
                 Dialog::Errors => self.errors.clear(),

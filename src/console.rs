@@ -42,20 +42,20 @@ impl Console {
     }
     pub(crate) fn program(&self, p: &Painter, r: Rect) {
         p.rect_filled(r, 0, BLACK);
-        if self.bus.dark() {
+        if self.playout.bus.dark() {
             return;
         }
-        if self.bus.still()
-            && let Some(held) = &self.still
+        if self.playout.bus.still()
+            && let Some(held) = &self.playout.still
         {
             held.paint(p, r);
             return;
         }
         let r = self.stage_frame().paint(p, self.studio.canvas(r));
-        let d = &self.decks[1];
-        let title = &self.src(d.id).caption;
+        let d = &self.playout.decks[1];
+        let title = &self.catalog.source(d.id).caption;
         let Some(current) = d.picture() else { return };
-        if let Some(t) = &self.transition {
+        if let Some(t) = &self.playout.transition {
             let progress = t.start.elapsed().as_secs_f32() * 1000. / t.ms as f32;
             let (a, b, c) = v_rust::layers(t.fx, progress);
             t.fit
@@ -66,16 +66,16 @@ impl Console {
         } else {
             d.fit
                 .paint(p, r, current, title, 1., self.studio.relative(d.size));
-            if self.manual > 0.
-                && let Some(f) = self.decks[0].picture()
+            if self.playout.manual > 0.
+                && let Some(f) = self.playout.decks[0].picture()
             {
-                self.decks[0].fit.paint(
+                self.playout.decks[0].fit.paint(
                     p,
                     r,
                     f,
-                    &self.src(self.bus.preview).caption,
-                    self.manual,
-                    self.studio.relative(self.decks[0].size),
+                    &self.catalog.source(self.playout.bus.preview).caption,
+                    self.playout.manual,
+                    self.studio.relative(self.playout.decks[0].size),
                 );
             }
         }
@@ -91,14 +91,14 @@ impl Console {
         {
             self.zoomed = if self.zoomed.is_some() { None } else { Some(i) };
         }
-        let d = &self.decks[i];
-        let s = self.src(d.id);
-        let empty = d.id == 0 && !self.sources.iter().any(|s| s.id == 0);
+        let d = &self.playout.decks[i];
+        let s = self.catalog.source(d.id);
+        let empty = d.id == 0 && self.catalog.get(0).is_none();
         let clip = s.kind == Kind::Clip && !s.camera;
         let (pos, len, playing, repeat) = (d.pos, s.length, d.playing, d.repeat);
-        let title = if i == 1 && self.bus.locked() {
+        let title = if i == 1 && self.playout.bus.locked() {
             crate::text::cn_panic_muted(self.prefs.lang)
-        } else if i == 1 && self.bus.dark() {
+        } else if i == 1 && self.playout.bus.dark() {
             crate::text::cn_forced_black(self.prefs.lang)
         } else if d.error {
             crate::text::cn_decode_lost(self.prefs.lang)
@@ -141,8 +141,8 @@ impl Console {
                 clock(len),
                 clock((len - pos).max(0.))
             )
-        } else if self.slides_for == Some(d.id)
-            && let Some(host) = &self.slides
+        } else if self.office.source == Some(d.id)
+            && let Some(host) = &self.office.session
         {
             // Office owns the real position, including animation steps.
             format!(
@@ -264,7 +264,7 @@ impl Console {
                 pos
             };
             let rail = rect(x + 14., y + 10., w - 28., 3.);
-            let enabled = total > 0. && (i == 0 || !self.bus.locked());
+            let enabled = total > 0. && (i == 0 || !self.playout.bus.locked());
             if let Some(to) = scrub(
                 ui,
                 rail,
@@ -296,7 +296,7 @@ impl Console {
             );
             left(ui, rect(x + 39., y, 56., 52.), label, SMALL, DIM);
             let lang = self.prefs.lang;
-            let mode = &mut self.decks[i].fit;
+            let mode = &mut self.playout.decks[i].fit;
             ui.scope_builder(
                 UiBuilder::new().max_rect(rect(x + 94., y + 13., 92., 28.)),
                 |ui| {
@@ -315,7 +315,7 @@ impl Console {
                 rect(r.right() - 107., y, 90., 52.),
                 if i == 0 {
                     crate::text::cn_mute_preview(self.prefs.lang)
-                } else if self.bus.silent() {
+                } else if self.playout.bus.silent() {
                     crate::text::cn_mute_master(self.prefs.lang)
                 } else {
                     crate::text::cn_hold_frame(self.prefs.lang)
@@ -331,8 +331,8 @@ impl Console {
         draw(
             ui,
             if i == 0
-                || self.bus.silent()
-                || self.controls.muted.contains(&self.bus.program)
+                || self.playout.bus.silent()
+                || self.controls.muted.contains(&self.playout.bus.program)
                 || self.audio.mute[0]
                 || self.audio.mute[2]
             {
@@ -342,7 +342,7 @@ impl Console {
             },
             pos2(x + 57., fy),
             17.,
-            if i == 1 && self.bus.silent() {
+            if i == 1 && self.playout.bus.silent() {
                 RED
             } else {
                 DIM
@@ -358,7 +358,7 @@ impl Console {
             );
         }
         let restart = rect(r.right() - 82., fy - 13., 76., 26.);
-        if i == 0 || !self.bus.locked() {
+        if i == 0 || !self.playout.bus.locked() {
             fill(ui, restart, 4, rgb(0x384757));
             if button(
                 ui,
@@ -387,7 +387,7 @@ impl Console {
         {
             let pitch = ((w - 170.) / 6.).clamp(24., 35.);
             let b = rect(r.center().x + (j as f32 - 3.) * pitch, fy - 14., pitch, 28.);
-            if i == 1 && self.bus.locked() {
+            if i == 1 && self.playout.bus.locked() {
                 draw(ui, ic, b.center(), 18., rgb(0x626368));
                 continue;
             }
@@ -405,14 +405,15 @@ impl Console {
                     DIM
                 },
             ) {
-                let frame = 1. / self.decks[i].fps.as_f64().max(1.);
+                let frame = 1. / self.playout.decks[i].fps.as_f64().max(1.);
                 match j {
                     0 => self.seek(i, 0., playing),
                     1 => self.seek(i, pos - frame, false),
                     2 => self.seek(i, 0., false),
                     3 => self.toggle(i),
                     4 => self.seek(i, pos + frame, false),
-                    _ => self.input_action(self.decks[i].id, crate::controls::Action::Looping),
+                    _ => self
+                        .input_action(self.playout.decks[i].id, crate::controls::Action::Looping),
                 }
             }
         }
@@ -555,7 +556,7 @@ impl Console {
         let mut layers = Vec::new();
         let mut alpha = 1.;
         let mut clip = 1.;
-        if let Some(t) = &self.transition {
+        if let Some(t) = &self.playout.transition {
             let (a, b, c) = v_rust::layers(
                 t.fx,
                 (t.start.elapsed().as_secs_f32() * 1000. / t.ms as f32).min(1.),
@@ -578,9 +579,8 @@ impl Console {
                 layers.push(Layer {
                     tex,
                     caption: self
-                        .sources
-                        .iter()
-                        .find(|s| s.id == d.id)
+                        .catalog
+                        .get(d.id)
                         .map(|s| s.caption.clone())
                         .unwrap_or_default(),
                     fit: d.fit,
@@ -592,16 +592,16 @@ impl Console {
                 });
             }
         };
-        pin(&mut self.decks[1], alpha, clip, None);
-        if self.manual > 0. && self.transition.is_none() {
-            pin(&mut self.decks[0], self.manual, 1., None);
+        pin(&mut self.playout.decks[1], alpha, clip, None);
+        if self.playout.manual > 0. && self.playout.transition.is_none() {
+            pin(&mut self.playout.decks[0], self.playout.manual, 1., None);
         }
         for (n, d) in self.controls.layers.iter_mut().enumerate() {
             if let Some(d) = d {
                 pin(d, 1., 1., Some(n));
             }
         }
-        self.still = Some(Frozen {
+        self.playout.still = Some(Frozen {
             stage: self.stage_frame(),
             aspect: view.aspect_ratio(),
             layers,
@@ -653,44 +653,58 @@ mod tests {
                     start.elapsed().as_secs() < 24,
                     "{} {:?}",
                     app.note,
-                    app.office_label()
+                    app.office.label()
                 );
                 std::thread::sleep(Duration::from_millis(20));
             }
         };
         wait(&mut app, |a| a.jobs.busy == 0);
-        assert!(app.is_deck(5), "{}", app.note);
-        app.src(5).pages.as_ref().unwrap().wait_render().unwrap();
+        assert!(app.catalog.is_deck(5), "{}", app.note);
+        app.catalog
+            .source(5)
+            .pages
+            .as_ref()
+            .unwrap()
+            .wait_render()
+            .unwrap();
         app.cue(5);
         app.jump(0, 1, &ctx);
-        wait(&mut app, |a| a.decks[0].page == 1);
-        app.output = true;
+        wait(&mut app, |a| a.playout.decks[0].page == 1);
+        app.audience.simulated = true;
         app.toggle_slides(true);
-        assert!(app.slides.is_none());
-        app.output = false;
+        assert!(app.office.session.is_none());
+        app.audience.simulated = false;
         app.toggle_slides(true);
-        assert!(app.slides.is_some() && !app.ready());
+        assert!(app.office.session.is_some() && !app.ready());
         wait(&mut app, |a| {
-            a.ready() && a.slides.as_ref().is_some_and(|h| h.clicks == Some((0, 2)))
+            a.ready()
+                && a.office
+                    .session
+                    .as_ref()
+                    .is_some_and(|h| h.clicks == Some((0, 2)))
         });
-        let capture = app.decks[0].office_frame.as_ref().unwrap().id();
+        let capture = app.playout.decks[0].office_frame.as_ref().unwrap().id();
         app.take(v_rust::Fx::Cut);
-        assert_eq!(app.bus.program, 5);
+        assert_eq!(app.playout.bus.program, 5);
         assert!(painted(&ctx, &app).iter().any(|t| t.0 == capture));
-        app.bus.freeze();
+        app.playout.bus.freeze();
         app.pin_program();
         app.step_forward(1, &ctx);
         wait(&mut app, |a| {
-            a.slides.as_ref().is_some_and(|h| h.clicks == Some((1, 2))) && !a.decks[1].pinned
+            a.office
+                .session
+                .as_ref()
+                .is_some_and(|h| h.clicks == Some((1, 2)))
+                && !a.playout.decks[1].pinned
         });
         assert!(painted(&ctx, &app).iter().any(|t| t.0 == capture));
-        app.bus.freeze();
-        assert_ne!(app.decks[1].picture().unwrap().id(), capture);
-        app.bus.black();
+        app.playout.bus.freeze();
+        assert_ne!(app.playout.decks[1].picture().unwrap().id(), capture);
+        app.playout.bus.black();
         assert!(painted(&ctx, &app).is_empty());
-        app.stop_office();
-        wait(&mut app, |a| a.slides.is_none());
-        assert!(!app.office_alarm && app.decks[1].office_frame.is_some());
+        app.office.stop();
+        wait(&mut app, |a| a.office.session.is_none());
+        assert!(!app.office.alarm && app.playout.decks[1].office_frame.is_some());
     }
 
     #[test]
@@ -705,25 +719,25 @@ mod tests {
             |v| crate::media::texture(&ctx, ColorImage::new([16, 9], Color32::from_gray(v)));
         let a = texture(100);
         let b = texture(180);
-        app.decks[0].office_frame = Some(a.clone());
+        app.playout.decks[0].office_frame = Some(a.clone());
         app.take(v_rust::Fx::Cut);
         let layers = painted(&ctx, &app);
         assert_eq!(layers.len(), 3);
         let area = layers.iter().find(|(id, _)| *id == a.id()).unwrap().1;
         assert!((area.width() - 640.).abs() < 1.);
-        app.bus.freeze();
+        app.playout.bus.freeze();
         app.pin_program();
-        app.decks[1].office_frame = Some(b.clone());
+        app.playout.decks[1].office_frame = Some(b.clone());
         assert_eq!(painted(&ctx, &app), layers);
-        app.bus.black();
+        app.playout.bus.black();
         assert!(painted(&ctx, &app).is_empty());
-        app.bus.black();
-        app.bus.freeze();
+        app.playout.bus.black();
+        app.playout.bus.freeze();
         assert!(painted(&ctx, &app).iter().any(|(id, _)| *id == b.id()));
-        app.last_take = None;
+        app.playout.last_take = None;
         app.cue(4);
         app.take(v_rust::Fx::Fade);
-        assert_eq!(app.transition.as_ref().unwrap().old.id(), b.id());
+        assert_eq!(app.playout.transition.as_ref().unwrap().old.id(), b.id());
         app.emergency();
         assert!(painted(&ctx, &app).is_empty());
     }

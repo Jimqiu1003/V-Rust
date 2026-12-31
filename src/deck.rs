@@ -8,6 +8,9 @@ use std::{path::PathBuf, time::Instant};
 
 #[derive(Clone)]
 pub struct Source {
+    /// Belongs to the loaded entry. A successful relink replaces this
+    /// entry, so stale job state cannot outlive it or a project change.
+    pub offline: bool,
     pub matrix: Option<media::Matrix>,
     pub id: usize,
     pub size: [usize; 2],
@@ -77,6 +80,7 @@ pub struct Deck {
     pub first_ms: Option<u128>,
     pub fallback: bool,
     pub gpu_video: bool,
+    pub nv12_upload: bool,
     requested: Option<Instant>,
     stream: Option<Stream>,
     upload: crate::engine::Upload,
@@ -86,6 +90,7 @@ pub struct Deck {
     // While draining a long backlog, submit at most one stale picture per
     // source interval. An on-time picture can always replace it immediately.
     late_slot: Option<i64>,
+    pub(crate) cued_audio: Option<crate::audio::Prepared>,
     clock: Option<crate::audio::Clock>,
     start: f64,
     wait: Option<Instant>,
@@ -133,6 +138,7 @@ impl Deck {
                     frame_size,
                     fps,
                     s.matrix.filter(|_| frame_size == s.size),
+                    s.length,
                 )
             })
         };
@@ -317,6 +323,7 @@ impl Deck {
             if let Some(bytes) = latest {
                 self.fallback = matches!(&bytes,Frame::Rgb(rgb) if rgb.fallback);
                 self.gpu_video = matches!(&bytes, Frame::Gpu(_));
+                self.nv12_upload = matches!(&bytes, Frame::Uploaded(_));
                 if let Some(t) = self.requested.take() {
                     self.first_ms = Some(t.elapsed().as_millis());
                 }
@@ -348,6 +355,7 @@ mod tests {
 
     fn music() -> Source {
         Source {
+            offline: false,
             matrix: None,
             id: 5,
             size: [W, H],
@@ -567,7 +575,7 @@ mod tests {
                 for (id, delta) in &output.textures_delta.set {
                     renderer.upload(*id, delta).unwrap();
                 }
-                for (id, frame) in connection.drain() {
+                for (id, frame) in connection.pending().drain() {
                     renderer.bind_video(id, frame).unwrap();
                     native += 1;
                 }

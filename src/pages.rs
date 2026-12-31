@@ -105,13 +105,8 @@ impl Pages {
             }
             thread::sleep(Duration::from_millis(30));
         }
-        let img = image::open(path)
-            .map_err(|_| crate::text::pg_read(L))?
-            .into_rgba8();
-        Ok(ColorImage::from_rgba_unmultiplied(
-            [img.width() as usize, img.height() as usize],
-            &img,
-        ))
+        let img = image::open(path).map_err(|_| crate::text::pg_read(L))?;
+        Ok(crate::media::owned_image(img))
     }
 }
 
@@ -170,11 +165,7 @@ fn launch(
     let shell = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
     let mut cmd = if embedded {
         let exe = dir.path().join("Presentation.exe");
-        std::fs::write(
-            &exe,
-            include_bytes!(concat!(env!("OUT_DIR"), "/Presentation.exe")),
-        )
-        .map_err(|e| e.to_string())?;
+        crate::embedded::presentation(&exe).map_err(|e| e.to_string())?;
         Command::new(exe)
     } else {
         if path
@@ -234,6 +225,9 @@ pub fn prewarm() {
             });
         }
     });
+}
+pub fn release_standby() {
+    drop(STANDBY.take());
 }
 fn prepared(path: &std::path::Path) -> Option<(tempfile::TempDir, std::process::Child)> {
     use std::io::Write;
@@ -376,7 +370,7 @@ pub fn render(path: PathBuf, legacy_office: bool) -> Result<Probe, String> {
         fps: crate::media::Fps::default(),
         audio: false,
         length: 0.,
-        poster: Some(poster),
+        poster: Some(poster.into()),
         pages: Some(pages),
         size,
     })
@@ -478,11 +472,11 @@ pub type Pending = crossbeam_channel::Receiver<(
 impl Console {
     /// Resolve a deferred page before applying relative navigation.
     pub(crate) fn apply_page_request(&mut self, ctx: &Context) {
-        if !self.bus.locked()
-            && let Some((id, page)) = self.page_request.take()
-            && self.bus.preview == id
+        if !self.playout.bus.locked()
+            && let Some(request) = self.playout.page_request.take()
+            && self.playout.bus.preview == request.id
         {
-            self.jump(0, page, ctx);
+            self.load_step(0, request.page, request.step, ctx, true);
         }
     }
     pub fn step_forward(&mut self, i: usize, ctx: &Context) {
@@ -493,13 +487,13 @@ impl Console {
             return;
         }
         // A live Office show owns its own animations; let it advance them.
-        if self.slides_move(self.decks[i].id, true, None) {
+        if self.slides_move(self.playout.decks[i].id, true, None) {
             return;
         }
-        let Some(pages) = self.src(self.decks[i].id).pages.clone() else {
+        let Some(pages) = self.catalog.source(self.playout.decks[i].id).pages.clone() else {
             return;
         };
-        let d = &self.decks[i];
+        let d = &self.playout.decks[i];
         let (at, step) = d.target_page.unwrap_or((d.page, d.step));
         let mut settled = step;
         while pages.automatic(at, settled + 1) {
@@ -517,13 +511,13 @@ impl Console {
         if self.html_command(i, -2) {
             return;
         }
-        if self.slides_move(self.decks[i].id, false, None) {
+        if self.slides_move(self.playout.decks[i].id, false, None) {
             return;
         }
-        let Some(pages) = self.src(self.decks[i].id).pages.clone() else {
+        let Some(pages) = self.catalog.source(self.playout.decks[i].id).pages.clone() else {
             return;
         };
-        let d = &self.decks[i];
+        let d = &self.playout.decks[i];
         let (at, step) = d.target_page.unwrap_or((d.page, d.step));
         let mut first = step;
         while first > 0 && pages.automatic(at, first) {
@@ -539,21 +533,24 @@ impl Console {
     }
     /// Go to a page and land on a specific animation step.
     pub fn jump_to(&mut self, i: usize, n: usize, step: usize, ctx: &Context) {
+        self.load_step(i, n, step, ctx, false);
+    }
+    fn load_step(&mut self, i: usize, n: usize, step: usize, ctx: &Context, static_preview: bool) {
         if self.html_command(i, n.min(9999) as i32) {
             return;
         }
-        if i == 1 && self.bus.locked() {
+        if i == 1 && self.playout.bus.locked() {
             return;
         }
-        let Some(pages) = self.src(self.decks[i].id).pages.clone() else {
+        let Some(pages) = self.catalog.source(self.playout.decks[i].id).pages.clone() else {
             return;
         };
         let n = n.min(pages.count - 1);
-        if self.slides_move(self.decks[i].id, true, Some(n + 1)) {
+        if self.slides_move(self.playout.decks[i].id, true, Some(n + 1)) {
             return;
         }
         let step = step.min(pages.steps.of(n) - 1);
-        let deck = &mut self.decks[i];
+        let deck = &mut self.playout.decks[i];
         deck.office_page = None;
         if deck.pending.is_some() {
             deck.target_page = Some((n, step));
@@ -587,7 +584,7 @@ impl Console {
         // PVW shows a static composition. Only PGM spends the opening timeline.
         let returning =
             i == 1 && n < old_page && pages.opening(n, step) && step + 1 == pages.steps.of(n);
-        let fx = if i == 0 && (step == 0 || pages.opening(n, step)) {
+        let fx = if i == 0 && (static_preview || step == 0 || pages.opening(n, step)) {
             crate::motion::Cue::default()
         } else if returning {
             // Going back lands on the completed opening. Transition to that
@@ -630,7 +627,7 @@ impl Console {
             if self.poll_html(i, ctx) {
                 continue;
             }
-            let d = &mut self.decks[i];
+            let d = &mut self.playout.decks[i];
             if let Some(m) = &mut d.motion
                 && m.tick(ctx, &mut d.frame)
             {
@@ -646,7 +643,7 @@ impl Console {
                     self.jump_to(i, to, wanted, ctx);
                     continue;
                 }
-                if i == 1 && self.bus.locked() {
+                if i == 1 && self.playout.bus.locked() {
                     continue;
                 }
                 match result {
@@ -688,14 +685,15 @@ impl Console {
             }
             let (id, page, step) = (d.id, d.page, d.step);
             if d.pending.is_none()
-                && (i == 0 || self.transition.is_none())
+                && (i == 0 || self.playout.transition.is_none())
                 && d.motion.is_none()
                 && !d.auto_failed
                 && d.office_frame.is_none()
-                && self.slides_for != Some(id)
-                && !self.bus.locked()
+                && self.office.source != Some(id)
+                && !self.playout.bus.locked()
                 && self
-                    .src(id)
+                    .catalog
+                    .source(id)
                     .pages
                     .as_ref()
                     .is_some_and(|pages| pages.automatic(page, step + 1))
@@ -707,9 +705,9 @@ impl Console {
     /// The input controls track the requested page. The monitor title and
     /// program texture keep reporting what is actually on screen.
     pub(crate) fn document_cursor(&self, i: usize) -> usize {
-        let d = &self.decks[i];
-        if self.slides_for == Some(d.id)
-            && let Some(host) = &self.slides
+        let d = &self.playout.decks[i];
+        if self.office.source == Some(d.id)
+            && let Some(host) = &self.office.session
         {
             return host.cursor_page().saturating_sub(1);
         }
@@ -717,9 +715,10 @@ impl Console {
     }
 
     pub fn page_controls(&mut self, ui: &mut Ui, i: usize, r: Rect, count: usize) {
-        let d = &self.decks[i];
+        let d = &self.playout.decks[i];
         let (step, steps) = self
-            .src(d.id)
+            .catalog
+            .source(d.id)
             .pages
             .as_ref()
             .map_or((0, 0), |p| p.clicks(d.page, d.step));
@@ -728,7 +727,8 @@ impl Console {
         let lang = self.prefs.lang;
         let html = i == 0
             && self
-                .src(d.id)
+                .catalog
+                .source(d.id)
                 .path
                 .as_deref()
                 .is_some_and(crate::html::supported);
@@ -742,10 +742,10 @@ impl Console {
                 crate::text::tr("动态放映", "Live HTML")
             };
             if button(ui, rect(x, y, 76., 28.), label, SOFT, WHITE, BODY) {
-                if self.manual > 0. {
+                if self.playout.manual > 0. {
                     return;
                 }
-                let d = &mut self.decks[0];
+                let d = &mut self.playout.decks[0];
                 if let Some(h) = d.html.take() {
                     d.page = h.original;
                     let id = d.id;
@@ -759,7 +759,7 @@ impl Console {
         } else {
             (width, x)
         };
-        let replay = self.decks[i].html.is_some() && page == 1;
+        let replay = self.playout.decks[i].html.is_some() && page == 1;
         let bw = (width - 116.) / 3.;
         let compact = bw < 64.;
         if button(
@@ -848,7 +848,12 @@ mod tests {
         let ctx = Context::default();
         let mut app = Console::new(&ctx);
         app.toggle_plates();
-        app.sources.iter_mut().find(|s| s.id == 1).unwrap().pages = Some(Arc::new(Pages {
+        app.catalog
+            .loaded_mut()
+            .iter_mut()
+            .find(|s| s.id == 1)
+            .unwrap()
+            .pages = Some(Arc::new(Pages {
             dir: tempfile::tempdir().unwrap(),
             count: 25,
             completion: Ok(()).into(),
@@ -858,8 +863,8 @@ mod tests {
         app.cue(1);
         app.take(crate::Fx::Cut);
         app.zoomed = Some(1);
-        app.decks[1].page = 9;
-        let old = app.decks[1].frame.as_ref().unwrap().id();
+        app.playout.decks[1].page = 9;
+        let old = app.playout.decks[1].frame.as_ref().unwrap().id();
         let x = |page: usize| 14. + (page - 1) as f32 * (1340. - 28.) / 24.;
         let draw = |app: &mut Console, page, button: Option<bool>| {
             let pos = pos2(x(page), 739.5);
@@ -897,8 +902,8 @@ mod tests {
         }
         // Delay delivery deterministically, as when a rendered page is still loading.
         let (tx, rx) = crossbeam_channel::bounded(1);
-        app.decks[1].pending = Some(rx);
-        assert_eq!(app.decks[1].target_page, Some((11, 0)));
+        app.playout.decks[1].pending = Some(rx);
+        assert_eq!(app.playout.decks[1].target_page, Some((11, 0)));
         for _ in 0..3 {
             app.poll_pages(&ctx);
             let head = draw(&mut app, 12, None);
@@ -907,13 +912,13 @@ mod tests {
                 "pending head at {head}, expected {}",
                 x(12)
             );
-            assert_eq!(app.decks[1].page, 9);
-            assert_eq!(app.decks[1].frame.as_ref().unwrap().id(), old);
+            assert_eq!(app.playout.decks[1].page, 9);
+            assert_eq!(app.playout.decks[1].frame.as_ref().unwrap().id(), old);
         }
         tx.send((11, 0, Ok(ColorImage::new([4, 3], WHITE)), None))
             .unwrap();
         app.poll_pages(&ctx);
-        assert_eq!(app.decks[1].page, 11);
+        assert_eq!(app.playout.decks[1].page, 11);
         assert!((draw(&mut app, 12, None) - x(12)).abs() < 1.);
 
         // A newer click supersedes an outstanding read. A failed read must
@@ -922,7 +927,7 @@ mod tests {
         app.jump(1, 4, &ctx);
         assert!((draw(&mut app, 5, None) - x(5)).abs() < 1.);
         let start = Instant::now();
-        while app.decks[1].pending.is_some() {
+        while app.playout.decks[1].pending.is_some() {
             app.poll_pages(&ctx);
             assert!(start.elapsed() < Duration::from_secs(3));
             thread::yield_now();
@@ -940,7 +945,7 @@ mod tests {
         app.enqueue(vec![path]);
         let wait = |app: &mut Console| {
             let start = Instant::now();
-            while app.jobs.busy > 0 || app.decks[..2].iter().any(|d| d.pending.is_some()) {
+            while app.jobs.busy > 0 || app.playout.decks[..2].iter().any(|d| d.pending.is_some()) {
                 app.events(&ctx);
                 app.poll_pages(&ctx);
                 assert!(start.elapsed() < Duration::from_secs(20), "{}", app.note);
@@ -951,23 +956,29 @@ mod tests {
         app.cue(5);
         app.step_forward(0, &ctx);
         wait(&mut app);
-        assert_eq!(app.decks[0].step, 1);
-        assert!(app.decks[0].motion.is_some());
+        assert_eq!(app.playout.decks[0].step, 1);
+        assert!(app.playout.decks[0].motion.is_some());
         app.take(crate::Fx::Cut);
-        assert_eq!(app.bus.program, 5);
+        assert_eq!(app.playout.bus.program, 5);
         app.step_forward(1, &ctx);
         app.step_forward(1, &ctx);
         wait(&mut app);
-        assert_eq!((app.decks[1].page, app.decks[1].step), (0, 3));
+        assert_eq!(
+            (app.playout.decks[1].page, app.playout.decks[1].step),
+            (0, 3)
+        );
         app.step_forward(1, &ctx);
         wait(&mut app);
-        assert_eq!(app.decks[1].page, 1);
+        assert_eq!(app.playout.decks[1].page, 1);
         app.step_back(1, &ctx);
         wait(&mut app);
-        assert_eq!((app.decks[1].page, app.decks[1].step), (0, 3));
+        assert_eq!(
+            (app.playout.decks[1].page, app.playout.decks[1].step),
+            (0, 3)
+        );
         app.jump(1, 0, &ctx);
         wait(&mut app);
-        assert_eq!(app.decks[1].step, 0);
+        assert_eq!(app.playout.decks[1].step, 0);
     }
 
     #[cfg(windows)]
@@ -1247,7 +1258,7 @@ if (Open-PrintedSlidePdf $path) { throw 'invalid trailer' }
     fn opening_replay_and_offscreen_group() {
         let capture = |app: &Console, page: usize, click: usize| {
             if let Some(dir) = std::env::var_os("VRUST_COMPARE_DIR") {
-                let frame = app.decks[1].motion.as_ref().unwrap().midpoint();
+                let frame = app.playout.decks[1].motion.as_ref().unwrap().midpoint();
                 let [w, h] = frame.size;
                 let img = image::RgbImage::from_fn(160, 90, |x, y| {
                     let c = frame[(x as usize * w / 160, y as usize * h / 90)];
@@ -1268,8 +1279,8 @@ if (Open-PrintedSlidePdf $path) { throw 'invalid trailer' }
                 app.tick(&ctx);
                 app.poll_pages(&ctx);
                 if app.jobs.busy == 0
-                    && app.page_request.is_none()
-                    && app.decks[..2]
+                    && app.playout.page_request.is_none()
+                    && app.playout.decks[..2]
                         .iter()
                         .all(|d| d.pending.is_none() && d.motion.is_none())
                 {
@@ -1280,25 +1291,29 @@ if (Open-PrintedSlidePdf $path) { throw 'invalid trailer' }
             }
         };
         wait(&mut app);
-        let doc = app.src(5).pages.clone().unwrap();
+        let doc = app.catalog.source(5).pages.clone().unwrap();
         doc.wait_render().unwrap();
         app.add_title("other".into());
         app.cue(5);
         wait(&mut app);
         for page in [0, 0, 1] {
-            if app.decks[0].page != page {
+            if app.playout.decks[0].page != page {
                 app.jump(0, page, &ctx);
             }
             wait(&mut app);
-            assert_eq!(app.decks[0].step, 1);
-            app.last_take = None;
+            assert_eq!(app.playout.decks[0].step, 1);
+            app.playout.last_take = None;
             app.take(crate::Fx::Cut);
             assert_eq!(
-                (app.bus.program, app.decks[1].page, app.decks[1].step),
+                (
+                    app.playout.bus.program,
+                    app.playout.decks[1].page,
+                    app.playout.decks[1].step
+                ),
                 (5, page, 0)
             );
             let start = Instant::now();
-            while app.decks[1].motion.is_none() {
+            while app.playout.decks[1].motion.is_none() {
                 app.poll_pages(&ctx);
                 assert!(start.elapsed() < Duration::from_secs(12));
                 thread::sleep(Duration::from_millis(5));
@@ -1310,19 +1325,19 @@ if (Open-PrintedSlidePdf $path) { throw 'invalid trailer' }
                 page + 1,
                 start.elapsed()
             );
-            assert_eq!(app.decks[1].step, 1);
+            assert_eq!(app.playout.decks[1].step, 1);
             app.cue(6);
             app.take(crate::Fx::Cut);
-            assert_eq!(app.bus.program, 6);
+            assert_eq!(app.playout.bus.program, 6);
             app.cue(6);
             app.cue(5);
             wait(&mut app);
-            assert_eq!(app.decks[0].page, page);
+            assert_eq!(app.playout.decks[0].page, page);
         }
         let target = doc.read_step(1, 1).unwrap();
         app.jump(0, 0, &ctx);
         wait(&mut app);
-        app.last_take = None;
+        app.playout.last_take = None;
         app.take(crate::Fx::Cut);
         wait(&mut app);
         app.step_forward(1, &ctx);
@@ -1330,7 +1345,7 @@ if (Open-PrintedSlidePdf $path) { throw 'invalid trailer' }
         let mut seen = Vec::new();
         loop {
             app.poll_pages(&ctx);
-            let d = &app.decks[1];
+            let d = &app.playout.decks[1];
             if d.motion.is_some() && seen.last() != Some(&(d.page, d.step)) {
                 seen.push((d.page, d.step));
             }
@@ -1344,12 +1359,15 @@ if (Open-PrintedSlidePdf $path) { throw 'invalid trailer' }
         println!("fade then scroll {:?}", started.elapsed());
         app.step_back(1, &ctx);
         let back_start = Instant::now();
-        while app.decks[1].motion.is_none() {
+        while app.playout.decks[1].motion.is_none() {
             app.poll_pages(&ctx);
             assert!(back_start.elapsed() < Duration::from_secs(8));
             thread::sleep(Duration::from_millis(4));
         }
-        assert_eq!((app.decks[1].page, app.decks[1].step), (0, 1));
+        assert_eq!(
+            (app.playout.decks[1].page, app.playout.decks[1].step),
+            (0, 1)
+        );
         wait(&mut app);
         println!("return to completed opening {:?}", back_start.elapsed());
         app.step_forward(1, &ctx);
@@ -1374,14 +1392,17 @@ if (Open-PrintedSlidePdf $path) { throw 'invalid trailer' }
                 if page >= 2 {
                     app.step_forward(1, &ctx);
                     let start = Instant::now();
-                    while app.decks[1].motion.is_none() {
+                    while app.playout.decks[1].motion.is_none() {
                         app.poll_pages(&ctx);
                         assert!(start.elapsed() < Duration::from_secs(5));
                         thread::sleep(Duration::from_millis(4));
                     }
                     capture(&app, page, click);
                     wait(&mut app);
-                    assert_eq!((app.decks[1].page, app.decks[1].step), (page, step));
+                    assert_eq!(
+                        (app.playout.decks[1].page, app.playout.decks[1].step),
+                        (page, step)
+                    );
                     println!(
                         "slide {} click {} {:?} {:?}",
                         page + 1,
@@ -1454,7 +1475,7 @@ if (Open-PrintedSlidePdf $path) { throw 'invalid trailer' }
             loop {
                 app.events(&ctx);
                 app.poll_pages(&ctx);
-                let d = &app.decks[0];
+                let d = &app.playout.decks[0];
                 if app.jobs.busy == 0 && d.pending.is_none() && d.motion.is_none() {
                     break;
                 }
@@ -1465,10 +1486,10 @@ if (Open-PrintedSlidePdf $path) { throw 'invalid trailer' }
         wait(&mut app);
         app.cue(5);
         wait(&mut app);
-        assert_eq!(app.decks[0].step, 1);
-        let doc = app.src(5).pages.clone().unwrap();
-        assert!(app.decks[0].entry_frame.is_some());
-        assert!(app.decks[0].motion.is_none());
+        assert_eq!(app.playout.decks[0].step, 1);
+        let doc = app.catalog.source(5).pages.clone().unwrap();
+        assert!(app.playout.decks[0].entry_frame.is_some());
+        assert!(app.playout.decks[0].motion.is_none());
         assert_eq!(doc.clicks(0, 1), (0, 1));
         assert_eq!(doc.effects[0][0].spokes, 6);
         assert_eq!(doc.effects[0][1].effect, Effect::Wipeleft);
@@ -1494,11 +1515,11 @@ if (Open-PrintedSlidePdf $path) { throw 'invalid trailer' }
         assert_eq!(ready[(1100, 500)], Color32::BLACK);
         app.step_forward(0, &ctx);
         wait(&mut app);
-        assert_eq!(app.decks[0].step, 2);
+        assert_eq!(app.playout.decks[0].step, 2);
         assert_eq!(doc.read_step(0, 2).unwrap()[(310, 500)], Color32::WHITE);
         app.step_back(0, &ctx);
         wait(&mut app);
-        assert_eq!(app.decks[0].step, 1);
+        assert_eq!(app.playout.decks[0].step, 1);
     }
 
     #[test]

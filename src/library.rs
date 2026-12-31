@@ -5,6 +5,24 @@ use crate::{
     widgets::*,
 };
 use eframe::egui::*;
+pub struct View {
+    pub search: String,
+    pub filter: usize,
+    pub rows: bool,
+    pub density: f32,
+    pub sheet_view: bool,
+}
+impl Default for View {
+    fn default() -> Self {
+        Self {
+            search: String::new(),
+            filter: 0,
+            rows: false,
+            density: 194.,
+            sheet_view: false,
+        }
+    }
+}
 impl Console {
     fn pool_tools(&mut self, ui: &mut Ui, r: Rect) {
         let (x, y, w) = (r.left(), r.top(), r.width());
@@ -15,12 +33,12 @@ impl Console {
             (
                 rect(at, y + 4., 44., CONTROL),
                 crate::text::pl_media(self.prefs.lang),
-                !self.sheet_view,
+                !self.library.sheet_view,
             ),
             (
                 rect(at + 46., y + 4., 52., CONTROL),
                 crate::text::pl_sheet(self.prefs.lang),
-                self.sheet_view,
+                self.library.sheet_view,
             ),
         ];
         for (index, (tab, label, active)) in tabs.into_iter().enumerate() {
@@ -32,11 +50,11 @@ impl Console {
                 if active { WHITE } else { DIM },
                 BODY,
             ) {
-                self.sheet_view = index == 1;
+                self.library.sheet_view = index == 1;
             }
         }
         at += 106.;
-        if self.sheet_view {
+        if self.library.sheet_view {
             left(
                 ui,
                 rect(at + 10., y, w - 240., 34.),
@@ -111,10 +129,10 @@ impl Console {
                 ui.horizontal(|ui| {
                     ComboBox::from_id_salt("filter")
                         .width(78.)
-                        .selected_text(names[self.filter])
+                        .selected_text(names[self.library.filter])
                         .show_ui(ui, |ui| {
                             for (i, name) in names.iter().enumerate() {
-                                ui.selectable_value(&mut self.filter, i, *name);
+                                ui.selectable_value(&mut self.library.filter, i, *name);
                             }
                         });
                     ui.add_enabled_ui(self.jobs.busy == 0, |ui| {
@@ -131,12 +149,9 @@ impl Console {
                             .enumerate()
                             {
                                 if menu_row(ui, [List, Grid, Pool][i], n, WHITE).clicked() {
-                                    match i {
-                                        0 => self.sources.sort_by(|a, b| a.name.cmp(&b.name)),
-                                        1 => self.sources.sort_by_key(|s| s.label(self.prefs.lang)),
-                                        _ => self.sources.sort_by_key(|s| s.id),
+                                    if self.catalog.sort(i, self.prefs.lang) {
+                                        self.project.mark_edited();
                                     }
-                                    self.order = self.sources.iter().map(|s| s.id).collect();
                                     ui.close_menu();
                                 }
                             }
@@ -153,7 +168,7 @@ impl Console {
         draw(ui, Search, pos2(sx + 14., y + 17.), 14., MID);
         ui.put(
             rect(sx + 25., y + 6., sw - 30., 23.),
-            TextEdit::singleline(&mut self.search)
+            TextEdit::singleline(&mut self.library.search)
                 .id(Id::new("search"))
                 .frame(false)
                 .font(FontId::proportional(12.))
@@ -169,12 +184,13 @@ impl Console {
             if (res.clicked() || res.dragged())
                 && let Some(p) = res.interact_pointer_pos()
             {
-                self.density = 172. + ((p.x - bar.left()) / bar.width()).clamp(0., 1.) * 124.;
-                self.rows = false;
+                self.library.density =
+                    172. + ((p.x - bar.left()) / bar.width()).clamp(0., 1.) * 124.;
+                self.library.rows = false;
             }
             ui.painter().circle_filled(
                 pos2(
-                    bar.left() + (self.density - 172.) / 124. * bar.width(),
+                    bar.left() + (self.library.density - 172.) / 124. * bar.width(),
                     bar.center().y,
                 ),
                 5.,
@@ -185,7 +201,12 @@ impl Console {
         fill(ui, rect(bx, y + 4., 68., 27.), 7, BG);
         fill(
             ui,
-            rect(bx + if self.rows { 34. } else { 2. }, y + 6., 32., 23.),
+            rect(
+                bx + if self.library.rows { 34. } else { 2. },
+                y + 6.,
+                32.,
+                23.,
+            ),
             5,
             BORDER,
         );
@@ -201,9 +222,9 @@ impl Console {
                 } else {
                     crate::text::pl_grid(self.prefs.lang)
                 },
-                if self.rows == row { WHITE } else { MID },
+                if self.library.rows == row { WHITE } else { MID },
             ) {
-                self.rows = row;
+                self.library.rows = row;
             }
         }
     }
@@ -214,12 +235,12 @@ impl Console {
         rule(ui, x, y + 35., w, 1.);
         self.jobs.visible_pending.clear();
         self.pool_tools(ui, r);
-        if self.sheet_view {
+        if self.library.sheet_view {
             self.sheet_panel(ui, rect(x + 2., y + 40., w - 4., r.height() - 44.));
             return;
         }
         let area = rect(x + 12., y + 44., w - 20., r.height() - 48.);
-        let query = self.search.to_lowercase();
+        let query = self.library.search.to_lowercase();
         let mut quick = None;
         let mut select = None;
         let (mut action, mut remove, mut reorder) = (None, None, None);
@@ -227,15 +248,16 @@ impl Console {
             ScrollArea::vertical()
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
-                    let columns = if self.rows {
+                    let columns = if self.library.rows {
                         1
                     } else {
-                        ((area.width() - 6.) / self.density.max(self.minimum_tile_width(ui)))
-                            .floor()
-                            .max(1.) as usize
+                        ((area.width() - 6.)
+                            / self.library.density.max(self.minimum_tile_width(ui)))
+                        .floor()
+                        .max(1.) as usize
                     };
                     let cw = (area.width() - 6.) / columns as f32;
-                    let ch = if self.rows {
+                    let ch = if self.library.rows {
                         39.
                     } else {
                         ((cw - 26.) * 9. / 16. + 79.).min(area.height().max(116.))
@@ -244,22 +266,7 @@ impl Console {
                     let mut n = 0_usize;
                     let start = ui.cursor().min;
                     // Pending entries have no Source and can never be taken to air.
-                    let mut slots: Vec<_> = self.sources.iter().map(|s| (s.id, Some(s))).collect();
-                    if !self.jobs.pending.is_empty() {
-                        let mut ranks = std::collections::HashMap::new();
-                        for (rank, &id) in self.order.iter().enumerate() {
-                            ranks.insert(id, rank);
-                        }
-                        slots.extend(
-                            self.jobs
-                                .pending
-                                .keys()
-                                .filter(|id| !self.jobs.offline.contains(id))
-                                .map(|&id| (id, None)),
-                        );
-                        slots.sort_by_key(|(id, _)| ranks.get(id).copied().unwrap_or(usize::MAX));
-                    }
-                    for (idx, (id, source)) in slots.into_iter().enumerate() {
+                    for (idx, (id, source)) in self.catalog.slots().enumerate() {
                         let Some(s) = source else {
                             let path = &self.jobs.pending[&id];
                             let name = path.file_stem().unwrap_or_default().to_string_lossy();
@@ -278,8 +285,8 @@ impl Console {
                                 | "aiff" | "wma" | "mka" | "ac3" => 3,
                                 _ => 1,
                             };
-                            if (self.filter != 0 && self.filter != ty)
-                                || !name.to_lowercase().contains(&query)
+                            if (self.library.filter != 0 && self.library.filter != ty)
+                                || (!query.is_empty() && !name.to_lowercase().contains(&query))
                             {
                                 continue;
                             }
@@ -320,7 +327,7 @@ impl Console {
                                     RULE
                                 },
                             );
-                            if self.rows {
+                            if self.library.rows {
                                 left(ui, tile.shrink2(vec2(10., 0.)), status, SMALL, BLUE);
                                 left(ui, rect(x + 110., y, cw - 132., ch), name, SMALL, DIM);
                             } else {
@@ -336,7 +343,7 @@ impl Console {
                             continue;
                         };
                         if (!query.is_empty() && !s.name.to_lowercase().contains(&query))
-                            || !match self.filter {
+                            || !match self.library.filter {
                                 1 => {
                                     s.label(self.prefs.lang)
                                         == crate::text::pl_video(self.prefs.lang)
@@ -362,24 +369,26 @@ impl Console {
                         if !ui.is_rect_visible(tile) {
                             continue;
                         }
-                        let (color, tag) = if self.jobs.offline.contains(&s.id) {
+                        let (color, tag) = if s.offline {
                             (RED, crate::text::tr("离线", "OFF"))
-                        } else if self.bus.program == s.id && self.bus.preview == s.id {
+                        } else if self.playout.bus.program == s.id
+                            && self.playout.bus.preview == s.id
+                        {
                             (RED, crate::text::tr("节目+预监", "PGM+PVW"))
-                        } else if self.bus.program == s.id {
+                        } else if self.playout.bus.program == s.id {
                             (RED, crate::text::tr("节目", "PGM"))
-                        } else if self.bus.preview == s.id {
+                        } else if self.playout.bus.preview == s.id {
                             (GREEN, crate::text::tr("预监", "PVW"))
-                        } else if self.pending_music == Some(s.id) {
+                        } else if self.playout.pending_music == Some(s.id) {
                             (BLUE, "CUE")
-                        } else if self.decks[2].id == s.id && s.kind == Kind::Music {
+                        } else if self.playout.decks[2].id == s.id && s.kind == Kind::Music {
                             (BLUE, crate::text::tr("音乐", "BGM"))
                         } else {
                             (DIM, "")
                         };
                         let res = ui
                             .interact(
-                                if self.rows {
+                                if self.library.rows {
                                     Rect::from_min_max(tile.min, tile.max - vec2(62., 0.))
                                 } else {
                                     Rect::from_min_max(tile.min, tile.max - vec2(0., 51.))
@@ -406,7 +415,7 @@ impl Console {
                             menu_layout(ui, 254.);
                             ui.add(Label::new(RichText::new(&s.name).strong()).truncate())
                                 .on_hover_text(&s.name);
-                            if self.jobs.offline.contains(&s.id)
+                            if s.offline
                                 && menu_row(
                                     ui,
                                     Folder,
@@ -436,7 +445,7 @@ impl Console {
                                 .on_hover_text(path.display().to_string());
                             }
                             ui.separator();
-                            if s.pages.is_some() && self.available_input(s.id) {
+                            if s.pages.is_some() && self.catalog.is_online(s.id) {
                                 for (forward, label) in [
                                     (false, crate::text::tr("上一页", "Previous page")),
                                     (true, crate::text::tr("下一页", "Next page")),
@@ -447,7 +456,7 @@ impl Console {
                                         label,
                                         WHITE,
                                     )
-                                    .on_hover_text(if self.bus.program == s.id {
+                                    .on_hover_text(if self.playout.bus.program == s.id {
                                         crate::text::ctl_page_next(self.prefs.lang)
                                     } else {
                                         crate::text::ctl_page_preview(self.prefs.lang)
@@ -462,7 +471,7 @@ impl Console {
                             }
                             if s.kind != Kind::Music
                                 && !s.camera
-                                && self.available_input(s.id)
+                                && self.catalog.is_online(s.id)
                                 && menu_row(
                                     ui,
                                     List,
@@ -510,7 +519,7 @@ impl Console {
                             }
                         });
 
-                        let frame = if self.rows {
+                        let frame = if self.library.rows {
                             if res.hovered() {
                                 fill(ui, tile, 0, SOFT);
                             }
@@ -551,12 +560,14 @@ impl Console {
                             {
                                 let b = rect(tile.right() - 60., y + 3., 58., ch - 6.);
                                 let why = self.remove_block(s.id);
-                                let res = hit(ui, b, Sense::click()).on_hover_text(why.unwrap_or(
-                                    crate::text::tr(
+                                let res = if let Some(reason) = why {
+                                    hit(ui, b, Sense::hover()).on_hover_text(reason)
+                                } else {
+                                    hit(ui, b, Sense::click()).on_hover_text(crate::text::tr(
                                         "从工程移除 · 保留原文件",
                                         "Remove from project · keep file",
-                                    ),
-                                ));
+                                    ))
+                                };
                                 let (face, col) = feedback(ui, &res, b, DIM, why.is_none());
                                 draw(
                                     ui,
@@ -572,7 +583,7 @@ impl Console {
                                     CAPTION,
                                     col,
                                 );
-                                if res.clicked() {
+                                if why.is_none() && res.clicked() {
                                     remove = Some(s.id);
                                 }
                             }
@@ -592,12 +603,13 @@ impl Console {
                             Kind::Still if !s.caption.is_empty() => Title,
                             _ => Still,
                         };
-                        if let Some(tex) = self.decks[..2]
+                        if let Some(tex) = self.playout.decks[..2]
                             .iter()
                             .rev()
                             .find(|d| d.id == s.id)
                             .and_then(|d| d.frame.as_ref())
                             .or_else(|| self.saved_page_texture(s.id))
+                            .or_else(|| self.catalog.thumbnail(s.id))
                             .or(s.poster.as_ref())
                         {
                             crate::display::Fit::Contain.paint(
@@ -618,12 +630,12 @@ impl Console {
                                 GREEN,
                             );
                         }
-                        if !self.rows {
+                        if !self.library.rows {
                             let header = rect(frame.left(), y + 3., cw - 12., 23.);
-                            let offline = self.jobs.offline.contains(&s.id);
-                            let tint = if offline || self.bus.program == s.id {
+                            let offline = s.offline;
+                            let tint = if offline || self.playout.bus.program == s.id {
                                 TALLY_PGM
-                            } else if self.bus.preview == s.id {
+                            } else if self.playout.bus.preview == s.id {
                                 TALLY_PVW
                             } else if res.hovered() {
                                 HOVER
@@ -644,7 +656,7 @@ impl Console {
                                 SMALL,
                                 if tag.is_empty() { WHITE } else { BG },
                             );
-                            let label = if let Some(d) = self.decks[..2]
+                            let label = if let Some(d) = self.playout.decks[..2]
                                 .iter()
                                 .find(|d| d.id == s.id && (d.error || d.pending.is_some()))
                             {
@@ -720,15 +732,19 @@ impl Console {
                                 right(ui, footer.shrink2(vec2(5., 0.)), info, CAPTION, WHITE);
                             }
                         }
-                        if !self.rows {
+                        if !self.library.rows {
                             let keys = rect(frame.left(), tile.bottom() - 50., cw - 12., 47.);
                             if let Some(a) = self.input_keys(ui, s, keys) {
                                 quick = Some((s.id, a));
                             }
                             if s.audio {
-                                let peaks = if self.bus.program == s.id && self.decks[1].playing {
+                                let peaks = if self.playout.bus.program == s.id
+                                    && self.playout.decks[1].playing
+                                {
                                     self.audio.peaks[0]
-                                } else if self.decks[2].id == s.id && self.decks[2].playing {
+                                } else if self.playout.decks[2].id == s.id
+                                    && self.playout.decks[2].playing
+                                {
                                     self.audio.peaks[1]
                                 } else {
                                     [0.; 2]
@@ -782,7 +798,7 @@ impl Console {
                     }
                     if n == 0 {
                         ui.add_space(22.);
-                        ui.label(if self.sources.is_empty() {
+                        ui.label(if self.catalog.loaded().is_empty() {
                             crate::text::tr(
                                 "拖入素材或点击「添加输入」",
                                 "Drop files here or click Add input",
@@ -799,11 +815,11 @@ impl Console {
         }
         if let Some((id, a)) = quick {
             if let crate::controls::Action::Page(forward) = a {
-                let i = usize::from(self.bus.program == id);
-                if i == 0 && self.bus.preview != id {
+                let i = usize::from(self.playout.bus.program == id);
+                if i == 0 && self.playout.bus.preview != id {
                     self.cue(id);
                 }
-                if self.decks[i].id == id {
+                if self.playout.decks[i].id == id {
                     if forward {
                         self.step_forward(i, ui.ctx())
                     } else {

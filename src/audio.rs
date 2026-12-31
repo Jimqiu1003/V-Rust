@@ -1,7 +1,13 @@
 //! Two independent stereo buses. UI replaces receivers, never waits on WASAPI.
-use crate::media::{BLOCK, Samples, sound};
-use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+pub(crate) mod capture;
+mod endpoints;
+mod mix;
+use crate::media::{Samples, sound};
+use cpal::traits::{DeviceTrait, StreamTrait};
 use crossbeam_channel::{Receiver, Sender, unbounded};
+pub(crate) use endpoints::Endpoints;
+use endpoints::resolve;
+use mix::{Command, Mixer};
 use std::{
     path::Path,
     sync::{
@@ -28,45 +34,20 @@ struct Tap {
     peak: [AtomicU32; 2],
 }
 #[derive(Default)]
-struct Reader {
-    rx: Option<Receiver<Samples>>,
-    clock: Option<Clock>,
-    count: u64,
-    block: Option<Samples>,
-    offset: usize,
-}
-impl Reader {
-    fn next(&mut self) -> [f32; 2] {
-        if self.block.is_none() {
-            self.block = self.rx.as_ref().and_then(|r| r.try_recv().ok());
-            self.offset = 0;
-        }
-        let Some(block) = &self.block else {
-            return [0.; 2];
-        };
-        self.count += 1;
-        let pair = block[self.offset];
-        self.offset += 1;
-        if self.offset == BLOCK {
-            self.block = None;
-        }
-        pair
-    }
-}
-#[derive(Default)]
 struct Shared {
     taps: [Tap; 3],
+    required: AtomicU32,
     fault: AtomicBool,
 }
 pub struct Audio {
     _stream: Option<cpal::Stream>,
     name: String,
     endpoint: Option<String>,
-    tx: Sender<(usize, Feed)>,
+    tx: Sender<Command>,
     shared: Arc<Shared>,
     pub rate: u32,
-    pub tap: Receiver<Vec<f32>>,
-    pub enabled: Arc<AtomicBool>,
+    capture: Option<capture::Tap>,
+    software: bool,
     pub input_gain: [f32; 2],
     pub levels: [f32; 3],
     pub mute: [bool; 3],
@@ -85,13 +66,33 @@ fn feed_for(path: &Path, pos: f64, rate: u32, looping: bool) -> (Receiver<Sample
         },
     )
 }
+/// A cued clip may start decoding sound, but it has no mixer connection.
+/// The deck owns this bounded feed until TAKE or cancellation. Seeking,
+/// replacing the file or changing device rate invalidates it.
+pub(crate) struct Prepared {
+    path: std::path::PathBuf,
+    pos: f64,
+    looping: bool,
+    feed: (Receiver<Samples>, Clock),
+}
+impl Prepared {
+    fn matches(&self, path: &Path, pos: f64, rate: u32, looping: bool) -> bool {
+        self.path == path && self.pos == pos && self.feed.1.rate == rate && self.looping == looping
+    }
+}
 impl Audio {
     pub fn new(target: Option<&str>) -> Self {
+        Self::from_device(resolve(target))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn disconnected() -> Self {
+        Self::from_device(None)
+    }
+
+    fn from_device(device: Option<cpal::Device>) -> Self {
         let (tx, rx) = unbounded();
         let shared = Arc::new(Shared::default());
-        let (sink, tap) = crossbeam_channel::bounded(32);
-        let enabled = Arc::new(AtomicBool::new(false));
-        let device = resolve(target);
         let name = device
             .as_ref()
             .and_then(|d| d.description().ok())
@@ -102,14 +103,14 @@ impl Audio {
             .and_then(|d| d.id().ok())
             .map(|d| d.to_string());
         let (stream, rate) = device
-            .and_then(|d| open(d, rx, shared.clone(), sink, enabled.clone()))
+            .and_then(|d| open(d, rx, shared.clone()))
             .map_or((None, 48000), |(s, r)| (Some(s), r));
         Self {
             _stream: stream,
             name,
             endpoint,
-            tap,
-            enabled,
+            capture: None,
+            software: false,
             tx,
             shared,
             rate,
@@ -127,12 +128,44 @@ impl Audio {
         self._stream.is_some() && !self.shared.fault.load(Relaxed)
     }
     pub fn route(&self, index: usize, source: Option<(&Path, f64, bool)>) -> Option<Clock> {
+        self.route_prepared(index, source, None)
+    }
+    pub(crate) fn prepare(&self, path: &Path, pos: f64, looping: bool) -> Option<Prepared> {
+        // No physical device and no recording means no need for an audio
+        // process. The silent recording clock has its own cold-start budget.
         if !self.available() {
             return None;
         }
-        let feed = source.map(|(p, t, looping)| feed_for(p, t, self.rate, looping));
-        let clock = feed.as_ref().map(|(_, c)| c.clone());
-        self.tx.send((index, feed)).ok()?;
+        Some(Prepared {
+            path: path.to_path_buf(),
+            pos,
+            looping,
+            feed: feed_for(path, pos, self.rate, looping),
+        })
+    }
+    pub(crate) fn route_prepared(
+        &self,
+        index: usize,
+        source: Option<(&Path, f64, bool)>,
+        prepared: Option<Prepared>,
+    ) -> Option<Clock> {
+        if !self.available() && !self.software {
+            return None;
+        }
+        let feed = source.map(|(p, t, looping)| {
+            prepared
+                .filter(|ready| ready.matches(p, t, self.rate, looping))
+                .map(|ready| ready.feed)
+                .unwrap_or_else(|| feed_for(p, t, self.rate, looping))
+        });
+        // The silent mixer generates sample blocks from Instant, the very
+        // clock the video deck already follows. Its buffered sample count is
+        // neither a device playhead nor a reason to slew the picture ahead.
+        let clock = feed
+            .as_ref()
+            .filter(|_| !self.software)
+            .map(|(_, c)| c.clone());
+        self.tx.send(Command::Route(index, feed)).ok()?;
         clock
     }
     pub fn update(&mut self, paused: [bool; 2], silent: bool) {
@@ -160,16 +193,14 @@ impl Audio {
 }
 fn open(
     device: cpal::Device,
-    control: Receiver<(usize, Feed)>,
+    control: Receiver<Command>,
     shared: Arc<Shared>,
-    sink: Sender<Vec<f32>>,
-    enabled: Arc<AtomicBool>,
 ) -> Option<(cpal::Stream, u32)> {
     let config = device.default_output_config().ok()?;
     use cpal::SampleFormat::*;
     macro_rules! build {
         ($t:ty) => {
-            build::<$t>(device, config, control, shared, sink, enabled)
+            build::<$t>(device, config, control, shared)
         };
     }
     match config.sample_format() {
@@ -184,120 +215,29 @@ fn open(
 fn build<T: cpal::SizedSample + cpal::FromSample<f32>>(
     device: cpal::Device,
     config: cpal::SupportedStreamConfig,
-    control: Receiver<(usize, Feed)>,
+    control: Receiver<Command>,
     shared: Arc<Shared>,
-    sink: Sender<Vec<f32>>,
-    enabled: Arc<AtomicBool>,
 ) -> Option<(cpal::Stream, u32)> {
     let channels = config.channels() as usize;
     let rate = config.sample_rate();
+    if channels == 0 || !(8000..=768000).contains(&rate) {
+        return None;
+    }
     // In a benchmark the encoder still gets the real mix. Keep the test
     // signal off the physical speakers, including in portable builds.
     let silent_monitor = std::env::args_os()
         .any(|a| (cfg!(feature = "smoke") && a == "--smoke") || a == "--benchmark");
-    let mut readers = [Reader::default(), Reader::default()];
-    let faults = shared.clone();
+    let mut mixer = Mixer::new(control, shared.clone(), rate);
     let stream = device
         .build_output_stream(
             config.into(),
-            move |data: &mut [T], _| {
-                while let Ok((i, rx)) = control.try_recv() {
-                    let (stream, clock) = rx.unzip();
-                    readers[i] = Reader {
-                        rx: stream,
-                        clock,
-                        ..Default::default()
-                    };
-                }
-                let gain = shared
-                    .taps
-                    .each_ref()
-                    .map(|t| f32::from_bits(t.gain.load(Relaxed)));
-                let paused = shared.taps.each_ref().map(|t| t.paused.load(Relaxed));
-                if !enabled.load(Relaxed)
-                    && readers
-                        .iter()
-                        .enumerate()
-                        .all(|(i, r)| paused[i] || r.rx.is_none())
-                {
-                    data.fill(T::EQUILIBRIUM);
-                    return;
-                }
-                let mut peaks = [[0_f32; 2]; 3];
-                let mut capture = (enabled.load(Relaxed) && !sink.is_full())
-                    .then(|| Vec::with_capacity(data.len() / channels * 2));
-                for frame in data.chunks_exact_mut(channels) {
-                    let mut out = [0_f32; 2];
-                    for (i, reader) in readers.iter_mut().enumerate() {
-                        if paused[i] || reader.rx.is_none() {
-                            continue;
-                        }
-                        let pair = reader.next();
-                        for j in 0..2 {
-                            let s = pair[j] * gain[i];
-                            peaks[i][j] = peaks[i][j].max(s.abs());
-                            out[j] += s;
-                        }
-                    }
-                    frame.fill(T::EQUILIBRIUM);
-                    for j in 0..2 {
-                        let mixed = out[j] * gain[2];
-                        peaks[2][j] = peaks[2][j].max(mixed.abs());
-                        out[j] = mixed.clamp(-1., 1.);
-                    }
-                    if channels == 1 {
-                        let mono = (out[0] + out[1]) * 0.5;
-                        out.fill(mono);
-                        frame[0] = T::from_sample(out[0]);
-                    } else {
-                        frame[0] = T::from_sample(out[0]);
-                        frame[1] = T::from_sample(out[1]);
-                    }
-                    if let Some(samples) = capture.as_mut() {
-                        samples.extend_from_slice(&out);
-                    }
-                }
-                if let Some(samples) = capture {
-                    let _ = sink.try_send(samples);
-                }
-                if silent_monitor {
-                    data.fill(T::EQUILIBRIUM);
-                }
-                for reader in &readers {
-                    if let Some(clock) = &reader.clock {
-                        clock.samples.store(reader.count, Relaxed);
-                    }
-                }
-                for (tap, pair) in shared.taps.iter().zip(peaks) {
-                    for (v, p) in tap.peak.iter().zip(pair) {
-                        v.fetch_max(p.to_bits(), Relaxed);
-                    }
-                }
-            },
-            move |_| faults.fault.store(true, Relaxed),
+            move |data: &mut [T], _| mixer.output(data, channels, silent_monitor),
+            move |_| shared.fault.store(true, Relaxed),
             None,
         )
         .ok()?;
     stream.play().ok()?;
     Some((stream, rate))
-}
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn starvation_outputs_silence_and_resumes() {
-        let (tx, rx) = unbounded();
-        let mut reader = Reader {
-            rx: Some(rx),
-            ..Default::default()
-        };
-        assert_eq!(reader.next(), [0.; 2]);
-        tx.send(Box::new([[0.25, -0.5]; BLOCK])).unwrap();
-        for _ in 0..BLOCK {
-            assert_eq!(reader.next(), [0.25, -0.5])
-        }
-        assert_eq!(reader.next(), [0.; 2]);
-    }
 }
 
 #[test]
@@ -319,190 +259,131 @@ fn repeated_clip_pcm() {
     }
 }
 
-fn resolve(target: Option<&str>) -> Option<cpal::Device> {
-    let host = cpal::default_host();
-    match target {
-        None => host.default_output_device(),
-        Some(id) => host
-            .output_devices()
-            .ok()?
-            .find(|d| d.id().is_ok_and(|v| v.to_string() == id)),
-    }
-}
-type DeviceList = Vec<(String, String)>;
-#[derive(Default)]
-pub(crate) struct Endpoints {
-    devices: Option<DeviceList>,
-    scanning: Option<Receiver<DeviceList>>,
-    opening: Option<Receiver<(Option<String>, Audio)>>,
-    retry: Option<std::time::Instant>,
-    failed: bool,
-}
-impl Endpoints {
-    fn scan(&mut self, ctx: &eframe::egui::Context) {
-        let (tx, rx) = crossbeam_channel::bounded(1);
-        self.scanning = Some(rx);
-        let ctx = ctx.clone();
-        std::thread::spawn(move || {
-            let list = cpal::default_host()
-                .output_devices()
-                .into_iter()
-                .flatten()
-                .filter_map(|d| {
-                    Some((
-                        d.id().ok()?.to_string(),
-                        d.description().ok()?.name().to_owned(),
-                    ))
-                })
-                .collect();
-            let _ = tx.send(list);
-            ctx.request_repaint();
-        });
-    }
-    fn switch(&mut self, ctx: &eframe::egui::Context, target: Option<String>, save: bool) {
-        let (tx, rx) = crossbeam_channel::bounded(1);
-        self.opening = Some(rx);
-        let ctx = ctx.clone();
-        std::thread::spawn(move || {
-            let audio = Audio::new(target.as_deref());
-            let _ = tx.send((if save { target } else { None }, audio));
-            ctx.request_repaint();
-        });
-    }
-}
 impl crate::Console {
-    pub(crate) fn poll_endpoint(&mut self, ctx: &eframe::egui::Context) {
-        use std::time::{Duration, Instant};
-        let ep = &mut self.endpoints;
-        if let Some(rx) = &ep.scanning
-            && let Ok(list) = rx.try_recv()
-        {
-            ep.devices = Some(list);
-            ep.scanning = None;
-        }
-        if let Some(rx) = &ep.opening {
-            let Ok((target, mut next)) = rx.try_recv() else {
-                return;
-            };
-            ep.opening = None;
-            ep.retry = Some(Instant::now() + Duration::from_secs(4));
-            ep.failed = !next.available() || self.studio.session.is_some();
-            if ep.failed {
-                return;
-            }
-            if self.prefs.master_device != target {
-                self.prefs.master_device = target;
-                self.prefs.save();
-            }
-            next.levels = self.audio.levels;
-            next.mute = self.audio.mute;
-            next.selected = self.audio.selected;
-            next.input_gain = self.audio.input_gain;
-            next.input_mute = self.audio.input_mute;
-            next.update([true, true], true);
-            let old = std::mem::replace(&mut self.audio, next);
-            old.shared.taps[2].gain.store(0, Relaxed);
-            std::thread::spawn(move || drop(old));
-            for i in 1..=2 {
-                if self.decks[i].id != 0 && self.decks[i].pos < self.src(self.decks[i].id).length {
-                    self.route(i);
+    /// Apply transport, input gain and effective master mute together. Recording
+    /// must see the same routing on its first block as the program monitor.
+    pub(crate) fn sync_audio_mix(&mut self) {
+        let inputs = [self.playout.bus.program, self.playout.decks[2].id];
+        self.audio.input_gain = inputs.map(|id| self.controls.gain.get(&id).copied().unwrap_or(1.));
+        self.audio.input_mute = inputs.map(|id| self.controls.muted.contains(&id));
+        let paused = [
+            !self.playout.decks[1].playing || !self.playout.decks[1].ready(),
+            !self.playout.decks[2].playing,
+        ];
+        let silent = self.playout.bus.silent()
+            && !(self.smoke && self.studio.session.is_some() && !self.playout.bus.locked());
+        self.audio.update(paused, silent);
+        if let Some(tap) = &self.audio.capture {
+            let gains = self
+                .audio
+                .shared
+                .taps
+                .each_ref()
+                .map(|control| f32::from_bits(control.gain.load(Relaxed)));
+            let mut required = 0;
+            for (i, id) in inputs.into_iter().enumerate() {
+                if !paused[i] && gains[i] > 0. && gains[2] > 0. && self.catalog.source(id).audio {
+                    required |= 1 << i;
                 }
             }
-            return;
-        }
-        if self.audio.available() || self.studio.session.is_some() {
-            return;
-        }
-        ctx.request_repaint_after(Duration::from_secs(1));
-        let due = ep
-            .retry
-            .get_or_insert_with(|| Instant::now() + Duration::from_secs(3));
-        if Instant::now() >= *due {
-            // Pin even a formerly default endpoint during fault recovery.
-            let target = self
-                .prefs
-                .master_device
-                .clone()
-                .or_else(|| self.audio.endpoint.clone());
-            ep.switch(ctx, target, self.prefs.master_device.is_some());
+            self.audio.shared.required.store(required, Relaxed);
+            tap.expect(required != 0);
         }
     }
-    pub(crate) fn audio_settings(&mut self, ui: &mut eframe::egui::Ui) {
-        use crate::text::tr;
-        let ep = &mut self.endpoints;
-        crate::widgets::panel_title(
-            ui,
-            crate::glyph::Icon::Speaker,
-            tr("主输出 · HDMI / USB", "Master · HDMI / USB"),
-            crate::widgets::BLUE,
-        );
-        if self.audio.available() {
-            ui.colored_label(
-                crate::widgets::GREEN,
-                format!("{} · {} Hz", self.audio.name, self.audio.rate),
-            );
-        } else {
-            ui.colored_label(
-                eframe::egui::Color32::LIGHT_RED,
-                tr("设备离线 · 请检查接线", "Output offline · check cable"),
-            );
-        }
-        ui.small(tr("先接好礼堂音响，再选择对应设备。指定设备失联时不会切到其他扬声器。","Connect the hall system first. A pinned output will never fall back to other speakers."));
-        ui.separator();
-        if ep.scanning.is_none()
-            && (ep.devices.is_none() || ui.button(tr("重新扫描", "Rescan")).clicked())
+
+    pub(crate) fn begin_recording_mix(&mut self, tap: capture::Tap) {
+        self.audio.capture = Some(tap.clone());
+        self.sync_audio_mix();
+        if self.audio.available()
+            && self
+                .audio
+                .tx
+                .send(Command::Capture(Some(tap.producer())))
+                .is_ok()
         {
-            ep.scan(ui.ctx());
+            return;
         }
-        if ep.scanning.is_some() || ep.opening.is_some() {
-            ui.spinner();
+        self.software_recording_mix(tap, false);
+    }
+
+    pub(crate) fn check_recording_mix(&mut self) {
+        if let Some(tap) = &self.audio.capture
+            && !self.audio.software
+            && (!self.audio.available() || tap.stalled())
+        {
+            self.software_recording_mix(tap.clone(), true);
         }
-        if self.studio.session.is_some() {
-            ui.label(tr(
-                "录制或直播结束后可切换和恢复设备",
-                "Stop recording or streaming to change or recover the output.",
-            ));
+    }
+
+    fn software_recording_mix(&mut self, tap: capture::Tap, lost: bool) {
+        let start = std::time::Instant::now();
+        // Pin the original endpoint. Its delayed callbacks are silenced before
+        // routing is rebuilt. This path never resolves a default audio device.
+        self.audio.shared.fault.store(true, Relaxed);
+        if let Some(stream) = self.audio._stream.take() {
+            std::thread::spawn(move || drop(stream));
         }
-        if ep.failed {
-            ui.colored_label(
-                eframe::egui::Color32::LIGHT_RED,
-                tr(
-                    "未能切换设备，保留原设置",
-                    "Could not switch. Previous settings retained.",
-                ),
-            );
+        tap.health.software.store(true, Relaxed);
+        tap.health.monitor_lost.store(lost, Relaxed);
+        let (tx, rx) = unbounded();
+        self.audio.tx = tx;
+        self.audio.software = true;
+        for i in 1..=2 {
+            let deck = &self.playout.decks[i];
+            if deck.id != 0 && deck.pos < self.catalog.source(deck.id).length {
+                self.route(i);
+            }
         }
-        let mut choose = None;
-        ui.add_enabled_ui(
-            self.studio.session.is_none() && ep.opening.is_none() && !self.bus.locked(),
-            |ui| {
-                if ui
-                    .selectable_label(
-                        self.prefs.master_device.is_none(),
-                        tr("使用当前系统默认设备", "Use current system default"),
-                    )
-                    .clicked()
-                {
-                    choose = Some(None);
-                }
-                for (id, name) in ep.devices.iter().flatten() {
-                    if ui
-                        .selectable_label(self.prefs.master_device.as_ref() == Some(id), name)
-                        .clicked()
-                    {
-                        choose = Some(Some(id.clone()));
-                    }
-                }
-            },
-        );
-        if let Some(target) = choose {
-            ep.switch(ui.ctx(), target, true);
+        let _ = self.audio.tx.send(Command::Capture(Some(tap.producer())));
+        let clock = Mixer::new(rx, self.audio.shared.clone(), self.audio.rate);
+        std::thread::spawn(move || clock.run_silent(start));
+        self.note = crate::text::tr(
+            "音频设备离线，正在用软件混音录制或推流。扬声器无声。",
+            "Audio output offline. Software mix active for recording or streaming. Speakers silent.",
+        ).into();
+    }
+
+    pub(crate) fn end_recording_mix(&mut self) {
+        let _ = self.audio.tx.send(Command::Capture(None));
+        self.audio.capture = None;
+        self.audio.shared.required.store(0, Relaxed);
+        if std::mem::take(&mut self.audio.software) {
+            for deck in &mut self.playout.decks[1..] {
+                deck.set_clock(None);
+            }
         }
     }
 }
+
 #[test]
-fn invalid_endpoint_never_uses_default() {
-    assert!(resolve(Some("missing-endpoint-for-test")).is_none());
+fn buffered_software_audio_never_steers_the_video_playhead() {
+    let (tx, rx) = unbounded();
+    let mut audio = Audio::disconnected();
+    audio.software = true;
+    audio.tx = tx;
+    let (_input, blocks) = crossbeam_channel::bounded(2);
+    let path = Path::new("synthetic.mp4");
+    let prepared = Prepared {
+        path: path.to_owned(),
+        pos: 2.,
+        looping: true,
+        feed: (
+            blocks,
+            Clock {
+                samples: Arc::new(std::sync::atomic::AtomicU64::new(4800)),
+                rate: audio.rate,
+            },
+        ),
+    };
+    assert!(
+        audio
+            .route_prepared(0, Some((path, 2., true)), Some(prepared))
+            .is_none()
+    );
+    let Command::Route(0, Some((_, clock))) = rx.try_recv().unwrap() else {
+        panic!("software route was lost")
+    };
+    assert_eq!(clock.samples.load(Relaxed), 4800);
 }
 
 #[test]
@@ -527,4 +408,31 @@ fn cumulative_pcm_clock_tracks_a_hundred_video_wraps() {
         assert_eq!(d.tick(&ctx, 3.), Tick::Loop);
         assert_eq!(d.pos, 0.);
     }
+}
+
+#[test]
+fn preview_audio_is_bound_to_the_exact_cued_clip_and_format() {
+    let (tx, rx) = crossbeam_channel::bounded(1);
+    let audio = Audio::disconnected();
+    assert!(audio.prepare(Path::new("intro.mp4"), 0., false).is_none());
+    let feed = Prepared {
+        path: "intro.mp4".into(),
+        pos: 0.,
+        looping: false,
+        feed: (
+            rx,
+            Clock {
+                rate: 48000,
+                samples: Default::default(),
+            },
+        ),
+    };
+    tx.send(Box::new([[0.2; 2]; crate::media::BLOCK])).unwrap();
+    assert!(feed.matches(Path::new("intro.mp4"), 0., 48000, false));
+    assert!(!feed.matches(Path::new("new.mp4"), 0., 48000, false));
+    assert!(!feed.matches(Path::new("intro.mp4"), 1., 48000, false));
+    assert!(!feed.matches(Path::new("intro.mp4"), 0., 44100, false));
+    assert!(!feed.matches(Path::new("intro.mp4"), 0., 48000, true));
+    assert_eq!(feed.feed.1.time(), 0.);
+    assert_eq!(feed.feed.0.len(), 1);
 }

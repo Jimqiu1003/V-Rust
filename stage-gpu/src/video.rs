@@ -88,13 +88,81 @@ impl VideoFrame {
     }
 }
 
-pub struct Reader {
-    reader: IMFSourceReader,
+/// Share the exact same Y/UV views and shader between MF surfaces and a
+/// CPU-decoded, tightly packed NV12 upload. A live lease is never reused.
+pub struct Nv12 {
     gpu: Device,
     size: [u32; 2],
     hd: bool,
     pool: SyncSender<Planes>,
     free: Receiver<Planes>,
+}
+
+impl Nv12 {
+    pub fn new(gpu: &Device, size: [u32; 2], hd: bool) -> Result<Self> {
+        if size
+            .iter()
+            .any(|v| *v == 0 || *v > 8192 || !v.is_multiple_of(2))
+        {
+            return Err(invalid("invalid NV12 dimensions"));
+        }
+        let (pool, free) = sync_channel(5);
+        Ok(Self {
+            gpu: gpu.clone(),
+            size,
+            hd,
+            pool,
+            free,
+        })
+    }
+    fn acquire(&self) -> Result<Planes> {
+        if let Ok(data) = self.free.try_recv() {
+            return Ok(data);
+        }
+        let texture = self
+            .gpu
+            .texture(self.size, DXGI_FORMAT_NV12, D3D11_BIND_SHADER_RESOURCE)?;
+        Ok(Planes {
+            y: self.gpu.view(&texture, DXGI_FORMAT_R8_UNORM)?,
+            uv: self.gpu.view(&texture, DXGI_FORMAT_R8G8_UNORM)?,
+            texture,
+        })
+    }
+    fn lease(&self, data: Planes, timestamp: i64) -> VideoFrame {
+        VideoFrame {
+            lease: Arc::new(Lease {
+                data: Some(data),
+                pool: self.pool.clone(),
+                device: self.gpu.dev.clone(),
+            }),
+            timestamp,
+            hd: self.hd,
+        }
+    }
+
+    /// Tightly packed Y rows followed by the interleaved UV rows, both
+    /// with the same byte pitch. Decoding itself does not require DXVA.
+    pub fn upload(&mut self, bytes: &[u8], timestamp: i64) -> Result<VideoFrame> {
+        let [w, h] = self.size;
+        if bytes.len() != (w * h * 3 / 2) as usize {
+            return Err(invalid("invalid NV12 length"));
+        }
+        let data = self.acquire()?;
+        // SAFETY: a full, even-sized NV12 subresource with the verified byte
+        // count and pitch above. UpdateSubresource consumes the bytes before
+        // returning. The shared immediate context is multithread protected.
+        unsafe {
+            self.gpu
+                .ctx
+                .UpdateSubresource(&data.texture, 0, None, bytes.as_ptr().cast(), w, 0);
+        }
+        Ok(self.lease(data, timestamp))
+    }
+}
+
+pub struct Reader {
+    reader: IMFSourceReader,
+    nv12: Nv12,
     _runtime: Runtime,
 }
 
@@ -171,14 +239,9 @@ impl Reader {
                 2 => false,
                 _ => return Err(invalid("unsupported YUV matrix")),
             };
-            let (pool, free) = sync_channel(5);
             Ok(Self {
                 reader,
-                gpu: gpu.clone(),
-                size,
-                hd,
-                pool,
-                free,
+                nv12: Nv12::new(gpu, size, hd)?,
                 _runtime: runtime,
             })
         }
@@ -220,7 +283,7 @@ impl Reader {
                     // surface, e.g. 1920x1088 for 1080 visible lines.
                     let ty = self.reader.GetCurrentMediaType(VIDEO)?;
                     let size = ty.GetUINT64(&MF_MT_FRAME_SIZE)?;
-                    let [w, h] = self.size;
+                    let [w, h] = self.nv12.size;
                     if ty.GetGUID(&MF_MT_SUBTYPE)? != MFVideoFormat_NV12
                         || !(w..=w.next_multiple_of(64)).contains(&((size >> 32) as u32))
                         || !(h..=h.next_multiple_of(64)).contains(&(size as u32))
@@ -231,8 +294,8 @@ impl Reader {
                     {
                         return Err(invalid("decoder format changed"));
                     }
-                    self.hd = match ty.GetUINT32(&MF_MT_YUV_MATRIX).unwrap_or_default() {
-                        0 => self.hd,
+                    self.nv12.hd = match ty.GetUINT32(&MF_MT_YUV_MATRIX).unwrap_or_default() {
+                        0 => self.nv12.hd,
                         1 => true,
                         2 => false,
                         _ => return Err(invalid("YUV matrix changed")),
@@ -260,37 +323,24 @@ impl Reader {
                 let sub = buffer.GetSubresourceIndex()?;
                 let mut desc = D3D11_TEXTURE2D_DESC::default();
                 tex.GetDesc(&mut desc);
-                let [w, h] = self.size;
+                let [w, h] = self.nv12.size;
                 if desc.Format != DXGI_FORMAT_NV12
                     || desc.Width < w
                     || desc.Height < h
                     || desc.MipLevels != 1
                     || sub >= desc.ArraySize
-                    || tex.GetDevice()? != self.gpu.dev
+                    || tex.GetDevice()? != self.nv12.gpu.dev
                 {
                     return Err(invalid("unsupported decoder surface"));
                 }
-                let data = if let Ok(t) = self.free.try_recv() {
-                    t
-                } else {
-                    let texture = self.gpu.texture(
-                        self.size,
-                        DXGI_FORMAT_NV12,
-                        D3D11_BIND_SHADER_RESOURCE,
-                    )?;
-                    Planes {
-                        y: self.gpu.view(&texture, DXGI_FORMAT_R8_UNORM)?,
-                        uv: self.gpu.view(&texture, DXGI_FORMAT_R8G8_UNORM)?,
-                        texture,
-                    }
-                };
+                let data = self.nv12.acquire()?;
                 let area = D3D11_BOX {
                     right: w,
                     bottom: h,
                     back: 1,
                     ..Default::default()
                 };
-                self.gpu.ctx.CopySubresourceRegion(
+                self.nv12.gpu.ctx.CopySubresourceRegion(
                     &data.texture,
                     0,
                     0,
@@ -300,15 +350,7 @@ impl Reader {
                     sub,
                     Some(&area),
                 );
-                return Ok(Some(VideoFrame {
-                    lease: Arc::new(Lease {
-                        data: Some(data),
-                        pool: self.pool.clone(),
-                        device: self.gpu.dev.clone(),
-                    }),
-                    timestamp: pts,
-                    hd: self.hd,
-                }));
+                return Ok(Some(self.nv12.lease(data, pts)));
             }
         }
         Err(invalid("empty video samples"))

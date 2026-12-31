@@ -1,4 +1,4 @@
-//! Narrow Win32 boundary. Only manage the program window on this UI thread.
+//! Win32 host boundary. Only manage the program window on this UI thread.
 use std::{
     cell::Cell,
     ptr::{null, null_mut},
@@ -7,87 +7,60 @@ use windows_sys::Win32::{
     Foundation::*,
     Graphics::{Dwm::*, Gdi::*},
     System::Threading::GetCurrentThreadId,
-    UI::{Shell::*, WindowsAndMessaging::*},
+    UI::{Input::KeyboardAndMouse::VK_F12, Shell::*, WindowsAndMessaging::*},
 };
+mod display;
+mod glow;
+use display::Interface;
+pub use display::{Screen, control, screens};
+pub use glow::GlowViewport;
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct Screen {
-    pub bounds: [i32; 4],
-    pub primary: bool,
-    pub device: [u16; 32],
-}
-impl Screen {
-    pub fn width(&self) -> i32 {
-        self.bounds[2]
-    }
-    pub fn height(&self) -> i32 {
-        self.bounds[3]
-    }
-    pub fn external(self, control: Option<Screen>) -> bool {
-        let [x, y, w, h] = self.bounds;
-        !self.primary
-            && w > 0
-            && h > 0
-            && control.is_some_and(|c| {
-                c.device != self.device && {
-                    let [a, b, u, v] = c.bounds;
-                    x.saturating_add(w) <= a
-                        || a.saturating_add(u) <= x
-                        || y.saturating_add(h) <= b
-                        || b.saturating_add(v) <= y
-                }
-            })
-    }
-}
-fn info(m: HMONITOR) -> Option<Screen> {
-    if m.is_null() {
+/// Quota-aware space available to this process on the actual target volume.
+/// Workers call this before writing optional, disposable image snapshots.
+pub fn free_bytes(directory: &std::path::Path) -> Option<u64> {
+    use std::os::windows::ffi::OsStrExt;
+    let mut wide: Vec<u16> = directory.as_os_str().encode_wide().collect();
+    if wide.contains(&0) || !directory.is_absolute() {
         return None;
     }
-    let mut s = MONITORINFOEXW::default();
-    s.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
-    // SAFETY: the first field of MONITORINFOEXW is the required MONITORINFO.
-    if unsafe { GetMonitorInfoW(m, &mut s.monitorInfo) } == 0 {
-        return None;
-    }
-    let r = s.monitorInfo.rcMonitor;
-    Some(Screen {
-        bounds: [r.left, r.top, r.right - r.left, r.bottom - r.top],
-        primary: s.monitorInfo.dwFlags & 1 != 0,
-        device: s.szDevice,
-    })
-}
-pub fn screens() -> Vec<Screen> {
-    unsafe extern "system" fn visit(m: HMONITOR, _: HDC, _: *mut RECT, arg: LPARAM) -> i32 {
-        if let Some(s) = info(m) {
-            // SAFETY: EnumDisplayMonitors synchronously supplies our vector.
-            unsafe {
-                (*(arg as *mut Vec<Screen>)).push(s);
-            }
-        }
-        1
-    }
-    let mut list = Vec::new();
-    if unsafe {
-        EnumDisplayMonitors(
+    wide.push(0);
+    let mut available = 0;
+    // SAFETY: the path is NUL terminated, the first output is a valid u64
+    // and Windows permits null for the unused volume totals.
+    let ok = unsafe {
+        windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW(
+            wide.as_ptr(),
+            &mut available,
             null_mut(),
-            null(),
-            Some(visit),
-            &mut list as *mut _ as isize,
+            null_mut(),
         )
-    } == 0
-    {
-        list.clear();
-    }
-    list
+    };
+    (ok != 0).then_some(available)
 }
-pub fn control(id: isize) -> Option<Screen> {
-    let hwnd = id as HWND;
-    // Accept only a real window belonging to the calling UI thread.
+
+#[test]
+fn free_space_is_queried_on_the_explicit_volume() {
+    assert!(free_bytes(&std::env::temp_dir()).is_some());
+    assert!(free_bytes(std::path::Path::new(".")).is_none());
+    assert!(free_bytes(std::path::Path::new("C:\\broken\0path")).is_none());
+}
+
+fn owned(hwnd: HWND) -> bool {
+    // SAFETY: user32 validates the opaque HWND, including stale handles.
+    !hwnd.is_null() && unsafe { GetWindowThreadProcessId(hwnd, null_mut()) == GetCurrentThreadId() }
+}
+fn hidden_surface(hwnd: HWND, root: HWND) -> bool {
+    if hwnd == root || !owned(hwnd) || !owned(root) {
+        return false;
+    }
+    // SAFETY: both HWNDs belong to this UI thread. Only a new hidden,
+    // top-level winit viewport can become a program surface.
     unsafe {
-        if hwnd.is_null() || GetWindowThreadProcessId(hwnd, null_mut()) != GetCurrentThreadId() {
-            return None;
-        }
-        info(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONULL))
+        let class = GetClassLongW(root, GCW_ATOM);
+        class != 0
+            && GetClassLongW(hwnd, GCW_ATOM) == class
+            && GetWindowLongW(hwnd, GWL_STYLE) as u32 & WS_CHILD == 0
+            && IsWindowVisible(hwnd) == 0
     }
 }
 #[derive(Clone, Copy)]
@@ -95,11 +68,33 @@ struct Guard {
     hwnd: HWND,
     root: isize,
     target: Screen,
+    interface: Option<Interface>,
     rect: [i32; 4],
     armed: bool,
     invalid: bool,
 }
-thread_local! {static ACTIVE:Cell<Option<Guard>>=const{Cell::new(None)};}
+thread_local! {
+    static ACTIVE: Cell<Option<Guard>> = const { Cell::new(None) };
+    static PENDING_F12: Cell<Option<isize>> = const { Cell::new(None) };
+}
+
+/// eframe dispatches immediate stage input only after the control UI has
+/// acted. If the non-activating stage nevertheless receives F12, deliver it
+/// to that same application's next control pass before a queued TAKE.
+pub fn take_emergency(root: isize) -> bool {
+    if PENDING_F12.get() != Some(root) {
+        return false;
+    }
+    PENDING_F12.set(None);
+    true
+}
+
+/// Sticky across an automatic reconnect and unexpected viewport destruction.
+/// Only an explicit teardown acknowledges the fault.
+pub fn lost(root: isize) -> bool {
+    ACTIVE.get().is_some_and(|g| g.invalid || g.root != root)
+}
+
 impl Guard {
     fn placed(self) -> bool {
         let mut r = RECT::default();
@@ -128,9 +123,12 @@ impl Guard {
         if self.invalid {
             return false;
         }
-        let [x, y, _, _] = self.target.bounds;
-        let live = info(unsafe { MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONULL) });
-        live == Some(self.target) && self.target.external(control(self.root))
+        self.target.live(self.root)
+    }
+    fn recheck(self) {
+        if !self.safe() || Interface::changed(self.interface, Interface::read(self.target)) {
+            self.invalidate();
+        }
     }
 }
 const WATCH: usize = 0x56525354;
@@ -149,11 +147,39 @@ unsafe extern "system" fn protect(
             match msg {
                 WM_NCDESTROY => {
                     KillTimer(hwnd, WATCH);
-                    ACTIVE.set(None);
+                    // A normal close already removed the subclass in hide().
+                    // Preserve the fault but never use a destroyed HWND again.
+                    ACTIVE.set(Some(Guard {
+                        hwnd: null_mut(),
+                        armed: false,
+                        invalid: true,
+                        ..g
+                    }));
                     RemoveWindowSubclass(hwnd, Some(protect), 1);
                 }
                 WM_SYSCOMMAND if w as u32 & 0xfff0 == SC_MINIMIZE => return 0,
-                WM_DISPLAYCHANGE if !g.safe() => g.invalidate(),
+                WM_KEYDOWN | WM_SYSKEYDOWN if w == VK_F12 as WPARAM && owned(g.root as HWND) => {
+                    PENDING_F12.set(Some(g.root));
+                    InvalidateRect(g.root as HWND, null(), 0);
+                    return 0;
+                }
+                WM_DISPLAYCHANGE => g.recheck(),
+                WM_POWERBROADCAST
+                    if matches!(
+                        w as u32,
+                        PBT_APMRESUMEAUTOMATIC
+                            | PBT_APMRESUMECRITICAL
+                            | PBT_APMRESUMESUSPEND
+                            | PBT_APMRESUMESTANDBY
+                    ) =>
+                {
+                    g.recheck()
+                }
+                // USB and other unrelated devices also trigger this message.
+                // Only check it if the driver supplied a monitor interface.
+                WM_DEVICECHANGE if w as u32 == DBT_DEVNODES_CHANGED && g.interface.is_some() => {
+                    g.recheck()
+                }
                 // The console may stop repainting when minimized. Keep this
                 // check on the stage HWND and never take keyboard focus.
                 WM_TIMER if w == WATCH => {
@@ -210,26 +236,11 @@ unsafe extern "system" fn protect(
         DefSubclassProc(hwnd, msg, w, l)
     }
 }
-struct Lookup<'a> {
-    title: &'a [u16],
-    hwnd: HWND,
-}
-unsafe extern "system" fn find(hwnd: HWND, l: LPARAM) -> i32 {
-    // SAFETY: lookup is exclusively borrowed during EnumThreadWindows.
-    unsafe {
-        let q = &mut *(l as *mut Lookup<'_>);
-        let mut name = [0u16; 256];
-        let len = GetWindowTextW(hwnd, name.as_mut_ptr(), 256);
-        if len > 0 && name[..len as usize] == *q.title {
-            q.hwnd = hwnd;
-            return 0;
-        }
-    }
-    1
-}
 pub fn hide() {
-    if let Some(g) = ACTIVE.take() {
-        // SAFETY: WM_NCDESTROY also clears ACTIVE; handles never cross threads.
+    if let Some(g) = ACTIVE.take()
+        && !g.hwnd.is_null()
+    {
+        // SAFETY: WM_NCDESTROY clears the HWND. Handles never cross threads.
         unsafe {
             KillTimer(g.hwnd, WATCH);
             ShowWindow(g.hwnd, SW_HIDE);
@@ -237,10 +248,12 @@ pub fn hide() {
         }
     }
 }
-pub fn present(title: &str, root: isize, target: Screen, full: bool) -> bool {
-    place(title, root, target, full, true)
+/// Present the HWND held by the native renderer. Once bound, a different
+/// window can only be admitted after the previous session has ended.
+pub fn present(window: isize, root: isize, target: Screen, full: bool) -> bool {
+    place(window as HWND, root, target, full, true)
 }
-fn place(title: &str, root: isize, target: Screen, full: bool, visible: bool) -> bool {
+fn place(hwnd: HWND, root: isize, target: Screen, full: bool, visible: bool) -> bool {
     let [x, y, w, h] = target.bounds;
     let rect = if full {
         target.bounds
@@ -249,46 +262,54 @@ fn place(title: &str, root: isize, target: Screen, full: bool, visible: bool) ->
     };
     // SAFETY: opaque Win32 handles are obtained and used on the UI thread.
     unsafe {
-        let mut q = Lookup {
-            title: &title.encode_utf16().collect::<Vec<_>>(),
-            hwnd: null_mut(),
-        };
-        EnumThreadWindows(GetCurrentThreadId(), Some(find), &mut q as *mut _ as isize);
-        let hwnd = q.hwnd;
-        let g = Guard {
+        let mut g = Guard {
             hwnd,
             root,
             target,
+            interface: None,
             rect,
             armed: false,
             invalid: false,
         };
-        if hwnd.is_null() || hwnd == root as HWND || !g.safe() {
+        if hwnd == root as HWND || !owned(hwnd) || !g.safe() {
             hide();
             return false;
         }
-        if let Some(old) = ACTIVE.get().filter(|o| o.hwnd == hwnd) {
-            if old.invalid {
+        if let Some(old) = ACTIVE.get() {
+            if old.invalid
+                || old.hwnd != hwnd
+                || old.root != root
+                || (old.target != target && !old.safe())
+            {
                 hide();
                 return false;
             }
             if old.target == target
                 && old.rect == rect
-                && old.root == root
                 && old.armed == visible
                 && (old.placed() || (visible && IsIconic(hwnd) != 0))
             {
                 return true;
             }
-        }
-        if ACTIVE.get().is_none_or(|old| old.hwnd != hwnd) {
-            hide();
+            g.interface = if old.target == target {
+                old.interface
+            } else {
+                Interface::read(target)
+            };
+        } else {
+            if !hidden_surface(hwnd, root as HWND) {
+                return false;
+            }
             let style = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
             SetWindowLongW(
                 hwnd,
                 GWL_EXSTYLE,
                 ((style & !WS_EX_APPWINDOW) | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE) as i32,
             );
+            let required = WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
+            if GetWindowLongW(hwnd, GWL_EXSTYLE) as u32 & (required | WS_EX_APPWINDOW) != required {
+                return false;
+            }
             let yes = 1i32;
             for key in [DWMWA_EXCLUDED_FROM_PEEK, DWMWA_DISALLOW_PEEK] {
                 if DwmSetWindowAttribute(hwnd, key as u32, (&yes as *const i32).cast(), 4) < 0 {
@@ -298,6 +319,7 @@ fn place(title: &str, root: isize, target: Screen, full: bool, visible: bool) ->
             if SetWindowSubclass(hwnd, Some(protect), 1, 0) == 0 {
                 return false;
             }
+            g.interface = Interface::read(target);
         }
         // Never combine first placement with a show request. Check the
         // actual HWND bounds after Windows applies DPI and placement rules.
@@ -348,30 +370,6 @@ fn place(title: &str, root: isize, target: Screen, full: bool, visible: bool) ->
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test]
-    fn reject_mirror_primary_console_and_unknown() {
-        let primary = Screen {
-            primary: true,
-            bounds: [0, 0, 1920, 1080],
-            device: [1; 32],
-        };
-        let side = Screen {
-            primary: false,
-            bounds: [-1920, 0, 1920, 1080],
-            device: [2; 32],
-        };
-        assert!(!primary.external(Some(side)));
-        assert!(!side.external(None));
-        assert!(!side.external(Some(side)));
-        assert!(
-            !Screen {
-                bounds: primary.bounds,
-                ..side
-            }
-            .external(Some(primary))
-        );
-        assert!(side.external(Some(primary)));
-    }
 
     #[test]
     #[ignore = "requires Windows desktop with two displays"]
@@ -414,13 +412,13 @@ mod tests {
             };
             let root = make("control");
             let child = make(title);
-            assert!(!place(title, root as isize, main, true, false));
+            assert!(!place(child, root as isize, main, true, false));
             let Some(side) = side else {
                 let mut missing = main;
                 missing.primary = false;
                 missing.device = [9; 32];
                 missing.bounds[0] += main.width();
-                assert!(!place(title, root as isize, missing, true, false));
+                assert!(!place(child, root as isize, missing, true, false));
                 assert_eq!(IsWindowVisible(child), 0);
                 assert!(ACTIVE.get().is_none());
                 // Simulate a disconnected target during a pending show.
@@ -430,10 +428,21 @@ mod tests {
                     hwnd: child,
                     root: root as isize,
                     target: missing,
+                    interface: None,
                     rect: missing.bounds,
                     armed: true,
                     invalid: false,
                 }));
+                // Only a press at the protected viewport is forwarded, once
+                // to its own root. No global hook or keyboard injection.
+                SendMessageW(child, WM_KEYUP, VK_F12 as WPARAM, 0);
+                assert!(!take_emergency(root as isize));
+                for message in [WM_KEYDOWN, WM_SYSKEYDOWN] {
+                    SendMessageW(child, message, VK_F12 as WPARAM, 0);
+                    assert!(!take_emergency(child as isize));
+                    assert!(take_emergency(root as isize));
+                    assert!(!take_emergency(root as isize));
+                }
                 let mut pending = WINDOWPOS {
                     hwnd: child,
                     flags: SWP_SHOWWINDOW,
@@ -450,13 +459,16 @@ mod tests {
                 assert!(ACTIVE.get().is_some_and(|g| g.invalid && !g.armed));
                 SendMessageW(child, WM_TIMER, WATCH, 0);
                 assert_eq!(IsWindowVisible(child), 0);
+                assert!(lost(root as isize));
+                DestroyWindow(child);
+                assert!(lost(root as isize));
+                assert!(ACTIVE.get().unwrap().hwnd.is_null());
                 hide();
                 assert!(ACTIVE.get().is_none());
-                DestroyWindow(child);
                 DestroyWindow(root);
                 return;
             };
-            assert!(place(title, root as isize, side, true, false));
+            assert!(place(child, root as isize, side, true, false));
             assert_eq!(control(child as isize), Some(side));
             assert_eq!(IsWindowVisible(child), 0);
             assert_ne!(
@@ -484,13 +496,13 @@ mod tests {
             assert_eq!(control(child as isize), Some(side));
             SendMessageW(child, WM_TIMER, WATCH, 0);
             assert_eq!(IsWindowVisible(child), 0);
-            assert!(place(title, root as isize, side, false, false));
+            assert!(place(child, root as isize, side, false, false));
             assert!(ACTIVE.get().unwrap().placed());
             ACTIVE.get().unwrap().invalidate();
-            assert!(!place(title, root as isize, side, false, false));
+            assert!(!place(child, root as isize, side, false, false));
             assert!(ACTIVE.get().is_none());
             assert!(!place(
-                title,
+                child,
                 root as isize,
                 Screen {
                     device: [9; 32],

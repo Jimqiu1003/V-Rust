@@ -1,21 +1,32 @@
 # V-Rust
 
-[简体中文](README.md) · [Release 0.18.9](https://github.com/Jimqiu1003/V-Rust/releases/tag/v0.18.9) · [Control reference](docs/assets/controls-en.png) · [Change history](CHANGELOG.md) · [Report a problem](https://github.com/Jimqiu1003/V-Rust/issues/new/choose)
+[简体中文](README.md) · [Pre-release 0.19.1](https://github.com/Jimqiu1003/V-Rust/releases/tag/v0.19.1) · [Control reference](docs/assets/controls-en.png) · [Change history](CHANGELOG.md) · [Report a problem](https://github.com/Jimqiu1003/V-Rust/issues/new/choose)
 
 **Run a school assembly, lecture or small stage show from a Windows PC.** Check the next input in Preview, take it to Program, mix audio and record locally. You can work offline without an account. The console uses Rust, egui and Direct3D 11, with an OpenGL fallback.
 
 ![English console with dual monitors, transition controls, media pool and audio mixer](docs/assets/console-en.png)
 
-## Choose a Windows x64 package
+## 0.19.1 pre-release
+
+For offline rehearsals and manual testing. Back up settings and work with a copy of each show. Keep [stable version 0.18.9](https://github.com/Jimqiu1003/V-Rust/releases/tag/v0.18.9) and an independent recorder available.
+
+- F12 works from the console and its separate monitor. H.264 scene detection reduces residual pixels after a cut to black. Recording, streaming and finalization guard the active show. A temporary dialog can delay a clip-end action. A manual switch or emergency cancels the pending action.
+- Recording uses a software mix if the selected monitor is offline. Check the venue speakers separately and review the delivery report before trusting a recording.
+- Local recording buffers brief stalls in memory before spilling to disk. If recording stops under sustained pressure, check the partial file.
+- D3D11 queues track frame size. Large image libraries keep thumbnails in the media pool and load full frames on demand.
+
+[Release notes](docs/releases/0.19.1.md) · [Venue checklist](docs/HALL.md)
+
+## Windows x64 downloads for 0.19.1 pre-release
 
 | Download | When to use it |
 | --- | --- |
-| [Full portable ZIP](https://github.com/Jimqiu1003/V-Rust/releases/download/v0.18.9/V-Rust-0.18.9-win64.zip) | First use and offline PCs. Includes FFmpeg and FFprobe. |
-| [Installer](https://github.com/Jimqiu1003/V-Rust/releases/download/v0.18.9/V-Rust-0.18.9-Setup-x64.exe) | Per-user installation in a new or empty directory. |
-| [Lite ZIP](https://github.com/Jimqiu1003/V-Rust/releases/download/v0.18.9/V-Rust-0.18.9-win64-lite.zip) | Bring compatible FFmpeg and FFprobe binaries alongside the app or on PATH. |
-| [SHA-256 manifest](https://github.com/Jimqiu1003/V-Rust/releases/download/v0.18.9/V-Rust-0.18.9-SHA256SUMS.txt) | Compare the checksum of your download before opening it. |
+| [Full portable ZIP](https://github.com/Jimqiu1003/V-Rust/releases/download/v0.19.1/V-Rust-0.19.1-win64.zip) | First use and offline PCs. Keep FFmpeg, FFprobe and all seven shared DLLs together. |
+| [Installer](https://github.com/Jimqiu1003/V-Rust/releases/download/v0.19.1/V-Rust-0.19.1-Setup-x64.exe) | Per-user installation in a new or empty directory. |
+| [Lite ZIP](https://github.com/Jimqiu1003/V-Rust/releases/download/v0.19.1/V-Rust-0.19.1-win64-lite.zip) | Bring compatible FFmpeg and FFprobe binaries alongside the app or on PATH. |
+| [SHA-256 manifest](https://github.com/Jimqiu1003/V-Rust/releases/download/v0.19.1/V-Rust-0.19.1-SHA256SUMS.txt) | Compare the checksum of your download before opening it. |
 
-Target Windows 10 1809+ or Windows 11 x64. The application statically links the MSVC runtime. Releases are unsigned. Use `Get-FileHash .\V-Rust-0.18.9-win64.zip` in PowerShell and compare it with the manifest. Extract the entire ZIP to a writable folder and start `V-Rust-0.18.9.exe`. In the Chinese interface, open **帮助 → 快捷键 → English** to switch languages.
+Target Windows 10 1809+ or Windows 11 x64. The application statically links the MSVC runtime. Releases are unsigned. Use `Get-FileHash .\V-Rust-0.19.1-win64.zip` in PowerShell and compare it with the manifest. Extract the entire ZIP to a writable folder and start `V-Rust-0.19.1.exe`. In the Chinese interface, open **帮助 → 快捷键 → English** to switch languages.
 
 ## First rehearsal
 

@@ -6,10 +6,13 @@ Unicode True
 !endif
 !define NAME "V-Rust ${VERSION}"
 !define APP "V-Rust-${VERSION}.exe"
-!define BIN "..\dist\V-Rust-${VERSION}-win64"
+!ifndef DIST_DIR
+  !define DIST_DIR "..\dist"
+!endif
+!define BIN "${DIST_DIR}\V-Rust-${VERSION}-win64"
 !define ARP "Software\Microsoft\Windows\CurrentVersion\Uninstall\V-Rust-${VERSION}"
 Name "${NAME}"
-OutFile "..\dist\V-Rust-${VERSION}-Setup-x64.exe"
+OutFile "${DIST_DIR}\V-Rust-${VERSION}-Setup-x64.exe"
 InstallDir "$LOCALAPPDATA\Programs\V-Rust\${VERSION}"
 RequestExecutionLevel user
 SetCompressor /SOLID lzma
@@ -88,6 +91,15 @@ Section
   File "${BIN}\${APP}"
   File "${BIN}\ffmpeg.exe"
   File "${BIN}\ffprobe.exe"
+!ifdef SHARED_MEDIA
+  File "${BIN}\avcodec-63.dll"
+  File "${BIN}\avdevice-63.dll"
+  File "${BIN}\avfilter-12.dll"
+  File "${BIN}\avformat-63.dll"
+  File "${BIN}\avutil-61.dll"
+  File "${BIN}\swresample-7.dll"
+  File "${BIN}\swscale-10.dll"
+!endif
   File "${BIN}\FFmpeg-LICENSE.txt"
   File "${BIN}\README.md"
   File "${BIN}\README.en.md"
@@ -122,6 +134,15 @@ Section "Uninstall"
     Abort
   Delete "$INSTDIR\ffmpeg.exe"
   Delete "$INSTDIR\ffprobe.exe"
+!ifdef SHARED_MEDIA
+  Delete "$INSTDIR\avcodec-63.dll"
+  Delete "$INSTDIR\avdevice-63.dll"
+  Delete "$INSTDIR\avfilter-12.dll"
+  Delete "$INSTDIR\avformat-63.dll"
+  Delete "$INSTDIR\avutil-61.dll"
+  Delete "$INSTDIR\swresample-7.dll"
+  Delete "$INSTDIR\swscale-10.dll"
+!endif
   Delete "$INSTDIR\FFmpeg-LICENSE.txt"
   Delete "$INSTDIR\CHANGELOG.md"
   Delete "$INSTDIR\README.md"
@@ -140,6 +161,8 @@ Section "Uninstall"
   Delete "$INSTDIR\docs\PRESENTATIONS.md"
   Delete "$INSTDIR\docs\COMPARISON.md"
   Delete "$INSTDIR\docs\TESTING.md"
+  Delete "$INSTDIR\docs\releases\0.18.9.md"
+  Delete "$INSTDIR\docs\releases\0.19.0.md"
   Delete "$INSTDIR\docs\releases\${VERSION}.md"
   Delete "$INSTDIR\docs\assets\screenshot.png"
   Delete "$INSTDIR\docs\assets\console-en.png"

@@ -37,14 +37,14 @@ impl Console {
     fn file_menu(&mut self, ui: &mut Ui) {
         let lang = self.prefs.lang;
         menu_layout(ui, 240.);
-        if self.dirty {
+        if self.project.dirty {
             headline(
                 ui,
-                &format!("{} · {}", tr("未保存", "Unsaved"), self.name),
+                &format!("{} · {}", tr("未保存", "Unsaved"), self.project.name),
                 WARN,
             );
         } else {
-            headline(ui, &self.name, BLUE);
+            headline(ui, &self.project.name, BLUE);
         }
         if choose(ui, Still, text::menu_new(lang), WHITE) {
             self.dialog = Dialog::New;
@@ -68,14 +68,15 @@ impl Console {
         let lang = self.prefs.lang;
         menu_layout(ui, 214.);
         let name = self
-            .sources
-            .iter()
-            .chain(&self.plates)
-            .find(|s| s.id == self.bus.preview)
+            .catalog
+            .active(self.playout.bus.preview)
             .map_or("—", |s| s.name.as_str());
         headline(ui, &format!("PVW   {name}"), GREEN);
         ui.add_enabled_ui(
-            self.sources.iter().any(|s| s.kind != crate::Kind::Music),
+            self.catalog
+                .loaded()
+                .iter()
+                .any(|s| s.kind != crate::Kind::Music),
             |ui| {
                 if choose(ui, Left, text::menu_prev(lang), WHITE) {
                     self.step(-1);
@@ -87,7 +88,7 @@ impl Console {
         );
         ui.separator();
         if choose(ui, Sliders, text::menu_input_props(lang), WHITE) {
-            self.controls.focus = Some(self.bus.preview);
+            self.controls.focus = Some(self.playout.bus.preview);
             self.workspace.inspect = true;
         }
     }
@@ -115,7 +116,7 @@ impl Console {
         headline(
             ui,
             &self.stage_label(),
-            if self.output { WARN } else { DIM },
+            if self.audience.active() { WARN } else { DIM },
         );
         if choose(ui, Screen, text::menu_screens(lang), WHITE) {
             self.show_settings(0);
@@ -123,19 +124,22 @@ impl Console {
         if choose(ui, Record, text::menu_record(lang), WHITE) {
             self.show_settings(2);
         }
-        ui.add_enabled_ui(!self.output && self.studio.session.is_none(), |ui| {
-            if choose(ui, Output, text::menu_show_output(lang), WHITE) {
-                self.open_display(None);
-            }
-        });
+        ui.add_enabled_ui(
+            !self.audience.active() && self.studio.session.is_none(),
+            |ui| {
+                if choose(ui, Output, text::menu_show_output(lang), WHITE) {
+                    self.open_display(None);
+                }
+            },
+        );
         ui.separator();
         section(ui, tr("演示文稿", "Presentation"));
-        if self.slides.is_some() {
+        if self.office.session.is_some() {
             if choose(ui, Stop, tr("停止 Office 放映", "Stop Office show"), RED) {
-                self.stop_office();
+                self.office.stop();
             }
         } else {
-            ui.add_enabled_ui(!self.bus.locked(), |ui| {
+            ui.add_enabled_ui(!self.playout.bus.locked(), |ui| {
                 if choose(
                     ui,
                     Pool,
@@ -198,7 +202,7 @@ impl Console {
         if choose(ui, Alert, tr("彩排检查", "Preflight"), WHITE) {
             self.preflight(ui.ctx());
         }
-        let plates = if self.sources.iter().any(|s| s.id < 5) {
+        let plates = if self.catalog.loaded().iter().any(|s| s.id < 5) {
             text::menu_hide_builtin(lang)
         } else {
             text::menu_show_builtin(lang)

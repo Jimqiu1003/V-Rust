@@ -82,18 +82,55 @@ impl Prefs {
         let Some(path) = path() else {
             return Self::default();
         };
-        fs::read(&path)
-            .ok()
-            .and_then(|b| serde_json::from_slice(&b).ok())
-            .unwrap_or_default()
+        match fs::read(&path) {
+            Ok(bytes) => Self::parse(&bytes),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Self::default(),
+            Err(_) => Self::unconfirmed(),
+        }
+    }
+    fn unconfirmed() -> Self {
+        // An unreadable configuration cannot authorize the system default.
+        // The empty ID is an explicit offline state until operator selection.
+        Self {
+            master_device: Some(String::new()),
+            ..Self::default()
+        }
+    }
+    fn parse(bytes: &[u8]) -> Self {
+        use serde_json::Value;
+        let Ok(Value::Object(mut input)) = serde_json::from_slice(bytes) else {
+            return Self::unconfirmed();
+        };
+        fn field<T: serde::de::DeserializeOwned + Default>(v: Option<Value>) -> T {
+            v.and_then(|value| serde_json::from_value(value).ok())
+                .unwrap_or_default()
+        }
+        // A damaged UI field must not erase a pinned hardware endpoint.
+        let master_device = match input.remove("master_device") {
+            Some(Value::String(id)) => Some(id),
+            None | Some(Value::Null) => None,
+            _ => Some(String::new()),
+        };
+        Self {
+            master_device,
+            lang: field(input.remove("lang")),
+            resume: field(input.remove("resume")),
+            low_end: field(input.remove("low_end")),
+            decode: field(input.remove("decode")),
+        }
     }
     pub fn save(&self) {
         let Some(path) = path() else { return };
         if let Some(dir) = path.parent() {
             let _ = fs::create_dir_all(dir);
         }
-        if let Ok(bytes) = serde_json::to_vec_pretty(self) {
-            let _ = fs::write(path, bytes);
+        if let Some(dir) = path.parent()
+            && let Ok(bytes) = serde_json::to_vec_pretty(self)
+            && let Ok(mut tmp) = tempfile::NamedTempFile::new_in(dir)
+            && std::io::Write::write_all(&mut tmp, &bytes).is_ok()
+            && tmp.as_file().sync_all().is_ok()
+        {
+            let _ = tmp.persist(path);
         }
     }
 }
@@ -279,8 +316,8 @@ pair!(
 );
 pair!(
     out_changed,
-    "输出屏幕尺寸已变化 · 请确认目标屏",
-    "Output screen changed · confirm the target"
+    "输出目标已失效，已隐藏。重新开启后请确认屏幕",
+    "Output target lost. Output hidden. Confirm the screen after reopening."
 );
 pair!(out_identify_pvw, "预监输出", "Preview output");
 pair!(out_identify_pgm, "节目输出", "Program output");
@@ -1088,3 +1125,22 @@ pair!(
     "Remove all built-in visuals"
 );
 pair!(menu_show_builtin, "添加内置画面", "Add built-in visuals");
+
+#[test]
+fn invalid_preferences_cannot_route_the_master_to_a_different_device() {
+    let prefs = Prefs::parse(
+        br#"{"lang":"broken","low_end":12,"decode":"Software","master_device":"pinned-device"}"#,
+    );
+    assert_eq!(prefs.master_device.as_deref(), Some("pinned-device"));
+    assert_eq!(prefs.decode, crate::media::Policy::Software);
+    assert!(!prefs.low_end);
+    assert_eq!(Prefs::parse(br#"{"lang":"en"}"#).lang, Lang::En);
+    assert_eq!(
+        Prefs::parse(br#"{"master_device":null}"#).master_device,
+        None
+    );
+    for damaged in [b"bad json".as_slice(), br#"{"master_device": 17}"#, b"[]"] {
+        let prefs = Prefs::parse(damaged);
+        assert_eq!(prefs.master_device.as_deref(), Some(""));
+    }
+}

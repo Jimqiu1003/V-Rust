@@ -93,19 +93,8 @@ impl Live {
         let dir = tempfile::tempdir()?;
         let root = dir.path();
         let exe = root.join("LiveHtml.exe");
-        fs::write(
-            &exe,
-            include_bytes!(concat!(env!("OUT_DIR"), "/LiveHtml.exe")),
-        )?;
+        crate::embedded::live_html(root)?;
         fs::write(root.join("live.js"), include_bytes!("../scripts/live.js"))?;
-        fs::write(
-            root.join("WebView2Loader.dll"),
-            include_bytes!("../vendor/webview2/WebView2Loader.dll"),
-        )?;
-        fs::write(
-            root.join("Microsoft.Web.WebView2.Core.dll"),
-            include_bytes!("../vendor/webview2/Microsoft.Web.WebView2.Core.dll"),
-        )?;
         let path = std::path::absolute(path)?;
         let normal = path.to_string_lossy();
         let mut child = Command::new(exe)
@@ -207,14 +196,14 @@ pub struct Choice {
 }
 impl Console {
     pub fn remember_html(&mut self, id: usize, live: Option<Context>) {
-        if self.decks[0].id != id {
+        if self.playout.decks[0].id != id {
             return;
         }
-        if let Some(path) = self.src(id).path.clone()
+        if let Some(path) = self.catalog.source(id).path.clone()
             && let Ok(meta) = path.metadata()
             && let Ok(modified) = meta.modified()
         {
-            self.html_choices.insert(
+            self.catalog.html_choices.insert(
                 id,
                 Choice {
                     path,
@@ -226,14 +215,14 @@ impl Console {
         }
     }
     pub fn cue_html(&mut self, id: usize) {
-        let source = self.src(id);
+        let source = self.catalog.source(id);
         let Some(path) = source.path.as_ref().filter(|p| supported(p)) else {
             return;
         };
-        if source.pages.is_none() || self.bus.locked() {
+        if source.pages.is_none() || self.playout.bus.locked() {
             return;
         }
-        if let Some(choice) = self.html_choices.get(&id)
+        if let Some(choice) = self.catalog.html_choices.get(&id)
             && choice.path == *path
             && path
                 .metadata()
@@ -244,23 +233,23 @@ impl Console {
             }
             return;
         }
-        self.html_choices.remove(&id);
+        self.catalog.html_choices.remove(&id);
         if self.dialog == crate::Dialog::None {
             self.dialog = crate::Dialog::Html(id);
         }
     }
 
     pub fn start_html(&mut self, id: usize, ctx: &Context) {
-        let d = &self.decks[0];
-        if self.manual > 0.
+        let d = &self.playout.decks[0];
+        if self.playout.manual > 0.
             || id != d.id
             || d.pending.is_some()
             || d.html.is_some()
-            || self.bus.locked()
+            || self.playout.bus.locked()
         {
             return;
         }
-        let s = self.src(id);
+        let s = self.catalog.source(id);
         let (Some(path), Some(pages)) =
             (s.path.as_deref().filter(|p| supported(p)), s.pages.as_ref())
         else {
@@ -269,25 +258,25 @@ impl Console {
         match Live::launch(ctx, path, d.page, pages.count) {
             Ok(live) => {
                 self.remember_html(id, Some(ctx.clone()));
-                self.decks[0].html = Some(live);
+                self.playout.decks[0].html = Some(live);
             }
             Err(e) => self.note = format!("HTML · {e}"),
         }
     }
     pub fn html_command(&mut self, i: usize, command: i32) -> bool {
-        let Some(h) = &self.decks[i].html else {
+        let Some(h) = &self.playout.decks[i].html else {
             return false;
         };
-        if !(i == 1 && self.bus.locked()) && h.commands.try_send(command).is_err() {
+        if !(i == 1 && self.playout.bus.locked()) && h.commands.try_send(command).is_err() {
             self.note = tr("HTML 放映未响应", "HTML renderer not responding").into();
         }
         true
     }
     pub fn poll_html(&mut self, i: usize, ctx: &Context) -> bool {
-        let d = &mut self.decks[i];
+        let d = &mut self.playout.decks[i];
         let Some(h) = &mut d.html else { return false };
         h.slow_preview.store(
-            i == 0 && self.prefs.low_end && self.manual == 0.,
+            i == 0 && self.prefs.low_end && self.playout.manual == 0.,
             Ordering::Relaxed,
         );
         if h.failed {
@@ -297,7 +286,7 @@ impl Console {
         match h.frames.try_recv() {
             Ok(frame) => {
                 h.last = Instant::now();
-                if i != 1 || !self.bus.locked() {
+                if i != 1 || !self.playout.bus.locked() {
                     d.page = frame.page;
                     h.count = frame.count;
                     if !std::mem::take(&mut d.pinned)
@@ -451,14 +440,14 @@ mod tests {
             assert!(start.elapsed() < Duration::from_secs(45), "{}", app.note);
             thread::sleep(Duration::from_millis(10));
         }
-        assert_eq!(app.bus.preview, 5);
+        assert_eq!(app.playout.bus.preview, 5);
         assert!(matches!(app.dialog, crate::Dialog::Html(5)));
         assert!(!app.ready());
-        assert!(app.decks[0].html.is_none());
+        assert!(app.playout.decks[0].html.is_none());
         app.dialog = crate::Dialog::None;
         app.start_html(5, &ctx);
         assert!(!app.ready());
-        let h = app.decks[0].html.as_ref().unwrap();
+        let h = app.playout.decks[0].html.as_ref().unwrap();
         let pixel = || {
             h.frames
                 .recv_timeout(Duration::from_secs(12))
@@ -472,7 +461,7 @@ mod tests {
             let start = Instant::now();
             loop {
                 app.poll_pages(&ctx);
-                if done(&app.decks[i]) {
+                if done(&app.playout.decks[i]) {
                     break;
                 }
                 assert!(start.elapsed() < Duration::from_secs(6), "{}", app.note);
@@ -480,24 +469,24 @@ mod tests {
             }
         };
         wait(&mut app, 0, |d| d.ready());
-        assert_eq!(app.decks[0].picture().unwrap().size(), SIZE);
-        let frame = app.decks[0].picture().unwrap().id();
+        assert_eq!(app.playout.decks[0].picture().unwrap().size(), SIZE);
+        let frame = app.playout.decks[0].picture().unwrap().id();
         assert_eq!(app.take(Fx::Cut), TakeResult::Executed);
-        assert_eq!(app.decks[1].picture().unwrap().id(), frame);
+        assert_eq!(app.playout.decks[1].picture().unwrap().id(), frame);
         app.pin_program();
         app.step_forward(1, &ctx);
         wait(&mut app, 1, |d| d.page == 1);
-        assert_ne!(app.decks[1].picture().unwrap().id(), frame);
-        let reused = app.decks[1].picture().unwrap().id();
+        assert_ne!(app.playout.decks[1].picture().unwrap().id(), frame);
+        let reused = app.playout.decks[1].picture().unwrap().id();
         app.step_back(1, &ctx);
         wait(&mut app, 1, |d| d.page == 0);
-        assert_eq!(app.decks[1].picture().unwrap().id(), reused);
+        assert_eq!(app.playout.decks[1].picture().unwrap().id(), reused);
         app.html_command(1, -4);
-        let h = app.decks[1].html.as_ref().unwrap();
+        let h = app.playout.decks[1].html.as_ref().unwrap();
         assert!((0..10).any(|_| {
             h.frames.recv_timeout(Duration::from_secs(4)).unwrap().image[(200, 200)].g() < 12
         }));
-        app.decks[1]
+        app.playout.decks[1]
             .html
             .as_mut()
             .unwrap()
@@ -508,15 +497,22 @@ mod tests {
             .kill()
             .unwrap();
         wait(&mut app, 1, |d| d.html.as_ref().unwrap().failed);
-        assert!(app.decks[1].html.as_ref().unwrap().texture.is_some());
-        assert!(!app.decks[1].ready());
+        assert!(
+            app.playout.decks[1]
+                .html
+                .as_ref()
+                .unwrap()
+                .texture
+                .is_some()
+        );
+        assert!(!app.playout.decks[1].ready());
         app.cue(5);
-        assert!(app.decks[0].html.is_some());
+        assert!(app.playout.decks[0].html.is_some());
         assert!(app.dialog == crate::Dialog::None);
         app.cue(4);
         fs::write(dir.path().join("test.html"), "changed").unwrap();
         app.cue(5);
         assert!(matches!(app.dialog, crate::Dialog::Html(5)));
-        assert!(app.decks[0].html.is_none());
+        assert!(app.playout.decks[0].html.is_none());
     }
 }

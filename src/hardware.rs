@@ -9,29 +9,14 @@ use crate::text::tr;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::thread;
 
-/// d3d11va availability. Zero means the probe has not finished. Unknown is
+/// d3d11va availability. Zero means untested, 3 means pending. Unknown is
 /// read as available: a wrong yes costs one failed attempt that the decoder
 /// already retries in software, while a wrong no would drop GPU decoding on a
 /// machine that has it.
 static ACCELERATOR: AtomicU8 = AtomicU8::new(0);
 
-/// Logical processors this process may use. Windows narrows the count inside a
-/// job object, which is what a managed desktop image often applies, so ask the
-/// runtime instead of trusting the package label.
-pub fn cores() -> usize {
-    // Diagnostic override for reproducing a lower-end host (or matching a
-    // school machine's thread budget) while CPU affinity limits the process.
-    if let Ok(text) = std::env::var("VRUST_CORES")
-        && let Ok(cores) = text.parse::<usize>()
-        && (1..=256).contains(&cores)
-    {
-        return cores;
-    }
-    thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(4)
-        .max(1)
-}
+/// A common process budget, including the Windows image workers.
+pub use stage_gpu::core_budget as cores;
 
 /// Threads one FFmpeg decode may spend. Three decks, the paint thread and the
 /// encoder share the machine, and the filter chain (fps, scale, setsar) works a
@@ -84,36 +69,50 @@ pub fn hardware_decode() -> bool {
 /// starting the process costs a few hundred milliseconds, which would land on
 /// the first frame as a visible stall.
 pub fn probe() {
-    if ACCELERATOR.load(Ordering::Relaxed) != 0 {
+    if ACCELERATOR
+        .compare_exchange(0, 3, Ordering::Relaxed, Ordering::Relaxed)
+        .is_err()
+    {
         return;
     }
-    thread::spawn(|| {
-        let listed = crate::media::command("ffmpeg")
-            .args([
-                "-hide_banner",
-                "-init_hw_device",
-                "d3d11va=stage",
-                "-f",
-                "lavfi",
-                "-i",
-                "color=size=32x32",
-                "-frames:v",
-                "1",
-                "-f",
-                "null",
-                "-",
-            ])
-            .output()
-            .map(|out| out.status.success())
-            // A missing FFmpeg is not a hardware verdict; keep the retry path.
-            .unwrap_or(true);
-        ACCELERATOR.store(if listed { 1 } else { 2 }, Ordering::Relaxed);
-    });
+    if thread::Builder::new()
+        .name("ffmpeg-probe".into())
+        .spawn(|| {
+            let listed = crate::media::command("ffmpeg")
+                .args([
+                    "-hide_banner",
+                    "-init_hw_device",
+                    "d3d11va=stage",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "color=size=32x32",
+                    "-frames:v",
+                    "1",
+                    "-f",
+                    "null",
+                    "-",
+                ])
+                .output()
+                .map(|out| if out.status.success() { 1 } else { 2 })
+                // Missing FFmpeg says nothing about the adapter.
+                .unwrap_or(0);
+            ACCELERATOR.store(listed, Ordering::Relaxed);
+        })
+        .is_err()
+    {
+        ACCELERATOR.store(0, Ordering::Relaxed);
+    }
 }
 
 /// What the settings panel shows, so the operator can see what was chosen.
 pub fn summary() -> String {
     let accel = match ACCELERATOR.load(Ordering::Relaxed) {
+        _ if crate::media::Policy::current() == crate::media::Policy::Software => {
+            tr("软件解码", "CPU decode")
+        }
+        0 if crate::engine::active() => tr("D3D11 · 按素材选择解码", "D3D11 · per-clip decode"),
+        0 => tr("未探测", "unprobed"),
         1 => tr("D3D11 设备可用", "D3D11 ready"),
         2 => tr("软件解码", "CPU decode"),
         _ => tr("探测中", "probing"),

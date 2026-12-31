@@ -161,7 +161,8 @@ pub struct Probe {
     pub kind: Kind,
     pub length: f64,
     pub audio: bool,
-    pub poster: Option<ColorImage>,
+    /// Cache, import queue and texture upload share a single immutable raster.
+    pub poster: Option<std::sync::Arc<ColorImage>>,
 }
 
 pub fn command(name: &str) -> Command {
@@ -202,6 +203,12 @@ fn input_with_budget(path: &Path, start: f64, gpu: bool, looped: bool, threads: 
     }
     if start > 0. {
         cmd.arg("-ss").arg(start.to_string());
+        if looped {
+            // Keep the indexed seek but trim preroll once in the filters below.
+            // With -stream_loop, a seek past the first GOP can reset the input
+            // clock below zero on subsequent laps. Automatic trim loses media.
+            cmd.arg("-noaccurate_seek");
+        }
     }
     cmd.arg("-i").arg(path);
     cmd
@@ -220,18 +227,36 @@ pub fn fit_within(source: [usize; 2], max: [usize; 2]) -> [usize; 2] {
     ]
 }
 
-fn picture(cmd: &mut Command, still: bool, size: [usize; 2], fps: Fps) {
-    let cadence = if still {
-        String::new()
+enum VideoPipe {
+    Rgb,
+    Nv12,
+}
+
+fn picture(cmd: &mut Command, size: [usize; 2], fps: Fps, pipe: VideoPipe, loop_seek: bool) {
+    let rate = fps.ffmpeg();
+    // Preserve positive timestamp deltas (including variable frame rates).
+    // Only a backward jump at a wrap needs a synthetic one-frame interval.
+    let mut filter = if loop_seek {
+        format!(
+            "setpts='if(isnan(PREV_INPTS),PTS,PREV_OUTPTS+if(gt(PTS,PREV_INPTS),\
+             PTS-PREV_INPTS,round(1/(TB*({rate})))))',trim=start=0,setpts=PTS-STARTPTS,"
+        )
     } else {
-        format!("fps={},", fps.ffmpeg())
+        String::new()
     };
-    let filter = format!(
-        "{}scale={}:{}:flags=bilinear,setsar=1",
-        cadence, size[0], size[1]
-    );
+    let format = match pipe {
+        VideoPipe::Rgb => {
+            filter.push_str(&format!("fps={rate},"));
+            "rgb24"
+        }
+        VideoPipe::Nv12 => "nv12",
+    };
+    filter.push_str(&format!(
+        "scale={}:{}:flags=bilinear,setsar=1",
+        size[0], size[1]
+    ));
     cmd.args([
-        "-an", "-sn", "-vf", &filter, "-pix_fmt", "rgb24", "-f", "rawvideo",
+        "-an", "-sn", "-vf", &filter, "-pix_fmt", format, "-f", "rawvideo",
     ]);
 }
 
@@ -254,6 +279,44 @@ fn parse_rate(value: &serde_json::Value) -> Option<Fps> {
     (rate.is_finite() && (1.0..=240.0).contains(&rate)).then_some(fps)
 }
 
+pub fn rgb_image(size: [usize; 2], rgb: &[u8]) -> ColorImage {
+    let mut out = ColorImage::new(size, eframe::egui::Color32::BLACK);
+    stage_gpu::expand_rgb(&mut out.pixels, rgb);
+    out
+}
+
+/// Consume the decoder buffer. Ordinary JPEG/BMP frames never pass through
+/// an intermediate RGBA image. PNG page buffers can be premultiplied in place.
+pub fn owned_image(image: image::DynamicImage) -> ColorImage {
+    if let image::DynamicImage::ImageRgb8(rgb) = image {
+        let size = [rgb.width() as usize, rgb.height() as usize];
+        return rgb_image(size, &rgb.as_raw()[..size[0] * size[1] * 3]);
+    }
+    owned_rgba(image.into_rgba8())
+}
+
+pub fn owned_rgba(image: image::RgbaImage) -> ColorImage {
+    use eframe::egui::Color32;
+    let size = [image.width() as usize, image.height() as usize];
+    let len = size[0] * size[1];
+    let mut bytes = image.into_raw();
+    // ImageBuffer permits trailing unused storage. Do not expose those bytes
+    // as pixels, or assume capacity satisfies Color32 layout requirements.
+    bytes.truncate(len * 4);
+    match bytemuck::try_cast_vec::<u8, Color32>(bytes) {
+        Ok(mut pixels) => {
+            for p in &mut pixels {
+                let [r, g, b, a] = p.to_array();
+                if a != 255 {
+                    *p = Color32::from_rgba_unmultiplied(r, g, b, a);
+                }
+            }
+            ColorImage { size, pixels }
+        }
+        Err((_, bytes)) => ColorImage::from_rgba_unmultiplied(size, &bytes),
+    }
+}
+
 // Avoid two process launches for common posters. Decode headers only once.
 fn local_poster(path: &std::path::Path) -> Option<Probe> {
     use image::ImageDecoder;
@@ -265,7 +328,6 @@ fn local_poster(path: &std::path::Path) -> Option<Probe> {
     let orientation = decoder.orientation().ok()?;
     let mut img = image::DynamicImage::from_decoder(decoder).ok()?;
     img.apply_orientation(orientation);
-    let img = img.into_rgba8();
     let size = [img.width() as usize, img.height() as usize];
     Some(Probe {
         matrix: None,
@@ -276,7 +338,7 @@ fn local_poster(path: &std::path::Path) -> Option<Probe> {
         kind: Kind::Still,
         length: 0.,
         audio: false,
-        poster: Some(ColorImage::from_rgba_unmultiplied(size, &img)),
+        poster: Some(owned_image(img).into()),
     })
 }
 // A damaged input must not occupy an import lane indefinitely. Drain the
@@ -428,7 +490,7 @@ pub fn probe_with_legacy(path: PathBuf, legacy_office: bool) -> Result<Probe, St
         if bytes.len() != pw * ph * 3 {
             return Err(crate::text::md_first_frame(L).into());
         }
-        Some(ColorImage::from_rgb([pw, ph], &bytes))
+        Some(rgb_image([pw, ph], &bytes))
     } else {
         if !audio {
             return Err(crate::text::md_no_audio(L).into());
@@ -452,7 +514,7 @@ pub fn probe_with_legacy(path: PathBuf, legacy_office: bool) -> Result<Probe, St
         kind,
         length,
         audio,
-        poster,
+        poster: poster.map(Into::into),
     })
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -568,9 +630,36 @@ fn rgb_strategy(
     (first_gpu, retry_gpu, threads)
 }
 
+/// CPU retry lookahead per deck. Two frames cover a 60 ms scheduler hiccup
+/// at 30 Hz, three at high rates, subject to the RGB byte limit. D3D11 can
+/// reserve additional NV12 slots independently of this bound.
+pub fn lookahead(size: [usize; 2], fps: Fps) -> usize {
+    let temporal = if fps.as_f64() <= 30. { 2 } else { 3 };
+    rgb_capacity(size).min(temporal)
+}
+
+// A standalone RGB pipe still needs three ready frames to catch up on one
+// 100 ms tick at 30 fps without waiting. UHD retains one frame at full size.
+pub(crate) fn rgb_capacity([w, h]: [usize; 2]) -> usize {
+    let bytes = w.saturating_mul(h).saturating_mul(3).max(1);
+    (20 * 1024 * 1024 / bytes).clamp(1, 3)
+}
+
 pub fn video(path: &Path, start: f64, looped: bool, frame_size: [usize; 2], fps: Fps) -> Frames {
+    let (first, retry) = video_commands(path, start, looped, frame_size, fps, Policy::current());
+    video_reader(first, retry, rgb_capacity(frame_size), frame_size)
+}
+
+fn video_commands(
+    path: &Path,
+    start: f64,
+    looped: bool,
+    frame_size: [usize; 2],
+    fps: Fps,
+    policy: Policy,
+) -> (Command, Option<(Command, bool)>) {
     let (first, retry, threads) = rgb_strategy(
-        Policy::current(),
+        policy,
         crate::hardware::hardware_decode(),
         crate::hardware::cores(),
         frame_size,
@@ -582,18 +671,35 @@ pub fn video(path: &Path, start: f64, looped: bool, frame_size: [usize; 2], fps:
         } else {
             input_with_budget(path, start, false, looped, threads)
         };
-        picture(&mut cmd, false, frame_size, fps);
+        picture(
+            &mut cmd,
+            frame_size,
+            fps,
+            VideoPipe::Rgb,
+            looped && start > 0.,
+        );
         // Raw output does not require another frame-parallel encoder pool.
         cmd.args(["-threads:v", "1"]);
         cmd
     };
-    video_reader(
-        attempt(first),
-        retry.map(|gpu| (attempt(gpu), !gpu)),
-        3,
-        frame_size,
-    )
+    (attempt(first), retry.map(|gpu| (attempt(gpu), !gpu)))
 }
+
+/// The MF reader relinquishes its device and switches to FFmpeg on its own
+/// thread. The consumer drains earlier native frames before this RGB tail.
+pub fn resume_video(
+    path: &Path,
+    start: f64,
+    looped: bool,
+    size: [usize; 2],
+    fps: Fps,
+    policy: Policy,
+    publish: impl FnMut(Rgb) -> bool,
+) {
+    let (first, retry) = video_commands(path, start, looped, size, fps, policy);
+    pump_video(first, retry, lookahead(size, fps), size, publish);
+}
+
 fn video_reader(
     first: Command,
     retry: Option<(Command, bool)>,
@@ -602,53 +708,117 @@ fn video_reader(
 ) -> Frames {
     let (tx, rx) = bounded(depth);
     thread::spawn(move || {
-        let (pool, free) = bounded::<Vec<u8>>(depth + 1);
-        let bytes_len = frame_size[0] * frame_size[1] * 3;
-        for (mut cmd, fallback) in std::iter::once((first, false)).chain(retry) {
-            let (reader, output) = match stage_gpu::decoder_pipe() {
-                Ok((read, write)) => (Some(read), Stdio::from(write)),
-                Err(_) => (None, Stdio::piped()),
-            };
-            let Ok(mut child) = cmd.arg("pipe:1").stdout(output).spawn() else {
-                continue;
-            };
-            // Drop the parent's copy of the writer before attempting the
-            // first read. Failed decoder starts must still reach EOF and retry.
-            drop(cmd);
-            let mut received = false;
-            let pipe = reader
-                .map(|p| Box::new(p) as Box<dyn Read>)
-                .or_else(|| child.stdout.take().map(|p| Box::new(p) as Box<dyn Read>));
-            if let Some(mut pipe) = pipe {
-                loop {
-                    let mut bytes = free.try_recv().unwrap_or_else(|_| vec![0; bytes_len]);
-                    if pipe.read_exact(&mut bytes).is_err() {
-                        break;
-                    }
-                    received = true;
-                    if tx
-                        .send(Rgb {
-                            bytes,
-                            pool: pool.clone(),
-                            fallback,
-                        })
-                        .is_err()
-                    {
-                        break;
-                    }
-                }
-            }
-            let _ = child.kill();
-            let _ = child.wait();
-            if received {
-                break;
-            }
-        }
+        pump_video(first, retry, depth, frame_size, |frame| {
+            tx.send(frame).is_ok()
+        });
     });
     rx
 }
+
+/// Lifetime of a single raw-video decoder attempt. Dropping a cancelled
+/// or incompatible NV12 attempt reaps it before the RGB retry starts.
+pub(crate) struct RawPipe {
+    child: std::process::Child,
+    pipe: Box<dyn Read>,
+}
+impl RawPipe {
+    fn open(mut cmd: Command) -> Option<Self> {
+        let (reader, output) = match stage_gpu::decoder_pipe() {
+            Ok((read, write)) => (Some(read), Stdio::from(write)),
+            Err(_) => (None, Stdio::piped()),
+        };
+        let mut child = cmd.arg("pipe:1").stdout(output).spawn().ok()?;
+        // The parent must not keep a writer alive if the decoder exits.
+        drop(cmd);
+        let pipe = reader
+            .map(|p| Box::new(p) as Box<dyn Read>)
+            .or_else(|| child.stdout.take().map(|p| Box::new(p) as Box<dyn Read>));
+        if let Some(pipe) = pipe {
+            Some(Self { child, pipe })
+        } else {
+            let _ = child.kill();
+            let _ = child.wait();
+            None
+        }
+    }
+    pub(crate) fn read_exact(&mut self, bytes: &mut [u8]) -> std::io::Result<()> {
+        self.pipe.read_exact(bytes)
+    }
+}
+impl Drop for RawPipe {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+pub(crate) fn nv12_pipe(
+    path: &Path,
+    start: f64,
+    looped: bool,
+    size: [usize; 2],
+    fps: Fps,
+) -> Option<RawPipe> {
+    let (_, _, threads) =
+        rgb_strategy(Policy::Software, false, crate::hardware::cores(), size, fps);
+    let mut cmd = input_with_budget(path, start, false, looped, threads);
+    // Only a validated, unrotated CFR source can take this route. Cadence
+    // belongs to the deck. Re-timing a loop using the container PTS may
+    // repeat the last picture when an AAC packet spans the loop boundary.
+    picture(&mut cmd, size, fps, VideoPipe::Nv12, looped && start > 0.);
+    cmd.args(["-fps_mode", "passthrough", "-threads:v", "1"]);
+    RawPipe::open(cmd)
+}
+
+fn pump_video(
+    first: Command,
+    retry: Option<(Command, bool)>,
+    depth: usize,
+    frame_size: [usize; 2],
+    mut publish: impl FnMut(Rgb) -> bool,
+) {
+    let (pool, free) = bounded::<Vec<u8>>(depth + 1);
+    let bytes_len = frame_size[0] * frame_size[1] * 3;
+    for (cmd, fallback) in std::iter::once((first, false)).chain(retry) {
+        let Some(mut pipe) = RawPipe::open(cmd) else {
+            continue;
+        };
+        let mut received = false;
+        loop {
+            let mut bytes = free.try_recv().unwrap_or_else(|_| vec![0; bytes_len]);
+            if pipe.read_exact(&mut bytes).is_err() {
+                break;
+            }
+            // Probe a failed hardware attempt only when the software
+            // retry actually produced a frame. A single bad codec
+            // must never disable hardware for every other file.
+            if !received && fallback {
+                crate::hardware::probe();
+            }
+            received = true;
+            if !publish(Rgb {
+                bytes,
+                pool: pool.clone(),
+                fallback,
+            }) {
+                break;
+            }
+        }
+        if received {
+            break;
+        }
+    }
+}
 pub fn sound(path: &Path, start: f64, rate: u32, looped: bool) -> Receiver<Samples> {
     let mut cmd = input(path, start, false, looped);
+    if looped && start > 0. {
+        // Preserve the first packet's offset; count decoded samples across
+        // wraps in the input rate before resampling to the mixer rate.
+        cmd.args([
+            "-af",
+            "asettb=1/sr,asetpts=STARTPTS+N,atrim=start=0,asetpts=N",
+        ]);
+    }
     cmd.args(["-vn", "-ac", "2", "-ar", &rate.to_string(), "-f", "f32le"]);
     decode(cmd, 24, |pipe| {
         let mut buf = [0u8; BLOCK * 8];
@@ -661,7 +831,7 @@ pub fn sound(path: &Path, start: f64, rate: u32, looped: bool) -> Receiver<Sampl
         Ok(frames)
     })
 }
-pub fn texture(ctx: &Context, image: ColorImage) -> TextureHandle {
+pub fn texture(ctx: &Context, image: impl Into<eframe::egui::ImageData>) -> TextureHandle {
     ctx.load_texture("source", image, TextureOptions::LINEAR)
 }
 
@@ -749,6 +919,36 @@ mod tests {
         assert_eq!(plan(Policy::Auto, false, 4, hd, 60), (false, None, 1));
     }
     #[test]
+    fn owned_posters_reuse_the_rgba_allocation_and_match_premultiplied_pixels() {
+        let rgba =
+            image::RgbaImage::from_fn(256, 2, |x, y| image::Rgba([x as u8, 115, y as u8, x as u8]));
+        let expected = ColorImage::from_rgba_unmultiplied([256, 2], &rgba);
+        let raw = rgba.as_ptr();
+        let converted = owned_rgba(rgba);
+        assert_eq!(converted.pixels.as_ptr().cast::<u8>(), raw);
+        assert_eq!(converted.pixels, expected.pixels);
+        let rgb = image::RgbImage::from_fn(29, 19, |x, y| image::Rgb([x as u8, 115, y as u8]));
+        let expected = ColorImage::from_rgb([29, 19], &rgb);
+        assert_eq!(owned_image(rgb.into()).pixels, expected.pixels);
+        let with_tail = image::RgbaImage::from_raw(1, 1, vec![7, 8, 9, 255, 42]).unwrap();
+        assert_eq!(owned_rgba(with_tail).pixels[0].to_array(), [7, 8, 9, 255]);
+    }
+
+    #[test]
+    fn queue_budget_preserves_cadence_and_bounds_large_frames() {
+        for (rate, slots) in [(25, 2), (30, 2), (50, 3), (60, 3)] {
+            let fps = Fps::new(rate, 1);
+            assert_eq!(lookahead([1920, 1080], fps), slots);
+            assert_eq!(lookahead([3840, 2160], fps), 1);
+            assert_eq!(lookahead([8192, 4320], fps), 1);
+            assert_eq!(lookahead([usize::MAX; 2], fps), 1);
+        }
+        assert_eq!(lookahead([1280, 720], Fps::new(30000, 1001)), 2);
+        assert_eq!(rgb_capacity([1920, 1080]), 3);
+        assert_eq!(rgb_capacity([3840, 2160]), 1);
+    }
+
+    #[test]
     fn timestamp_rounding_does_not_disable_native_cfr() {
         let v = serde_json::json!({
             "codec_name":"hevc","pix_fmt":"yuv420p","color_range":"tv",
@@ -789,6 +989,71 @@ mod tests {
         assert_eq!(parse_rate(&serde_json::json!("n/a")), None);
     }
     #[test]
+    #[ignore = "requires FFmpeg with libx264 and AAC"]
+    fn late_loop_seek_keeps_audio_and_both_video_pipes_in_phase() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("seek pulse.mp4");
+        let created = command("ffmpeg")
+            .args([
+                "-nostdin", "-f", "lavfi", "-i",
+                "color=black:s=320x180:r=30,drawbox=t=fill:color=white:enable='between(mod(n,30),6,11)'",
+                "-f", "lavfi", "-i",
+                "aevalsrc='0.28*sin(2*PI*440*t)*between(mod(n,48000),9600,19199)':s=48000",
+                "-t", "3", "-c:v", "libx264", "-threads:v", "1", "-g", "60",
+                "-keyint_min", "60", "-sc_threshold", "0", "-c:a", "aac",
+            ])
+            .arg(&path)
+            .stderr(Stdio::inherit())
+            .status().unwrap();
+        assert!(created.success());
+        // GOP starts at 2 s. The next flash and sound are at 3.2 s.
+        let start = 2.65;
+        let size = [320, 180];
+        let fps = Fps::new(30, 1);
+        let (rgb, _) = video_commands(&path, start, true, size, fps, Policy::Software);
+        for (mut pipe, bytes) in [
+            (RawPipe::open(rgb).unwrap(), 320 * 180 * 3),
+            (
+                nv12_pipe(&path, start, true, size, fps).unwrap(),
+                320 * 180 * 3 / 2,
+            ),
+        ] {
+            let mut frame = vec![0; bytes];
+            for n in 0..190 {
+                pipe.read_exact(&mut frame).unwrap();
+                assert_eq!(
+                    frame[0] > 128,
+                    (6..12).contains(&((80 + n) % 30)),
+                    "frame {n}, {bytes} B"
+                );
+            }
+        }
+        for rate in [48000, 44100] {
+            let audio = sound(&path, start, rate, true);
+            let mut pulses = Vec::new();
+            let mut loud = false;
+            for n in 0..(rate as usize * 6 / BLOCK) {
+                let block = audio
+                    .recv_timeout(std::time::Duration::from_secs(5))
+                    .unwrap();
+                let high = block.iter().any(|sample| sample[0].abs() > 0.05);
+                if high && !loud {
+                    pulses.push(n * BLOCK);
+                }
+                loud = high;
+            }
+            assert_eq!(pulses.len(), 6, "{rate} Hz at {pulses:?}");
+            for (second, pulse) in pulses.into_iter().enumerate() {
+                let expected = (second * 100 + 55) * rate as usize / 100;
+                assert!(
+                    pulse.abs_diff(expected) <= BLOCK,
+                    "{rate} Hz at {pulse}, expected {expected}"
+                );
+            }
+        }
+    }
+
+    #[test]
     #[ignore = "requires local FFmpeg and a generated fixture"]
     fn fixture() {
         let fixture = std::env::var("VRUST_FIXTURE")
@@ -802,7 +1067,7 @@ mod tests {
             fit_within(p.size, [W / 4, H / 4])
         );
         let mut sw = input(&p.path, 0., false, false);
-        picture(&mut sw, false, [W, H], Fps::default());
+        picture(&mut sw, [W, H], Fps::default(), VideoPipe::Rgb, false);
         let retry = video_reader(
             Command::new("invalid-vrust-test-command.exe"),
             Some((sw, true)),

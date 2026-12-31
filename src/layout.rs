@@ -50,8 +50,8 @@ impl crate::Console {
             },
             ..Default::default()
         };
-        self.sheet_view = n == 1;
-        self.rows = n == 2;
+        self.library.sheet_view = n == 1;
+        self.library.rows = n == 2;
         self.zoomed = None;
     }
 }

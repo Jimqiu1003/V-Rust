@@ -22,7 +22,7 @@ impl Console {
         right(
             ui,
             rect(r.right() - 132., y, 118., 35.),
-            if self.bus.silent() {
+            if self.playout.bus.silent() {
                 crate::text::mx_master_mute(self.prefs.lang)
             } else if self.audio.available() {
                 crate::text::mx_peak(self.prefs.lang)
@@ -30,7 +30,7 @@ impl Console {
                 crate::text::mx_no_device(self.prefs.lang)
             },
             12.,
-            if self.bus.silent() || !self.audio.available() {
+            if self.playout.bus.silent() || !self.audio.available() {
                 RED
             } else {
                 DIM
@@ -200,7 +200,7 @@ impl Console {
                     10f32.powf(value / 20.)
                 };
             }
-            let muted = self.audio.mute[i] || (i == 2 && self.bus.silent());
+            let muted = self.audio.mute[i] || (i == 2 && self.playout.bus.silent());
             if button(
                 ui,
                 rect(mid + 13., base - 28., 23., 19.),
@@ -210,11 +210,11 @@ impl Console {
                 12.,
             ) {
                 if i == 2 {
-                    if !self.bus.locked() {
-                        if self.bus.silent() {
+                    if !self.playout.bus.locked() {
+                        if self.playout.bus.silent() {
                             self.dialog = Dialog::Mute;
                         } else {
-                            self.bus.mute();
+                            self.playout.bus.mute();
                         }
                     }
                 } else {
@@ -281,7 +281,7 @@ impl Console {
                 12.,
                 DIM,
             );
-            let off = self.audio.mute[i] || (i == 2 && self.bus.silent());
+            let off = self.audio.mute[i] || (i == 2 && self.playout.bus.silent());
             if button(
                 ui,
                 rect(r.right() - 33., y - 10., 24., 20.),
@@ -292,11 +292,11 @@ impl Console {
             ) {
                 if i < 2 {
                     self.audio.mute[i] = !self.audio.mute[i];
-                } else if !self.bus.locked() {
-                    if self.bus.silent() {
+                } else if !self.playout.bus.locked() {
+                    if self.playout.bus.silent() {
                         self.dialog = Dialog::Mute;
                     } else {
-                        self.bus.mute();
+                        self.playout.bus.mute();
                     }
                 }
             }
@@ -307,8 +307,8 @@ impl Console {
         fill(ui, rect(x, base, w, 34.), 0, PANEL);
         rule(ui, x, base, w, 1.);
         draw(ui, Note, pos2(x + 17., base + 17.), TITLE, DIM);
-        let d = &self.decks[2];
-        let id = self.pending_music.unwrap_or(d.id);
+        let d = &self.playout.decks[2];
+        let id = self.playout.pending_music.unwrap_or(d.id);
         if id == 0 {
             left(
                 ui,
@@ -322,15 +322,15 @@ impl Console {
         left(
             ui,
             rect(x + 32., base, w - 179., 34.),
-            &self.src(id).name,
+            &self.catalog.source(id).name,
             12.,
             WHITE,
         );
         let tx = r.right() - 144.;
-        let pending = self.pending_music.is_some();
+        let pending = self.playout.pending_music.is_some();
         let play = d.playing && !pending;
         let repeat = d.repeat;
-        let len = self.src(id).length;
+        let len = self.catalog.source(id).length;
         let pos = d.pos;
         if !pending && len > 0. {
             let bar = rect(x + 6., base + 1., w - 12., 3.);
@@ -348,7 +348,7 @@ impl Console {
             );
             let seek = hit(ui, bar.expand2(vec2(0., 3.)), Sense::click_and_drag())
                 .on_hover_cursor(CursorIcon::PointingHand);
-            if !self.bus.locked()
+            if !self.playout.bus.locked()
                 && (seek.clicked() || seek.drag_stopped())
                 && let Some(p) = seek.interact_pointer_pos()
             {
@@ -373,10 +373,10 @@ impl Console {
             "",
             crate::text::mx_play_pause(self.prefs.lang),
             WHITE,
-        ) && !self.bus.locked()
+        ) && !self.playout.bus.locked()
         {
             if pending {
-                self.pending_music = None;
+                self.playout.pending_music = None;
                 self.load_music(id);
             }
             self.toggle(2);
@@ -394,7 +394,7 @@ impl Console {
             if repeat { RED } else { DIM },
         ) {
             if pending {
-                self.pending_music = None;
+                self.playout.pending_music = None;
             } else {
                 self.input_action(id, crate::controls::Action::Looping);
             }

@@ -1,8 +1,9 @@
 //! A streaming Matroska subset for one ffmpeg stdin. No seeking, files or
-//! second audio connection. Every known-length cluster contains one raw RGBA
+//! second audio connection. Every known-length cluster contains one raw RGBA or NV12
 //! frame and exactly its span of stereo PCM. See RFC 9559 and Matroska's
 //! V_UNCOMPRESSED / A_PCM/FLOAT/IEEE mappings.
 use super::media::Fps;
+use stage_gpu::ReadbackFormat;
 use std::io::{self, Write};
 
 fn width(len: usize) -> usize {
@@ -43,7 +44,7 @@ fn track(dst: &mut Vec<u8>, number: u64, codec: &[u8]) {
     element(dst, &[0x86], codec);
 }
 
-fn header([w, h]: [usize; 2], rate: u32, fps: Fps) -> Vec<u8> {
+fn header([w, h]: [usize; 2], rate: u32, fps: Fps, format: ReadbackFormat) -> Vec<u8> {
     let mut buf = Vec::with_capacity(256);
     group(&mut buf, &[0x1a, 0x45, 0xdf, 0xa3], |d| {
         uint(d, &[0x42, 0x86], 1);
@@ -70,7 +71,11 @@ fn header([w, h]: [usize; 2], rate: u32, fps: Fps) -> Vec<u8> {
             group(d, &[0xe0], |v| {
                 uint(v, &[0xb0], w as u64);
                 uint(v, &[0xba], h as u64);
-                element(v, &[0x2e, 0xb5, 0x24], b"RGBA");
+                let fourcc = match format {
+                    ReadbackFormat::Rgba => b"RGBA",
+                    ReadbackFormat::Nv12 => b"NV12",
+                };
+                element(v, &[0x2e, 0xb5, 0x24], fourcc);
             });
         });
         group(tracks, &[0xae], |d| {
@@ -105,7 +110,18 @@ pub(super) struct Mux<W> {
 }
 
 impl<W: Write> Mux<W> {
-    pub fn new(mut output: W, [w, h]: [usize; 2], rate: u32, fps: Fps) -> io::Result<Self> {
+    #[cfg(test)]
+    fn new(output: W, size: [usize; 2], rate: u32, fps: Fps) -> io::Result<Self> {
+        Self::with_format(output, size, rate, fps, ReadbackFormat::Rgba)
+    }
+
+    pub fn with_format(
+        mut output: W,
+        [w, h]: [usize; 2],
+        rate: u32,
+        fps: Fps,
+        format: ReadbackFormat,
+    ) -> io::Result<Self> {
         if !(1..=16384).contains(&w)
             || !(1..=16384).contains(&h)
             || !(8000..=768000).contains(&rate)
@@ -114,12 +130,17 @@ impl<W: Write> Mux<W> {
         {
             return Err(io::ErrorKind::InvalidInput.into());
         }
-        output.write_all(&header([w, h], rate, fps))?;
+        let video_bytes = match format {
+            ReadbackFormat::Rgba => w * h * 4,
+            ReadbackFormat::Nv12 if w.is_multiple_of(2) && h.is_multiple_of(2) => w * h * 3 / 2,
+            ReadbackFormat::Nv12 => return Err(io::ErrorKind::InvalidInput.into()),
+        };
+        output.write_all(&header([w, h], rate, fps, format))?;
         Ok(Self {
             output,
             fps,
             rate,
-            video_bytes: w * h * 4,
+            video_bytes,
             frame: 0,
             buffer: Vec::with_capacity(64),
         })
@@ -131,8 +152,8 @@ impl<W: Write> Mux<W> {
         (end - begin) as usize * 2
     }
 
-    pub fn push(&mut self, rgba: &[u8], audio: &[f32]) -> io::Result<()> {
-        if rgba.len() != self.video_bytes || audio.len() != self.audio_len() {
+    pub fn push(&mut self, video: &[u8], audio: &[f32]) -> io::Result<()> {
+        if video.len() != self.video_bytes || audio.len() != self.audio_len() {
             return Err(io::ErrorKind::InvalidInput.into());
         }
         let b = &mut self.buffer;
@@ -144,11 +165,11 @@ impl<W: Write> Mux<W> {
         let bytes = |n| 1 + width(n + 4) + 4 + n;
         // Timestamp is an 8-byte unsigned integer. Its ID and length add 2 bytes.
         b.extend_from_slice(&[0x1f, 0x43, 0xb6, 0x75]);
-        size(b, 10 + bytes(rgba.len()) + bytes(pcm.len()));
+        size(b, 10 + bytes(video.len()) + bytes(pcm.len()));
         element(b, &[0xe7], &(us as u64).to_be_bytes());
-        block_header(b, 1, rgba.len());
+        block_header(b, 1, video.len());
         self.output.write_all(b)?;
-        self.output.write_all(rgba)?;
+        self.output.write_all(video)?;
         b.clear();
         block_header(b, 2, pcm.len());
         self.output.write_all(b)?;
@@ -201,10 +222,31 @@ mod tests {
     }
 
     #[test]
+    fn nv12_requires_even_size_and_exact_plane_lengths() {
+        let start = |size| {
+            Mux::with_format(
+                Vec::new(),
+                size,
+                48000,
+                Fps::default(),
+                ReadbackFormat::Nv12,
+            )
+        };
+        assert!(start([4, 3]).is_err());
+        assert!(start([3, 4]).is_err());
+        let mut w = start([4, 2]).unwrap();
+        let pcm = vec![0.; w.audio_len()];
+        assert!(w.push(&[0; 32], &pcm).is_err());
+        assert!(w.push(&[0; 11], &pcm).is_err());
+        w.push(&[0; 12], &pcm).unwrap();
+        assert!(w.output.windows(4).any(|part| part == b"NV12"));
+    }
+
+    #[test]
     fn interrupted_writes_never_report_a_completed_packet() {
         let fps = Fps::new(30000, 1001);
         let size = [2, 1];
-        let header_bytes = header(size, 48000, fps).len();
+        let header_bytes = header(size, 48000, fps, ReadbackFormat::Rgba).len();
         // Trailing slice implements Write and returns WriteZero when full.
         // Cover a short header, interrupted picture, and interrupted PCM.
         for extra in [0, 3, 24, 50, 1024] {
@@ -237,43 +279,51 @@ mod tests {
     fn ffmpeg_reads_interleaved_pixels_and_pcm_exactly() {
         use std::process::Stdio;
         use std::thread;
-        let mut w = Mux::new(Vec::new(), [17, 9], 44100, Fps::new(60000, 1001)).unwrap();
-        let mut all_video = Vec::new();
-        let mut all_audio = Vec::new();
-        for i in 0..80_usize {
-            let rgba = (0..17 * 9 * 4_usize)
-                .map(|v| (v * 31 + i) as u8)
-                .collect::<Vec<_>>();
-            let pcm = (0..w.audio_len())
-                .map(|v| ((v + 13 * i) % 255) as f32 / 256. - 0.5)
-                .collect::<Vec<_>>();
-            w.push(&rgba, &pcm).unwrap();
-            all_video.extend_from_slice(&rgba);
-            all_audio.extend_from_slice(bytemuck::cast_slice::<f32, u8>(&pcm));
-        }
-        for (map, format, bytes) in [("0:v", "rawvideo", all_video), ("0:a", "f32le", all_audio)] {
-            let mut proc = super::super::media::command("ffmpeg")
-                .args([
-                    "-f", "matroska", "-i", "pipe:0", "-map", map, "-c", "copy", "-f", format,
-                    "pipe:1",
-                ])
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .spawn()
-                .unwrap();
-            let mut stdin = proc.stdin.take().unwrap();
-            let input = w.output.clone();
-            let feed = thread::spawn(move || stdin.write_all(&input));
-            let out = proc.wait_with_output().unwrap();
-            feed.join().unwrap().unwrap();
-            assert!(
-                out.status.success(),
-                "{}",
-                String::from_utf8_lossy(&out.stderr)
-            );
-            assert_eq!(out.stdout.len(), bytes.len());
-            assert!(out.stdout == bytes, "raw {format} data changed");
+        for (size, format) in [
+            ([17, 9], ReadbackFormat::Rgba),
+            ([20, 10], ReadbackFormat::Nv12),
+        ] {
+            let mut w =
+                Mux::with_format(Vec::new(), size, 44100, Fps::new(60000, 1001), format).unwrap();
+            let mut all_video = Vec::new();
+            let mut all_audio = Vec::new();
+            for i in 0..80_usize {
+                let rgba = (0..w.video_bytes)
+                    .map(|v| (v * 31 + i) as u8)
+                    .collect::<Vec<_>>();
+                let pcm = (0..w.audio_len())
+                    .map(|v| ((v + 13 * i) % 255) as f32 / 256. - 0.5)
+                    .collect::<Vec<_>>();
+                w.push(&rgba, &pcm).unwrap();
+                all_video.extend_from_slice(&rgba);
+                all_audio.extend_from_slice(bytemuck::cast_slice::<f32, u8>(&pcm));
+            }
+            for (map, format, bytes) in
+                [("0:v", "rawvideo", all_video), ("0:a", "f32le", all_audio)]
+            {
+                let mut proc = super::super::media::command("ffmpeg")
+                    .args([
+                        "-f", "matroska", "-i", "pipe:0", "-map", map, "-c", "copy", "-f", format,
+                        "pipe:1",
+                    ])
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped())
+                    .spawn()
+                    .unwrap();
+                let mut stdin = proc.stdin.take().unwrap();
+                let input = w.output.clone();
+                let feed = thread::spawn(move || stdin.write_all(&input));
+                let out = proc.wait_with_output().unwrap();
+                feed.join().unwrap().unwrap();
+                assert!(
+                    out.status.success(),
+                    "{}",
+                    String::from_utf8_lossy(&out.stderr)
+                );
+                assert_eq!(out.stdout.len(), bytes.len());
+                assert!(out.stdout == bytes, "raw {format} data changed");
+            }
         }
     }
 }

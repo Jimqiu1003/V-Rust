@@ -2,11 +2,14 @@ param([string]$Compiler = "$env:LOCALAPPDATA\tauri\NSIS\makensis.exe")
 $ErrorActionPreference = 'Stop'
 Set-Location -LiteralPath (Split-Path -Parent $PSScriptRoot)
 $version = (Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"').Matches[0].Groups[1].Value
-$bundle = "dist\V-Rust-$version-win64"
-$liteBundle = "dist\V-Rust-$version-win64-lite"
-$setup = "dist\V-Rust-$version-Setup-x64.exe"
-$liteZip = "dist\V-Rust-$version-win64-lite.zip"
-if (Test-Path $setup) { throw "Already exists: $setup" }
+$dist = if ($env:VRUST_DIST_DIR) { [IO.Path]::GetFullPath($env:VRUST_DIST_DIR) } else { Join-Path (Get-Location).Path 'dist' }
+$bundle = "$dist\V-Rust-$version-win64"
+$liteBundle = "$dist\V-Rust-$version-win64-lite"
+$setup = "$dist\V-Rust-$version-Setup-x64.exe"
+$liteZip = "$dist\V-Rust-$version-win64-lite.zip"
+foreach ($file in @($setup,"$dist\V-Rust-$version-SHA256SUMS.txt")) {
+    if (Test-Path -LiteralPath $file) { throw "Already exists: $file" }
+}
 if (!(Test-Path $Compiler)) { $Compiler = (Get-Command makensis.exe -ErrorAction Stop).Source }
 
 Add-Type -AssemblyName System.IO.Compression.FileSystem
@@ -49,10 +52,13 @@ foreach ($dir in @($bundle, $liteBundle)) {
     } finally { $archive.Dispose() }
 }
 
-& $Compiler /V2 /INPUTCHARSET UTF8 "/DVERSION=$version" scripts\setup.nsi
+$runtime = & "$PSScriptRoot\media-runtime.ps1" -Directory $bundle
+$options = @('/V2','/INPUTCHARSET','UTF8',"/DVERSION=$version","/DDIST_DIR=$dist")
+if ($runtime.Contains('avcodec-63.dll')) { $options += '/DSHARED_MEDIA' }
+& $Compiler @options scripts\setup.nsi
 if ($LASTEXITCODE -or !(Test-Path $setup)) { throw 'NSIS build failed' }
 $artifacts = @($setup, "$bundle.zip", $liteZip)
 Get-FileHash -LiteralPath $artifacts -Algorithm SHA256 | ForEach-Object {
     "$($_.Hash.ToLower())  $(Split-Path -Leaf $_.Path)"
-} | Set-Content "dist\V-Rust-$version-SHA256SUMS.txt" -Encoding ascii
-Get-Content "dist\V-Rust-$version-SHA256SUMS.txt"
+} | Set-Content "$dist\V-Rust-$version-SHA256SUMS.txt" -Encoding ascii
+Get-Content "$dist\V-Rust-$version-SHA256SUMS.txt"

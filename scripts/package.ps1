@@ -18,7 +18,7 @@ Set-Location $root
 $version = (Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"').Matches[0].Groups[1].Value
 $name = "V-Rust-$version-win64"
 $liteName = "V-Rust-$version-win64-lite"
-$dist = Join-Path $root 'dist'
+$dist = if ($env:VRUST_DIST_DIR) { [IO.Path]::GetFullPath($env:VRUST_DIST_DIR) } else { Join-Path $root 'dist' }
 $out = Join-Path $dist $name
 $liteOut = Join-Path $dist $liteName
 $zip = Join-Path $dist "$name.zip"
@@ -31,6 +31,7 @@ foreach ($p in @($out, $liteOut, $zip, $liteZip)) {
 $target = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { Join-Path $root 'target' }
 $exe = Join-Path $target 'x86_64-pc-windows-msvc\release\v-rust.exe'
 if (-not (Test-Path $exe)) { throw "release binary missing: $exe" }
+if ((Get-Item -LiteralPath $exe).VersionInfo.FileVersion -ne $version) { throw "Stale release binary: $exe" }
 & "$PSScriptRoot\check-runtime.ps1" -Binary $exe
 
 function Copy-Docs([string]$dest) {
@@ -39,7 +40,7 @@ function Copy-Docs([string]$dest) {
         'THIRD_PARTY_NOTICES.md', 'CONTRIBUTING.md', 'SECURITY.md',
         'docs/OPERATOR.md', 'docs/PRESENTATIONS.md', 'docs/COMPARISON.md',
         'docs/HALL.md', 'docs/ARCHITECTURE.md', 'docs/TESTING.md',
-        'docs/LITE.md', 'docs/ROADMAP.md', 'docs/Live-Show.html', "docs/releases/$version.md",
+        'docs/LITE.md', 'docs/ROADMAP.md', 'docs/Live-Show.html', 'docs/releases/0.18.9.md', 'docs/releases/0.19.0.md', "docs/releases/$version.md",
         'docs/assets/banner.svg', 'docs/assets/screenshot.png', 'docs/assets/console-en.png',
         'docs/assets/controls-zh.png', 'docs/assets/controls-en.png'
     )
@@ -83,20 +84,22 @@ function Compress-Smallest([string]$srcDir, [string]$zipPath) {
     }
 }
 
-# Full package: self-contained offline runtime.
-New-Item -ItemType Directory -Force -Path $out | Out-Null
-Copy-Item $exe (Join-Path $out "V-Rust-$version.exe")
+# Validate the media runtime before committing to the versioned directory.
 $media = if ($env:VRUST_MEDIA_DIR) { $env:VRUST_MEDIA_DIR } else {
     Get-ChildItem -LiteralPath $dist -Directory -Filter 'V-Rust-*-win64' | Where-Object {
         $_.FullName -ne $out -and (Test-Path (Join-Path $_.FullName 'FFmpeg-LICENSE.txt'))
-    } | Sort-Object LastWriteTime -Descending | Select-Object -First 1 -ExpandProperty FullName
+    } | Sort-Object -Property @{Expression={ Test-Path -LiteralPath (Join-Path $_.FullName 'avcodec-63.dll') };Descending=$true},
+        @{Expression='LastWriteTime';Descending=$true} | Select-Object -First 1 -ExpandProperty FullName
 }
 if (!$media) { throw 'Set VRUST_MEDIA_DIR to the FFmpeg runtime directory' }
-& "$PSScriptRoot\check-runtime.ps1" -Binary @("$media\ffmpeg.exe", "$media\ffprobe.exe")
-foreach ($file in 'ffmpeg.exe', 'ffprobe.exe', 'FFmpeg-LICENSE.txt') {
-    $src = Join-Path $media $file
-    if (!(Test-Path $src)) { throw "missing runtime file: $src" }
-    Copy-Item $src $out
+$runtime = & "$PSScriptRoot\media-runtime.ps1" -Directory $media
+if (!$runtime.Contains('avcodec-63.dll')) {
+    Write-Warning 'Using the legacy standalone FFmpeg pair. Set VRUST_MEDIA_DIR to the full shared 9.1 bin folder to reduce offline size.'
+}
+New-Item -ItemType Directory -Path $out | Out-Null
+Copy-Item -LiteralPath $exe -Destination (Join-Path $out "V-Rust-$version.exe")
+foreach ($file in $runtime.Keys) {
+    Copy-Item -LiteralPath $runtime[$file] -Destination (Join-Path $out $file)
 }
 Copy-Docs $out
 Write-Sums $out
@@ -109,6 +112,30 @@ Copy-Docs $liteOut
 Write-Sums $liteOut
 Compress-Smallest $liteOut $liteZip
 
+function Write-PackageFootprint([string]$directory, [string]$archive, [string]$kind) {
+    $items = @(Get-ChildItem -LiteralPath $directory -File -Recurse)
+    $app = (Get-Item -LiteralPath (Join-Path $directory "V-Rust-$version.exe")).Length
+    $total = ($items | Measure-Object -Property Length -Sum).Sum
+    $mediaBytes = 0L
+    foreach ($item in $items) {
+        if ($item.Name -in @('ffmpeg.exe','ffprobe.exe') -or $item.Extension -eq '.dll') {
+            $mediaBytes += $item.Length
+        }
+    }
+    $contents = [IO.Compression.ZipFile]::OpenRead($archive)
+    try {
+        if ($items.Count -ne $contents.Entries.Count -or
+            $total -ne ($contents.Entries | Measure-Object -Property Length -Sum).Sum) {
+            throw "Inconsistent unpacked size for $archive"
+        }
+    } finally {
+        $contents.Dispose()
+    }
+    $other = $total - $mediaBytes - $app
+    Write-Output "$kind unpacked bytes $total (app $app, media $mediaBytes, other $other)"
+}
+Write-PackageFootprint $out $zip 'full'
+Write-PackageFootprint $liteOut $liteZip 'lite'
 Write-Output "full folder $out"
 Write-Output "full zip    $zip ($([math]::Round((Get-Item $zip).Length / 1MB, 1)) MiB)"
 Write-Output "lite folder $liteOut"
