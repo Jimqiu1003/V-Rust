@@ -10,11 +10,21 @@ if (!$version -or !(Select-String -Path "$repo\Cargo.lock" -Pattern '^name = "v-
 }
 $release = "docs/releases/$version.md"
 $required = @('README.md', 'README.en.md', 'CONTRIBUTING.md', 'SECURITY.md', 'CHANGELOG.md',
-    'docs/OPERATOR.md', 'docs/PRESENTATIONS.md', 'docs/COMPARISON.md', 'docs/TESTING.md',
+    'docs/OPERATOR.md', 'docs/PROJECTS.md', 'docs/project-v1.schema.json', 'docs/PRESENTATIONS.md', 'docs/COMPARISON.md', 'docs/TESTING.md',
     'docs/assets/banner.svg', 'docs/assets/screenshot.png', 'docs/assets/console-en.png',
     'docs/assets/controls-zh.png', 'docs/assets/controls-en.png', $release)
 foreach ($name in $required) {
     if ((Get-Item -LiteralPath (Join-Path $rootPath $name)).Length -eq 0) { throw "Empty file: $name" }
+}
+$contract = Join-Path $rootPath 'docs/project-v1.schema.json'
+$examples = ([IO.File]::ReadAllText($contract) | ConvertFrom-Json).examples
+if ($examples.Count -lt 2) { throw 'Missing v1 project examples' }
+if ($PSVersionTable.PSVersion.Major -ge 7 -and $PSVersionTable.PSVersion -ge [version]'7.4') {
+    foreach ($example in $examples) {
+        if (!(Test-Json -Json ($example | ConvertTo-Json -Depth 20) -SchemaFile $contract)) {
+            throw 'Invalid v1 project example'
+        }
+    }
 }
 $publicVersion = $null
 foreach ($name in @('README.md', 'README.en.md', 'docs/OPERATOR.md', 'docs/assets/banner.svg', $release)) {

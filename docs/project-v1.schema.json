@@ -1,0 +1,417 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "V-Rust project v1",
+  "description": "Interchange format. See PROJECTS.md for cross-references, safe path rules and reader limits.",
+  "type": "object",
+  "properties": {
+    "format": {
+      "const": "V-Rust"
+    },
+    "writer": {
+      "type": "string"
+    },
+    "version": {
+      "const": 1
+    },
+    "entries": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/entry"
+      },
+      "minItems": 0,
+      "maxItems": 256
+    },
+    "relative_media": {
+      "type": "array",
+      "items": {
+        "anyOf": [
+          {
+            "type": "string",
+            "minLength": 1
+          },
+          {
+            "type": "null"
+          }
+        ]
+      },
+      "minItems": 0,
+      "maxItems": 256
+    },
+    "inputs": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/input"
+      },
+      "minItems": 0,
+      "maxItems": 256
+    },
+    "levels": {
+      "type": "array",
+      "items": {
+        "type": "number",
+        "minimum": 0,
+        "maximum": 1
+      },
+      "minItems": 3,
+      "maxItems": 3
+    },
+    "duration": {
+      "type": "integer",
+      "minimum": 100,
+      "maximum": 3000
+    },
+    "fit": {
+      "$ref": "#/$defs/fit"
+    },
+    "ratio": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 5
+    },
+    "fps": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/frameRate"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "out_height": {
+      "enum": [
+        0,
+        720,
+        1080,
+        1440,
+        2160
+      ]
+    },
+    "workspace": {
+      "$ref": "#/$defs/workspace"
+    },
+    "hall": {
+      "$ref": "#/$defs/hall"
+    },
+    "cues": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/cue"
+      }
+    }
+  },
+  "required": [
+    "version",
+    "entries",
+    "levels",
+    "duration"
+  ],
+  "$defs": {
+    "entry": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "Builtin": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 4
+            }
+          },
+          "required": [
+            "Builtin"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "Title": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "Title"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "File": {
+              "type": "string",
+              "minLength": 1,
+              "pattern": "^(?!.*\\.[vV][rR][uU][sS][tT]$).+$"
+            }
+          },
+          "required": [
+            "File"
+          ],
+          "additionalProperties": false
+        }
+      ]
+    },
+    "fit": {
+      "enum": [
+        "Fill",
+        "Contain",
+        "Stretch",
+        "Tile",
+        "Center"
+      ]
+    },
+    "input": {
+      "type": "object",
+      "properties": {
+        "resume": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "fit": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/fit"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "gain": {
+          "anyOf": [
+            {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 1
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "muted": {
+          "type": "boolean"
+        },
+        "repeat": {
+          "type": "boolean"
+        }
+      }
+    },
+    "cue": {
+      "type": "object",
+      "properties": {
+        "source": {
+          "anyOf": [
+            {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 255
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "page": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "note": {
+          "type": "string"
+        },
+        "trigger": {
+          "enum": [
+            "Manual",
+            "FollowPrevious"
+          ]
+        },
+        "end": {
+          "enum": [
+            "HoldLast",
+            "Loop",
+            "Stop",
+            "Return"
+          ]
+        }
+      }
+    },
+    "frameRate": {
+      "type": "object",
+      "properties": {
+        "num": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 4294967295
+        },
+        "den": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 4294967295
+        }
+      },
+      "required": [
+        "num",
+        "den"
+      ]
+    },
+    "hall": {
+      "type": "object",
+      "properties": {
+        "split": {
+          "type": "boolean"
+        },
+        "width": {
+          "type": "integer",
+          "minimum": 3,
+          "maximum": 65536
+        },
+        "sides": {
+          "type": "array",
+          "items": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 4294967295
+          },
+          "minItems": 2,
+          "maxItems": 2
+        },
+        "posters": {
+          "type": "array",
+          "items": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 255
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "minItems": 2,
+          "maxItems": 2
+        },
+        "crop": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "split",
+        "width",
+        "sides",
+        "posters",
+        "crop"
+      ]
+    },
+    "workspace": {
+      "type": "object",
+      "properties": {
+        "hide_mix": {
+          "type": "boolean"
+        },
+        "inspect": {
+          "type": "boolean"
+        },
+        "height": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "mix": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "split": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      }
+    }
+  },
+  "examples": [
+    {
+      "version": 1,
+      "entries": [
+        {
+          "Title": "Welcome"
+        },
+        {
+          "Builtin": 4
+        }
+      ],
+      "levels": [
+        0.82,
+        0.65,
+        0.85
+      ],
+      "duration": 600,
+      "cues": [
+        {
+          "source": 0,
+          "note": "Start"
+        }
+      ]
+    },
+    {
+      "format": "V-Rust",
+      "version": 1,
+      "writer": "0.19.2",
+      "entries": [
+        {
+          "File": "C:\\Show\\media\\intro.mp4"
+        },
+        {
+          "Builtin": 4
+        }
+      ],
+      "relative_media": [
+        "media\\intro.mp4",
+        null
+      ],
+      "inputs": [
+        {
+          "repeat": false
+        },
+        {}
+      ],
+      "levels": [
+        1,
+        1,
+        0.85
+      ],
+      "duration": 750,
+      "cues": [
+        {
+          "source": 0
+        },
+        {
+          "source": 1
+        }
+      ]
+    }
+  ]
+}

@@ -22,7 +22,7 @@ V-Rust 查找外部工具的顺序：
    - `ffmpeg.exe`
    - `ffprobe.exe`
    - `FFmpeg-LICENSE.txt`
-   - 0.19.1 完整包还需要 `avcodec-63.dll`、`avdevice-63.dll`、`avfilter-12.dll`、`avformat-63.dll`、`avutil-61.dll`、`swresample-7.dll` 和 `swscale-10.dll`。请使用同一压缩包里的文件。
+   - 0.19.2 完整包还需要 `avcodec-63.dll`、`avdevice-63.dll`、`avfilter-12.dll`、`avformat-63.dll`、`avutil-61.dll`、`swresample-7.dll` 和 `swscale-10.dll`。请使用同一压缩包里的文件。
 3. 在学校电脑上建立固定目录，例如 `C:\V-Rust\`（C 盘受限时可用 `D:\V-Rust\`）。
 4. 把上述全部文件放进该目录；从同一个包里取出 `V-Rust-<版本>.exe` 也放进去，建议改名为 `V-Rust.exe`（程序版本显示以内部编译版本为准，不依赖文件名）。
 5. 在桌面创建 `V-Rust` 快捷方式，指向 `C:\V-Rust\V-Rust.exe`。

@@ -4,6 +4,12 @@
 
 每次保留版本、构建参数、Windows 版本、显卡驱动、屏幕配置、素材规格与是否开录制。结果在测试机的 `target` 或单独报告目录中保存。只向仓库提交合成夹具和脱敏汇总。
 
+## 工程与主页
+
+运行 `cargo test --locked --release --no-default-features --bin v-rust project::tests::documents::`。默认只用临时目录与公开示例。覆盖拖放、文件选择回调、启动参数分流、混选、重新定位、外部写入冲突、取消、恢复、格式校验和相对路径。检查 [v1 规范](PROJECTS.md) 与两个随包示例。离屏画廊要实际点击并验证菜单项、面板开关和主页入口数量。
+
+需要独立复测时，在隔离的测试账户设置 `VRUST_TEST_PROJECT` 为可信的本地测试工程绝对路径，使用含完整输入设置、内置 PPTX、音视频的示例。设置 `VRUST_NO_IMPORT_CACHE=1`，配置 FFmpeg 与 FFprobe，再在上面命令末尾追加 ` -- --include-ignored --test-threads=1 --nocapture`。两项可选测试会读取工程与引用媒体，另存到临时目录，检查输入在线、文档首尾页、节目单、另存再读与原件字节。不要上传测试工程、缓存和本地路径。
+
 ## 1. 代码与媒体
 
 ```powershell
@@ -49,7 +55,7 @@ cargo test --locked --release --bin v-rust -- render_studio_gallery --ignored --
 Remove-Item Env:VRUST_UI_GALLERY
 ```
 
-画廊由 D3D11 离屏绘制，只用内置画面和合成字幕。中英文分别检查 810 × 510 与 1340 × 810，中文另测 2010 × 1215 和 150% 缩放。每组 58 张，共 290 张。检查六个主菜单、输出下拉、转场、素材菜单、排序、全部设置、检查器、节目单及对话框。逐步模拟输出开关、选屏与静音悬停，按住黑场后拖出取消，执行键悬停与按下、时长边界、首帧等待、推杆取消和提交、静音、黑场、应急与恢复。节目输出、预监输出、待确认三张只模拟控制台状态，不调用投屏入口。常规测试另覆盖窗口缩放、文本裁切和指针操作。真机复测仍要检查窗口焦点、系统 DPI、投影机和外接屏。
+画廊由 D3D11 离屏绘制，只用内置画面和合成字幕。中英文分别检查 810 × 510 与 1340 × 810，中文另测 2010 × 1215 和 150% 缩放。每组 58 张，共 290 张。需要更新中英文速查图时，保留完整的画廊路径，运行 `pwsh -File scripts/render-control-reference.ps1 -Gallery <画廊目录> -Destination <新的预览目录>`，检查中文与英文成品，再替换文档图。检查六个主菜单、输出下拉、转场、素材菜单、排序、全部设置、检查器、节目单及对话框。逐步模拟输出开关、选屏与静音悬停，按住黑场后拖出取消，执行键悬停与按下、时长边界、首帧等待、推杆取消和提交、静音、黑场、应急与恢复。节目输出、预监输出、待确认三张只模拟控制台状态，不调用投屏入口。常规测试另覆盖窗口缩放、文本裁切和指针操作。真机复测仍要检查窗口焦点、系统 DPI、投影机和外接屏。
 
 ## 3. 比较两版动画合成
 
@@ -80,10 +86,10 @@ Full 和 Sample 排除了 GPU 上传。所有模式均排除导入、页面图�
 
 ## 4. 本机定长播放与录制
 
-用同一份非保密的测试片，在同一台电脑上依次运行两个程序。保留播放时钟、分辨率、帧率、音轨、显卡与电源状态，记录其他进程造成的负载。先核对素材 SHA-256。现场输出、推流和低配模式均保持关闭。以下示例使用解压后的 0.19.1 程序和至少 25 秒的 1080p29.97 测试片。在 PowerShell 新窗口中执行，退出后环境变量随窗口消失。
+用同一份非保密的测试片，在同一台电脑上依次运行两个程序。保留播放时钟、分辨率、帧率、音轨、显卡与电源状态，记录其他进程造成的负载。先核对素材 SHA-256。现场输出、推流和低配模式均保持关闭。以下示例使用解压后的 0.19.2 程序和至少 25 秒的 1080p29.97 测试片。在 PowerShell 新窗口中执行，退出后环境变量随窗口消失。
 
 ```powershell
-$exe = (Resolve-Path '.\V-Rust-0.19.1.exe').Path
+$exe = (Resolve-Path '.\V-Rust-0.19.2.exe').Path
 $env:VRUST_BENCH_MEDIA = (Resolve-Path '.\sample.mp4').Path
 $job = New-Item -ItemType Directory -Path (Join-Path $env:TEMP ([guid]::NewGuid()))
 $env:TMP = $env:TEMP = $env:APPDATA = $env:LOCALAPPDATA = $job.FullName
@@ -110,21 +116,21 @@ Get-Content -LiteralPath $env:VRUST_BENCH_RESULT -Raw | ConvertFrom-Json
 
 ```powershell
 $work = Join-Path $env:TEMP ("vrust-ab-" + [guid]::NewGuid())
-python -B scripts/measure-resources.py --old '.\A\V-Rust-0.18.9.exe' --new '.\B\V-Rust-0.19.1.exe' --work $work --media '.\motion30.mp4' --order ABBAAB --seconds 10
+python -B scripts/measure-resources.py --old '.\A\V-Rust-0.18.9.exe' --new '.\B\V-Rust-0.19.2.exe' --work $work --media '.\motion30.mp4' --order ABBAAB --seconds 10
 ```
 
 - 轮换 `ABBAAB` 和 `BAABBA`，每个场景用新目录。默认亲和掩码 `0x55`，只在有对应逻辑处理器的主机使用。四核四线程机器可用 `--mask 0xF --cores 4`，不限亲和性用 `--mask 0` 并按实设置 `--cores`。
 - `--fps 60` 配 60 fps 测试片。`--decode Software` 单测软件解码。`--record` 保留 MP4，先用无声源对比画面成本，再用有声源核对 AAC。检查 `recording.audio` 内实收样本、缺口和软时钟，并独立解码成片。记录有声场景旧版漏音的情况，避免误判。
 - `config.json` 保存输入参数与文件哈希。每轮的 `report.json` 来自应用，`metrics.json` 来自 Windows。`tree_cpu_s` 是从进程启动到退出、包含已退出子进程的累计 CPU 秒，`peak_tree_private` 是 Job 的峰值私有提交量。工作集、线程、独立和共享显存、GPU 分引擎利用率是抽样值。先逐轮核对提交数、漏帧、录制重复和计数器错误，再按场景分别汇总。不同 GPU 引擎的百分比不能相加。
 - `host_cpu_percent` 是本轮整机 CPU 平均使用率，包含测试进程与其他负载，仅辅助解释差异。`ac_start` 和 `ac_end` 记录供电状态。线程数包含操作系统、驱动与等待任务。估算稳定时段平均使用了多少个逻辑核，可用两次抽样的进程树 CPU 秒差除以同一时段的墙钟秒差。
-- 同一个 0.19.1 EXE 同时传给 `--old` 和 `--new`，并指定 `--record --rgba-a`，只有 A 组会设置 `VRUST_RECORD_RGBA=1`。核对 B 组 `render.nv12_readbacks` 和 `render.readback_payload_bytes`。缩放或不支持的画幅会保留 RGBA。`render.stage_elapsed_us` 表示画布提交时刻，不能代替实屏呈现时间。
+- 同一个 0.19.2 EXE 同时传给 `--old` 和 `--new`，并指定 `--record --rgba-a`，只有 A 组会设置 `VRUST_RECORD_RGBA=1`。核对 B 组 `render.nv12_readbacks` 和 `render.readback_payload_bytes`。缩放或不支持的画幅会保留 RGBA。`render.stage_elapsed_us` 表示画布提交时刻，不能代替实屏呈现时间。
 
 ### 成片音画同步
 
 使用空白试验目录。将完整包路径和处理器掩码换成本机适用的值。用同一套 FFmpeg 和 FFprobe 先检查源片，再检查录制成片。脚本不会播放声音或打开观众输出。
 
 ```powershell
-$exe = (Resolve-Path '.\B\V-Rust-0.19.1.exe').Path
+$exe = (Resolve-Path '.\B\V-Rust-0.19.2.exe').Path
 $root = Join-Path $env:TEMP ("vrust-sync-" + [guid]::NewGuid())
 New-Item -ItemType Directory -Path $root | Out-Null
 foreach ($fps in 30,60) {

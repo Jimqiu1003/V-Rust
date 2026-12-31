@@ -47,120 +47,47 @@ impl SafetyBar {
 impl Console {
     pub fn top(&mut self, ui: &mut Ui, w: f32) {
         let bar = SafetyBar::new(w);
-        let h = if ui.max_rect().height() < 590. {
-            64.
-        } else {
-            76.
-        };
+        let h = crate::layout::header_height(w);
         fill(ui, rect(0., 0., w, h), 0, BG);
-        rule(ui, 0., 34., w, 1.);
+        rule(ui, 0., h - 1., w, 1.);
         image(ui.painter(), rect(8., 4., 26., 26.), self.mark.id(), 1.);
-        left(ui, rect(38., 0., 52., 34.), "V-Rust", TITLE, WHITE);
-        ui.scope_builder(
-            UiBuilder::new().max_rect(rect(94., 2., bar.output.left() - 98., 31.)),
-            |ui| {
-                ui.visuals_mut().widgets.inactive.weak_bg_fill = Color32::TRANSPARENT;
-                ui.spacing_mut().item_spacing.x = 2.;
-                if w < 900. {
-                    ui.spacing_mut().button_padding.x = 5.;
-                }
-                ui.horizontal(|ui| self.menu_bar(ui));
-            },
-        );
-        let y = 35.;
-        let bh = h - y;
-        let mut at = 6.;
-        for (j, (ic, name, on)) in [
-            (
-                Pool,
-                crate::text::panel_pool(self.prefs.lang),
-                !self.library.sheet_view,
-            ),
-            (
-                List,
-                crate::text::panel_sheet(self.prefs.lang),
-                self.library.sheet_view,
-            ),
-            (Title, crate::text::panel_title(self.prefs.lang), false),
-            (Folder, crate::text::panel_open(self.prefs.lang), false),
-            (Save, crate::text::panel_save(self.prefs.lang), false),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            let width = (text_width(ui, name, 13.) + 39.).max(if j < 2 { 82. } else { 68. });
-            if tool(
-                ui,
-                rect(at, y, width, bh),
-                ic,
-                name,
-                name,
-                if on { WHITE } else { DIM },
-            ) {
-                match j {
-                    0 | 1 => {
-                        self.library.sheet_view = j == 1;
-                        self.zoomed = None;
-                        if self.library.sheet_view {
-                            self.library.filter = 0;
-                            self.library.search.clear();
-                        }
+        let menu_start = if w < 900. {
+            39.
+        } else {
+            left(ui, rect(38., 0., 52., 34.), "V-Rust", TITLE, WHITE);
+            94.
+        };
+        let menu_end = ui
+            .scope_builder(
+                UiBuilder::new().max_rect(rect(
+                    menu_start,
+                    2.,
+                    bar.output.left() - menu_start - 4.,
+                    31.,
+                )),
+                |ui| {
+                    ui.visuals_mut().widgets.inactive.weak_bg_fill = Color32::TRANSPARENT;
+                    ui.spacing_mut().item_spacing.x = 2.;
+                    if w < 900. {
+                        ui.spacing_mut().button_padding.x = 5.;
                     }
-                    2 => self.dialog = Dialog::Title,
-                    3 => self.request_open(ui.ctx()),
-                    _ => self.save(ui.ctx()),
-                }
-            }
-            if on {
-                fill(ui, rect(at + 6., h - 2., width - 12., 2.), 0, BLUE);
-            }
-            at += width;
-            fill(ui, rect(at, y + 6., 1., bh - 12.), 0, BORDER);
-        }
-        let mut right_start = w;
-        let mix_visible =
-            crate::layout::Layout::new(w, ui.max_rect().height().max(490.), self.workspace)
-                .mix_visible;
-        for (j, (ic, name, on)) in [
-            (
-                Mixer,
-                crate::text::panel_mixer(self.prefs.lang),
-                mix_visible,
-            ),
-            (
-                Grid,
-                crate::text::panel_inspector(self.prefs.lang),
-                self.workspace.inspect,
-            ),
-            (Sliders, crate::text::panel_settings(self.prefs.lang), false),
-        ]
-        .into_iter()
-        .enumerate()
-        .rev()
-        {
-            let width = (text_width(ui, name, 13.) + 39.).max(82.);
-            right_start -= width;
-            let b = rect(right_start, y, width, bh);
-            if tool(ui, b, ic, name, name, if on { WHITE } else { DIM }) {
-                self.zoomed = None;
-                match j {
-                    0 => {
-                        if self.workspace.inspect && !mix_visible {
-                            self.workspace.inspect = false;
-                            self.workspace.hide_mix = false;
-                        } else {
-                            self.workspace.hide_mix = !self.workspace.hide_mix;
-                        }
-                    }
-                    1 => self.workspace.inspect = !self.workspace.inspect,
-                    _ => self.dialog = Dialog::Settings,
-                }
-            }
-            if on {
-                fill(ui, rect(b.left() + 6., h - 2., width - 12., 2.), 0, BLUE);
-            }
-        }
-        let room = (right_start - at - 12.).max(0.);
+                    ui.horizontal(|ui| {
+                        self.menu_bar(ui);
+                        ui.cursor().min.x
+                    })
+                    .inner
+                },
+            )
+            .inner;
+
+        // Only the project identity wraps on small screens. No second row of
+        // controls competes with the media pool, cue sheet or safety strip.
+        let (start, end, y, bh) = if h > 35. {
+            (8., w - 8., 33., h - 34.)
+        } else {
+            (menu_end + 10., bar.output.left() - 10., 0., 34.)
+        };
+        let room = (end - start).max(0.);
         let title = if let Some(label) = self.office.label() {
             label
         } else if self.playout.bus.locked() {
@@ -170,31 +97,41 @@ impl Console {
                 crate::text::sos_locked(self.prefs.lang).into()
             }
         } else {
+            let mode = if self.library.sheet_view {
+                crate::text::tr("节目单控制", "Cue GO")
+            } else {
+                crate::text::tr("素材控制", "Pool GO")
+            };
+            let state = if self.project.saving() {
+                crate::text::tr("保存中", "Saving")
+            } else {
+                mode
+            };
             format!(
-                "{} · {}{}",
-                if self.library.sheet_view {
-                    crate::text::tr("节目单控制", "Cue GO")
-                } else {
-                    crate::text::tr("素材控制", "Pool GO")
-                },
+                "{}{}   ·   {state}",
                 if self.project.dirty { "● " } else { "" },
                 self.project.name
             )
         };
-        let width = room.min(text_width(ui, &title, 14.) + 4.);
-        let tx = (w * 0.5 - width * 0.5).clamp(at + 6., (right_start - 6. - width).max(at + 6.));
-        fitted(
-            ui,
-            rect(tx, y, width, bh),
-            &title,
-            14.,
-            if self.playout.bus.locked() || self.office.alarm {
-                RED
-            } else {
-                WHITE
-            },
-            Align2::CENTER_CENTER,
-        );
+        let width = room.min(text_width(ui, &title, 14.) + 6.);
+        let tx = ((w - width) * 0.5).clamp(start, (end - width).max(start));
+        let area = rect(tx, y, width, bh);
+        if width > 0. {
+            fitted(
+                ui,
+                area,
+                &title,
+                14.,
+                if self.playout.bus.locked() || self.office.alarm {
+                    RED
+                } else {
+                    WHITE
+                },
+                Align2::CENTER_CENTER,
+            );
+            ui.interact(area, ui.id().with("project-identity"), Sense::hover())
+                .on_hover_text(&title);
+        }
         self.safety_bar(ui, bar);
     }
 
@@ -513,7 +450,6 @@ impl Console {
     }
     pub fn status(&mut self, ui: &mut Ui, w: f32, y: f32) {
         fill(ui, rect(0., y, w, 28.), 0, BG);
-        let full = w >= 1160.;
         let mut at = 6.;
         let tr = crate::text::tr;
         let task = self
@@ -548,32 +484,6 @@ impl Console {
             self.dialog = Dialog::Settings;
         }
         at += rw;
-        if full {
-            rule(ui, at, y + 5., 1., 18.);
-            if tool(
-                ui,
-                rect(at, y, 94., 28.),
-                List,
-                tr("彩排检查", "Preflight"),
-                tr("核对媒体和输出", "Check media and output"),
-                DIM,
-            ) {
-                self.preflight(ui.ctx());
-            }
-            at += 94.;
-            rule(ui, at, y + 5., 1., 18.);
-            if tool(
-                ui,
-                rect(at, y, 38., 28.),
-                Keyboard,
-                "",
-                crate::text::menu_keys(self.prefs.lang),
-                DIM,
-            ) {
-                self.dialog = Dialog::Help;
-            }
-            at += 38.;
-        }
         rule(ui, at, y + 5., 1., 18.);
         at += 12.;
         if w >= 1030. {
@@ -679,24 +589,23 @@ impl Console {
         }
         draw(ui, Screen, pos2(x + 19., y + 14.), TITLE, DIM);
         left(ui, rect(x + 34., y, 110., 28.), external, 12., DIM);
-        if button(
+        let audio_area = rect(x + 148., y, 118., 28.);
+        center(
             ui,
-            rect(x + 148., y, 118., 28.),
+            audio_area,
             if self.audio.available() {
-                crate::text::tr("音频输出 ↗", "Audio out ↗")
+                crate::text::tr("音频在线", "Audio online")
             } else {
                 crate::text::audio_missing(self.prefs.lang)
             },
-            BG,
-            if self.audio.available() { DIM } else { RED },
             12.,
-        ) && self.dialog == Dialog::None
-            && !self.playout.bus.locked()
-        {
-            self.studio.tab = 5;
-            self.studio.find_setting.clear();
-            self.dialog = Dialog::Settings;
-        }
+            if self.audio.available() { DIM } else { RED },
+        );
+        ui.interact(audio_area, ui.id().with("monitor-status"), Sense::hover())
+            .on_hover_text(tr(
+                "文件 → 设置 → 音频输出",
+                "File → Settings → Audio output",
+            ));
         center(
             ui,
             rect(x + 269., y, 85., 28.),

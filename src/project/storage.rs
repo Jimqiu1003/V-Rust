@@ -1,5 +1,6 @@
 //! Persistent storage is independent of the current UI session. Opening a
 //! recovery copy and rotating it must agree on which generations are valid.
+use super::document;
 use super::{Console, Context, Duration, Event, Instant, L, Path, PathBuf, Show, fs, jobs::Disk};
 
 const RECOVERY_NAMES: [&str; 3] = ["autosave.vrust", "autosave.1.vrust", "autosave.2.vrust"];
@@ -14,6 +15,23 @@ pub(super) fn stem(path: &std::path::Path) -> String {
 /// Per-user directory for recovery data that must outlive the current save.
 pub(super) fn data_dir() -> Option<PathBuf> {
     std::env::var_os("LOCALAPPDATA").map(|p| PathBuf::from(p).join("V-Rust"))
+}
+
+pub(super) fn is_recovery(path: &Path) -> bool {
+    let Some(name) = path.file_name() else {
+        return false;
+    };
+    if !RECOVERY_NAMES
+        .iter()
+        .any(|slot| name.eq_ignore_ascii_case(*slot))
+    {
+        return false;
+    }
+    let (Some(parent), Some(dir)) = (path.parent(), data_dir()) else {
+        return false;
+    };
+    parent.as_os_str().eq_ignore_ascii_case(dir.as_os_str())
+        || matches!((parent.canonicalize(), dir.canonicalize()), (Ok(a), Ok(b)) if a == b)
 }
 
 /// Replace `path` without ever leaving a half-written session file behind.
@@ -34,7 +52,7 @@ pub(super) fn read_recovery(
     let mut failure = None;
     for name in RECOVERY_NAMES {
         let path = dir.join(name);
-        match fs::read(&path) {
+        match document::read_limited(&path) {
             Ok(bytes) => {
                 if let Some(show) = Show::decode(&bytes) {
                     return Ok((path, show));
@@ -43,7 +61,7 @@ pub(super) fn read_recovery(
                     crate::text::pj_recovery_invalid(lang, crate::text::pj_broken(lang))
                 });
             }
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(document::Problem::Access(err)) if err.kind() == std::io::ErrorKind::NotFound => {}
             Err(_) => {
                 failure.get_or_insert_with(|| crate::text::pj_recovery_unreadable(lang).into());
             }
@@ -53,15 +71,18 @@ pub(super) fn read_recovery(
 }
 
 pub(super) fn rotate(dir: &std::path::Path, show: &Show) -> std::io::Result<()> {
+    document::validate(show).map_err(|_| std::io::ErrorKind::InvalidData)?;
     fs::create_dir_all(dir)?;
     // Collect before writing. A truncated newest copy must not evict
     // either of its still readable predecessors.
     let mut previous = Vec::new();
     for (i, name) in RECOVERY_NAMES.iter().enumerate() {
-        let bytes = match fs::read(dir.join(name)) {
+        let bytes = match document::read_limited(&dir.join(name)) {
             Ok(data) => data,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(err) => return Err(err),
+            Err(document::Problem::Access(err)) if err.kind() != std::io::ErrorKind::NotFound => {
+                return Err(err);
+            }
+            Err(_) => continue,
         };
         if let Some(old) = Show::decode(&bytes) {
             if i == 0 && &old == show {
@@ -169,29 +190,56 @@ impl Console {
     }
 
     pub fn save(&mut self, ctx: &Context) {
-        if self.jobs.busy != 0 {
+        self.start_save(ctx, false);
+    }
+
+    pub fn save_as(&mut self, ctx: &Context) {
+        self.start_save(ctx, true);
+    }
+
+    fn start_save(&mut self, ctx: &Context, ask: bool) {
+        let lang = self.prefs.lang;
+        if self.jobs.busy != 0 || self.project.saving.is_some() {
+            self.note = crate::text::tr(
+                "请等待素材导入或工程保存完成",
+                "Wait for imports or the current save to finish",
+            )
+            .into();
             return;
         }
         let show = self.snapshot();
-        self.write_show(ctx, show);
-    }
-    fn write_show(&mut self, ctx: &Context, show: Show) {
         let name = self.project.name.clone();
+        let prior = self.project.binding.clone();
+        self.project.cancel_open();
         let sequence = self.project.next_save();
+        self.project.saving = Some(sequence);
         self.jobs.run(ctx, move || {
-            let path = rfd::FileDialog::new()
-                .set_file_name(format!("{name}.vrust"))
-                .add_filter("V-Rust", &["vrust"])
-                .save_file()?;
-            if path
-                .extension()
-                .is_none_or(|s| !s.eq_ignore_ascii_case("vrust"))
-            {
-                return Some(Event::Note(crate::text::pj_need_suffix(L).into()));
-            }
-            Some(match write_atomic(&path, &show) {
-                Ok(()) => Event::Saved(sequence, stem(&path), Box::new(show)),
-                Err(e) => Event::Note(crate::text::pj_save_failed(L, &e.to_string())),
+            let path = if let Some(binding) = prior.as_ref().filter(|_| !ask) {
+                binding.path.clone()
+            } else {
+                let mut dialog = rfd::FileDialog::new()
+                    .set_file_name(format!("{name}.vrust"))
+                    .add_filter("V-Rust", &["vrust"]);
+                if let Some(dir) = prior.as_ref().and_then(|b| b.path.parent()) {
+                    dialog = dialog.set_directory(dir);
+                }
+                let Some(path) = dialog.save_file() else {
+                    return Some(Event::SaveAborted(sequence, None));
+                };
+                if path.extension().is_some() && !document::is_project(&path) {
+                    return Some(Event::SaveAborted(
+                        sequence,
+                        Some(crate::text::pj_need_suffix(lang).into()),
+                    ));
+                }
+                path
+            };
+            Some(match document::save(path, &show, prior.as_ref()) {
+                Ok(target) => Event::Saved(sequence, target, Box::new(show)),
+                Err(reason) => Event::SaveAborted(
+                    sequence,
+                    Some(crate::text::pj_save_failed(lang, &reason.message(lang))),
+                ),
             })
         })
     }

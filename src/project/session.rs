@@ -1,7 +1,8 @@
 //! Only this module can replace the active project. Every async open is bound
 //! both to one request and to the exact edits the operator agreed to discard.
 use super::{
-    Console, Context, Entry, Event, PathBuf, Show, data_dir, fs, stem, storage::read_recovery,
+    Console, Context, Entry, Event, Identity, PathBuf, Show, data_dir, document,
+    storage::read_recovery,
 };
 use crate::{
     Dialog,
@@ -11,8 +12,9 @@ use std::collections::HashMap;
 
 enum OpenAction {
     Pick,
+    File(PathBuf),
     Recover,
-    Apply(Box<(Show, String)>),
+    Apply(Box<(Show, Identity)>),
 }
 
 pub(crate) struct OpenTicket {
@@ -24,6 +26,8 @@ pub(crate) struct OpenTicket {
 /// together. This data outlives individual workers, not the console.
 pub struct ProjectState {
     pub(crate) name: String,
+    pub(super) binding: Option<document::Binding>,
+    pub(super) saving: Option<u64>,
     pub(crate) dirty: bool,
     pub(super) auto_at: std::time::Instant,
     pub(super) saved: Option<Box<Show>>,
@@ -41,6 +45,8 @@ impl ProjectState {
     pub(crate) fn new(lang: text::Lang) -> Self {
         Self {
             name: text::mn_untitled(lang).into(),
+            binding: None,
+            saving: None,
             dirty: false,
             auto_at: std::time::Instant::now(),
             saved: None,
@@ -53,6 +59,10 @@ impl ProjectState {
         }
     }
 
+    pub(crate) fn saving(&self) -> bool {
+        self.saving.is_some()
+    }
+
     pub(crate) fn cancel_open(&mut self) {
         self.request = self.request.wrapping_add(1);
         self.prompt = None;
@@ -60,7 +70,9 @@ impl ProjectState {
     pub(crate) fn open_label(&self) -> &'static str {
         match self.prompt {
             Some(OpenAction::Recover) => tr("恢复工程", "Recover project"),
-            Some(OpenAction::Apply(_)) => tr("放弃修改并打开", "Discard edits and open"),
+            Some(OpenAction::File(_) | OpenAction::Apply(_)) => {
+                tr("放弃修改并打开", "Discard edits and open")
+            }
             _ => tr("选择工程", "Choose project"),
         }
     }
@@ -69,7 +81,13 @@ impl ProjectState {
     }
 
     /// An older async completion cannot overwrite the name or clear newer edits.
-    fn record_save(&mut self, sequence: u64, name: String, show: Box<Show>, dirty: bool) -> bool {
+    fn record_save(
+        &mut self,
+        sequence: u64,
+        target: Identity,
+        show: Box<Show>,
+        dirty: bool,
+    ) -> bool {
         if sequence <= self.committed_save {
             return false;
         }
@@ -77,7 +95,8 @@ impl ProjectState {
         self.dirty = dirty;
         self.saved = Some(show);
         self.resolving.clear();
-        self.name = name;
+        self.name = target.name;
+        self.binding = target.bound;
         true
     }
 
@@ -91,6 +110,14 @@ impl ProjectState {
         }
     }
 
+    pub(super) fn finish_save(&mut self, sequence: u64) -> bool {
+        if self.saving != Some(sequence) {
+            return false;
+        }
+        self.saving = None;
+        true
+    }
+
     pub(super) fn next_save(&mut self) -> u64 {
         self.next_save += 1;
         self.next_save
@@ -98,16 +125,22 @@ impl ProjectState {
 }
 
 impl Console {
-    pub(super) fn commit_save(&mut self, sequence: u64, name: String, show: Box<Show>) {
+    pub(super) fn commit_save(&mut self, sequence: u64, target: Identity, show: Box<Show>) {
         let dirty = !show.matches(self);
-        if self.project.record_save(sequence, name, show, dirty) {
+        self.project.finish_save(sequence);
+        if self.project.record_save(sequence, target, show, dirty) {
             self.note = text::pj_saved(self.prefs.lang).into();
         }
     }
 
     fn replacement_allowed(&mut self) -> bool {
         let lang = self.prefs.lang;
-        let reason = if self.studio.session.is_some() {
+        let reason = if self.project.saving.is_some() {
+            tr(
+                "请等待工程保存完成",
+                "Wait for the project to finish saving",
+            )
+        } else if self.studio.session.is_some() {
             tr(
                 "录制、直播或封装期间不能替换工程",
                 "Wait for recording, streaming and finalization to finish",
@@ -138,6 +171,10 @@ impl Console {
 
     pub fn request_open(&mut self, ctx: &Context) {
         self.request_replacement(ctx, OpenAction::Pick);
+    }
+
+    pub(super) fn open_path(&mut self, ctx: &Context, path: PathBuf) {
+        self.request_replacement(ctx, OpenAction::File(path));
     }
 
     pub fn recover(&mut self, ctx: &Context) {
@@ -177,6 +214,10 @@ impl Console {
         let ticket = self.authorize_open();
         let lang = self.prefs.lang;
         let recover = matches!(action, OpenAction::Recover);
+        let path = match action {
+            OpenAction::File(path) => Some(path),
+            _ => None,
+        };
         self.jobs.run(ctx, move || {
             let result = if recover {
                 data_dir()
@@ -184,14 +225,12 @@ impl Console {
                     .and_then(|dir| read_recovery(&dir, lang))
                     .map(|(_, show)| (show, text::pj_recover_name(lang).into()))
             } else {
-                let path = rfd::FileDialog::new()
-                    .add_filter("V-Rust", &["vrust"])
-                    .pick_file()?;
-                fs::read(&path)
-                    .ok()
-                    .and_then(|bytes| Show::decode(&bytes))
-                    .map(|show| (show, stem(&path)))
-                    .ok_or_else(|| text::pj_broken(lang).to_owned())
+                let path = path.or_else(|| {
+                    rfd::FileDialog::new()
+                        .add_filter("V-Rust", &["vrust"])
+                        .pick_file()
+                })?;
+                document::open(path).map_err(|why| why.message(lang))
             };
             Some(Event::Open(ticket, result))
         });
@@ -200,7 +239,7 @@ impl Console {
     pub(super) fn commit_open(
         &mut self,
         ticket: OpenTicket,
-        result: Result<(Show, String), String>,
+        result: Result<(Show, Identity), String>,
     ) {
         if ticket.request != self.project.request {
             return;
@@ -250,7 +289,7 @@ impl Console {
         ctx.request_repaint();
     }
 
-    fn apply_project(&mut self, show: Show, name: String) {
+    fn apply_project(&mut self, show: Show, target: Identity) {
         self.project.cancel_open();
         self.jobs.begin_project();
         self.audio.route(0, None);
@@ -273,7 +312,8 @@ impl Console {
         self.playout.duration = show.duration.clamp(100, 3000);
         self.controls = Default::default();
         self.catalog.clear();
-        self.project.name = name;
+        self.project.name = target.name;
+        self.project.binding = target.bound;
         self.library.search.clear();
         self.library.filter = 0;
         self.note = crate::text::pj_opened(self.prefs.lang).into();

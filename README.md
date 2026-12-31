@@ -2,33 +2,33 @@
 
 # V-Rust
 
-[English](README.en.md) · [下载预发布版 0.19.1](https://github.com/Jimqiu1003/V-Rust/releases/tag/v0.19.1) · [操作手册](docs/OPERATOR.md) · [按键速查](docs/assets/controls-zh.png) · [版本记录](CHANGELOG.md) · [反馈问题](https://github.com/Jimqiu1003/V-Rust/issues/new/choose)
+[English](README.en.md) · [下载预发布版 0.19.2](https://github.com/Jimqiu1003/V-Rust/releases/tag/v0.19.2) · [操作手册](docs/OPERATOR.md) · [按键速查](docs/assets/controls-zh.png) · [版本记录](CHANGELOG.md) · [反馈问题](https://github.com/Jimqiu1003/V-Rust/issues/new/choose)
 
 **在一台 Windows 电脑上，预监下一项、切换大屏、混音并录制节目。** V-Rust 面向校园活动、报告厅和小型演出。可以按节目单走完整场，也可以临时从素材库切入一页 PPT、一段视频或一张字幕。日常导播与本地录制可离线使用，无需登录。
 
 ![V-Rust 深色控制台，左侧预监、中间转场、右侧节目，下方为素材库与三路调音台](docs/assets/screenshot.png)
 
-## 0.19.1 预发布版
+## 0.19.2 预发布版
 
 供离线彩排和人工测试。请先备份设置，用工程副本试用。正式活动请保留[上一稳定版 0.18.9](https://github.com/Jimqiu1003/V-Rust/releases/tag/v0.18.9)和独立备录。
 
-- 主控和独立监看均可触发 F12。改进 H.264 录像切黑时的压缩残留。录制、推流及收尾期间保护当前工程。片尾等待短暂弹窗，手切和应急会取消旧动作。
-- 监听离线时，录像仍可使用软件混音。开始前检查指定设备，结束后查看声音完整性并回放。本地录像有声音不能证明礼堂扬声器有声音。
-- 录制短时积压按需使用少量内存，再使用临时盘。持续超限会提示中断并尝试保住前段，请检查成片。
-- D3D11 按帧大小分配预读和回读缓存。多图工程按需恢复原图。完整包内的 FFmpeg、FFprobe 和七个 DLL 必须一起保留。
+- 单独拖入 `.vrust` 或在「添加输入」中选择它，即可打开工程。已有工程可直接用「文件 → 打开工程」。旧工程无需转换。混选工程与媒体会提示分开操作。
+- `Ctrl + S` 保存当前工程，`Ctrl + Shift + S` 另存副本。移动工程目录时可保留相对路径。详见[工程规范与恢复](docs/PROJECTS.md)。
+- 主页保留一处素材区。工程命令和设置在「文件」，调音台和检查器在「视图」。双击素材调整输入设置。输出、黑场、主静音与 F12 保持可见。
+- 完整包中的 FFmpeg、FFprobe 和七个 DLL 必须放在一起。录制前核对实际扬声器，结束后检查声音完整性并回放。
 
-[查看 0.19.1 的改动与复测范围](docs/releases/0.19.1.md) · [现场清单](docs/HALL.md)
+[查看 0.19.2 的改动与复测范围](docs/releases/0.19.2.md) · [现场清单](docs/HALL.md)
 
-## Windows x64 下载 · 0.19.1 预发布版
+## Windows x64 下载 · 0.19.2 预发布版
 
-首次使用或准备离线电脑，建议下载完整便携包。把整个 ZIP 解压到可写目录，双击 `V-Rust-0.19.1.exe`。完整包附带 FFmpeg、FFprobe，主程序静态链接 MSVC 运行库。
+首次使用或准备离线电脑，建议下载完整便携包。把整个 ZIP 解压到可写目录，双击 `V-Rust-0.19.2.exe`。完整包附带 FFmpeg、FFprobe，主程序静态链接 MSVC 运行库。
 
 | 下载 | 适用场景 |
 | --- | --- |
-| [完整便携包 · ZIP](https://github.com/Jimqiu1003/V-Rust/releases/download/v0.19.1/V-Rust-0.19.1-win64.zip) | U 盘转移、无管理员权限、离线彩排 |
-| [当前用户安装器 · EXE](https://github.com/Jimqiu1003/V-Rust/releases/download/v0.19.1/V-Rust-0.19.1-Setup-x64.exe) | 固定导播机，需要开始菜单或桌面快捷方式 |
-| [Lite 便携包 · ZIP](https://github.com/Jimqiu1003/V-Rust/releases/download/v0.19.1/V-Rust-0.19.1-win64-lite.zip) | 已有可用的 FFmpeg 和 FFprobe，见 [Lite 配置](docs/LITE.md) |
-| [SHA-256 清单](https://github.com/Jimqiu1003/V-Rust/releases/download/v0.19.1/V-Rust-0.19.1-SHA256SUMS.txt) | 校验上面三个文件 |
+| [完整便携包 · ZIP](https://github.com/Jimqiu1003/V-Rust/releases/download/v0.19.2/V-Rust-0.19.2-win64.zip) | U 盘转移、无管理员权限、离线彩排 |
+| [当前用户安装器 · EXE](https://github.com/Jimqiu1003/V-Rust/releases/download/v0.19.2/V-Rust-0.19.2-Setup-x64.exe) | 固定导播机，需要开始菜单快捷方式 |
+| [Lite 便携包 · ZIP](https://github.com/Jimqiu1003/V-Rust/releases/download/v0.19.2/V-Rust-0.19.2-win64-lite.zip) | 已有可用的 FFmpeg 和 FFprobe，见 [Lite 配置](docs/LITE.md) |
+| [SHA-256 清单](https://github.com/Jimqiu1003/V-Rust/releases/download/v0.19.2/V-Rust-0.19.2-SHA256SUMS.txt) | 校验上面三个文件 |
 
 目标为 Windows 10 1809 及以上或 Windows 11 x64，推荐 Direct3D 11。演示文稿原字体、动态 HTML 用的 WebView2 和可选 Office 功能各有独立要求。发布包未签名，请先[核对文件与运行条件](docs/OPERATOR.md#安装与验证)。
 

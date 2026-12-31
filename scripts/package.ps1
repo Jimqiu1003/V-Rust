@@ -40,7 +40,8 @@ function Copy-Docs([string]$dest) {
         'THIRD_PARTY_NOTICES.md', 'CONTRIBUTING.md', 'SECURITY.md',
         'docs/OPERATOR.md', 'docs/PRESENTATIONS.md', 'docs/COMPARISON.md',
         'docs/HALL.md', 'docs/ARCHITECTURE.md', 'docs/TESTING.md',
-        'docs/LITE.md', 'docs/ROADMAP.md', 'docs/Live-Show.html', 'docs/releases/0.18.9.md', 'docs/releases/0.19.0.md', "docs/releases/$version.md",
+        'docs/LITE.md', 'docs/ROADMAP.md', 'docs/Live-Show.html', 'docs/releases/0.18.9.md', 'docs/releases/0.19.0.md',
+        'docs/releases/0.19.1.md', "docs/releases/$version.md", 'docs/PROJECTS.md', 'docs/project-v1.schema.json',
         'docs/assets/banner.svg', 'docs/assets/screenshot.png', 'docs/assets/console-en.png',
         'docs/assets/controls-zh.png', 'docs/assets/controls-en.png'
     )

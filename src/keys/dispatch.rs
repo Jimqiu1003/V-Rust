@@ -190,10 +190,14 @@ impl Console {
             self.toggle(0);
         }
         if key(Key::O) && ctx.input(|i| i.modifiers.command) {
-            self.jobs.pick(ctx);
+            self.jobs.pick(ctx, self.prefs.lang);
         }
-        if key(Key::S) && ctx.input(|i| i.modifiers.command) {
-            self.save(ctx);
+        if key(Key::S) && ctx.input(|i| i.modifiers.command && !i.modifiers.alt) {
+            if ctx.input(|i| i.modifiers.shift) {
+                self.save_as(ctx);
+            } else {
+                self.save(ctx);
+            }
         }
     }
 }

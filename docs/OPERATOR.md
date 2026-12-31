@@ -6,12 +6,12 @@
 
 面向 Windows 10 1809 及以上或 Windows 11 x64。建议先接好扩展屏与实际音响，准备可写的本地目录和充足的录制空间。使用 Direct3D 11 驱动。兼容路径需要 OpenGL 3.3。系统中文字体和课件原字体会影响排版。
 
-1. 请从 [0.19.1 预发布页](https://github.com/Jimqiu1003/V-Rust/releases/tag/v0.19.1) 获取同一批次的完整便携包、安装器或 Lite，以及外层校验清单。需要上一版时使用 [0.18.9 下载页](https://github.com/Jimqiu1003/V-Rust/releases/tag/v0.18.9)，并将下面两个版本号一起改为 0.18.9。
+1. 请从 [0.19.2 预发布页](https://github.com/Jimqiu1003/V-Rust/releases/tag/v0.19.2) 获取同一批次的完整便携包、安装器或 Lite，以及外层校验清单。需要上一个稳定版时使用 [0.18.9 下载页](https://github.com/Jimqiu1003/V-Rust/releases/tag/v0.18.9)，并将下面两个版本号一起改为 0.18.9。
 2. 在下载目录打开 PowerShell。以下示例核对便携包。安装器或 Lite 请修改第一行文件名。
 
 ```powershell
-$file = 'V-Rust-0.19.1-win64.zip'
-$manifest = Get-Content -LiteralPath '.\V-Rust-0.19.1-SHA256SUMS.txt'
+$file = 'V-Rust-0.19.2-win64.zip'
+$manifest = Get-Content -LiteralPath '.\V-Rust-0.19.2-SHA256SUMS.txt'
 $lines = @($manifest | Where-Object { ($_ -split '  ', 2)[1] -eq $file })
 if ($lines.Count -ne 1 -or (Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash -ne ($lines[0] -split '  ', 2)[0]) {
     throw 'Checksum mismatch'
@@ -26,7 +26,7 @@ if ($lines.Count -ne 1 -or (Get-FileHash -LiteralPath $file -Algorithm SHA256).H
 
 ## 从准备到开场
 
-1. **整理工程。** 用「文件」打开既有 `.vrust`，修改旧工程前先另存副本。拖入素材后可点击等待中的卡片让它优先载入。离线素材可右键重新定位。`Ctrl + Shift + A` 可把工程引用的媒体归档到所选目录。
+1. **整理工程。** 从「文件 → 打开工程」、添加输入或拖放单独打开一个 `.vrust`。改动前按 `Ctrl + Shift + S` 另存副本。之后 `Ctrl + S` 写回副本。拖入素材后可点击等待中的卡片让它优先载入。离线素材可右键重新定位。`Ctrl + Shift + A` 可把引用的媒体复制到所选目录的 `media`，核对结果后将工程另存到所选目录。详见[移动工程与恢复](PROJECTS.md)。
 2. **区分监视器。** 左侧绿色 PVW 准备下一项，右侧红色 PGM 显示当前节目。先在预监确认画面、音量和比例，再执行切换。素材库与节目单的 GO 含义不同，顶部会提示当前控制面板。
 3. **准备节目单。** 双击条目设置备注、起始页、触发与结束方式。检查同一素材多次出现时的起始位置。节目单显式指定的页码优先于素材的记忆位置。
 4. **先彩排再接屏。** 用「视图 → 彩排检查」查看缺失项目。确认 Windows 使用扩展桌面。主屏和控制台所在屏不可选。确认输出目标、识别图和备用信号后再切节目。目标丢失或变成控制屏时，重新核查再开启输出。
@@ -38,6 +38,8 @@ if ($lines.Count -ne 1 -or (Get-FileHash -LiteralPath $file -Algorithm SHA256).H
 ![显示输出、识别屏幕、应急锁与转场操作状态](assets/controls-zh.png)
 
 [English control reference](assets/controls-en.png)
+
+「文件」管理工程、恢复、归档和设置。「视图」开关调音台和检查器。下方素材区切换素材与节目单、添加输入或创建字幕。双击卡片打开输入设置。音乐卡不提供画面切换，静态画面省去循环和播放键。
 
 顶部输出、黑场与静音键默认和工具栏同色。悬停只提示当前按键，按住后移出按键再松开会取消。输出状态同时由文字、颜色和底部状态栏提示。应急锁定时独立的黑场与静音键显示锁形图标。
 
@@ -75,6 +77,7 @@ if ($lines.Count -ne 1 -or (Get-FileHash -LiteralPath $file -Algorithm SHA256).H
 
 - **误切或声音异常**　主控或应用内独立监看有键盘焦点时，优先按 `F12`。其他应用获得焦点时先回到 V-Rust。确认观众屏和音响都安全后再解除应急锁。Office 独立直出需要额外检查。
 - **要停住图像**　`F11` 保持画面，声音仍继续。需要同时静音时使用主静音或应急锁。
+- **工程无法打开或保存**　单独选择一个 `.vrust`。关闭输出，等待导入和录制收尾。若提示磁盘文件有变化，先另存为新文件，再核对两个版本。旧版误导入工程时请打开被引用的原件。
 - **素材离线**　右键重新定位原文件。移除输入仅从工程移除，仍在节目、画中画或节目单中使用的素材有保护。
 - **异常退出**　重启后先检查恢复副本。按 `Ctrl + Shift + R` 查看最近恢复内容，确认后另存。
 - **旧机器卡顿**　分别测试单路视频、叠加、录制。先确认硬件解码是否可用，再单独试软件解码，避免同时更改多项设置。
@@ -107,8 +110,9 @@ if ($lines.Count -ne 1 -or (Get-FileHash -LiteralPath $file -Algorithm SHA256).H
 | `F12` | 应急黑场、主静音并锁定切换（需确认恢复） |
 | `←` / `→` | 按顺序预备上一项 / 下一项 |
 | `Shift + Page Up/Down` | 预监翻页，单独 `Page Up/Down` 翻节目页 |
-| `Ctrl + O` | 导入媒体文件 |
-| `Ctrl + S` | 另存工程 |
+| `Ctrl + O` | 添加媒体，或选择一个工程打开 |
+| `Ctrl + S` | 保存工程，首次选择位置 |
+| `Ctrl + Shift + S` | 另存为，之后保存跟随新文件 |
 | `Ctrl + T` | 启停倒计时（默认 300 秒） |
 | `Ctrl + Shift + R` | 打开最近的恢复副本 |
 | `Ctrl + Shift + A` | 归档素材到所选目录的 `media/` |

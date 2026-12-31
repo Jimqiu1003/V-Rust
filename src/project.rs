@@ -16,6 +16,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+mod document;
 mod inputs;
 mod jobs;
 mod session;
@@ -25,6 +26,7 @@ mod storage;
 #[cfg(test)]
 mod tests;
 
+use document::Identity;
 pub use jobs::{Event, Jobs};
 use session::OpenTicket;
 pub use session::ProjectState;
@@ -181,9 +183,16 @@ impl Console {
                     self.start_encoder(Some(p));
                 }
             }
-            Event::Import(paths) => self.enqueue(paths),
+            Event::Import(paths) => self.receive_files(ctx, paths),
             Event::Note(msg) => self.note = msg,
-            Event::Saved(sequence, name, show) => self.commit_save(sequence, name, show),
+            Event::Saved(sequence, target, show) => self.commit_save(sequence, target, show),
+            Event::SaveAborted(sequence, reason) => {
+                if self.project.finish_save(sequence)
+                    && let Some(message) = reason
+                {
+                    self.note = message;
+                }
+            }
             Event::Missing(files) => {
                 self.jobs.checking = false;
                 for (id, path) in files {
@@ -240,6 +249,14 @@ impl Console {
                 }
             }
             Event::Relink(id, path) => {
+                if document::is_project(&path) {
+                    self.note = crate::text::tr(
+                        "请重新定位到素材文件，不能使用工程文件",
+                        "Relink to media, not a project file",
+                    )
+                    .into();
+                    return 0;
+                }
                 if self.playout.decks.iter().any(|d| d.id == id)
                     || self.controls.layers.iter().flatten().any(|d| d.id == id)
                     || self.office.source == Some(id)
@@ -265,6 +282,9 @@ impl Console {
                         s.path = Some(to);
                         moved += 1;
                     }
+                }
+                if moved > 0 {
+                    self.project.mark_edited();
                 }
                 self.note = format!(
                     "{} · {} {}",

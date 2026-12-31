@@ -180,7 +180,12 @@ pair!(menu_help, "帮助", "Help");
 
 pair!(menu_new, "新建工程…", "New project…");
 pair!(menu_open, "打开工程…", "Open project…");
-pair!(menu_save_as, "另存工程    Ctrl+S", "Save as    Ctrl+S");
+pair!(menu_save, "保存工程    Ctrl+S", "Save    Ctrl+S");
+pair!(
+    menu_save_as,
+    "另存为…    Ctrl+Shift+S",
+    "Save as…    Ctrl+Shift+S"
+);
 pair!(menu_settings, "设置…", "Settings…");
 pair!(menu_exit, "退出…", "Exit…");
 pair!(menu_prev, "上一项    ←", "Previous    ←");
@@ -203,16 +208,6 @@ pair!(menu_reset_ws, "重置工作区", "Reset workspace");
 pair!(menu_keys, "快捷键", "Keys");
 pair!(menu_slide_help, "放映帮助", "Playback help");
 pair!(menu_import_log, "导入记录", "Import log");
-
-// ---- panel titles ------------------------------------------------------
-pair!(panel_pool, "媒体池", "Pool");
-pair!(panel_sheet, "节目单", "Cue sheet");
-pair!(panel_title, "字幕", "Title");
-pair!(panel_open, "打开", "Open");
-pair!(panel_save, "保存", "Save");
-pair!(panel_mixer, "调音台", "Mixer");
-pair!(panel_inspector, "检查器", "Inspector");
-pair!(panel_settings, "设置", "Settings");
 
 // ---- output ------------------------------------------------------------
 pair!(out_close_preview, "关闭预监", "Close preview");
@@ -370,8 +365,8 @@ pair!(dlg_keys_help, "快捷键与操作", "Keys and controls");
 pair!(dlg_import_errors, "导入异常", "Import errors");
 pair!(
     dlg_help_body,
-    "单击预备，双击设置，拖动排序。Ctrl + 单击多选，Delete 移除选中素材，保留原文件。\nCtrl + 1–9 预备对应编号。Esc 取消等待切换。\nF8   切换并预备后续非内置画面\nF9   直接切换       F10   淡化切换\n← →   预备上一项 / 下一项      空格   预览播放\n手动推杆拉到最右端切换，提前松开则回退。\nCtrl + O   添加媒体      Ctrl + S   另存工程\nF12   应急黑场并静音，播放时钟继续运行。\n输出窗口移至目标屏后双击全屏，Esc 退出全屏。",
-    "Click to arm, double-click for settings, drag to reorder. Ctrl+click multi-selects, Delete removes eligible inputs, keeping source files.\nCtrl + 1–9 arms by number. Esc cancels a pending take.\nF8   take and arm the next non-built-in input\nF9   cut            F10   fade\n← →   arm previous / next      Space   preview playback\nPull the fader fully right to take; releasing early rolls back.\nCtrl + O   add media      Ctrl + S   save as\nF12   panic black and mute; the play clock keeps running.\nDouble-click the output window for fullscreen; Esc leaves it."
+    "单击预备，双击设置，拖动排序。Ctrl + 单击多选，Delete 移除选中素材，保留原文件。\nCtrl + 1–9 预备对应编号。Esc 取消等待切换。\nF8   切换并预备后续非内置画面\nF9   直接切换       F10   淡化切换\n← →   预备上一项 / 下一项      空格   预览播放\n手动推杆拉到最右端切换，提前松开则回退。\nCtrl + O   添加媒体或打开工程    Ctrl + S   保存    Ctrl + Shift + S   另存为\nF12   应急黑场并静音，播放时钟继续运行。\n输出窗口移至目标屏后双击全屏，Esc 退出全屏。",
+    "Click to arm, double-click for settings, drag to reorder. Ctrl+click multi-selects, Delete removes eligible inputs, keeping source files.\nCtrl + 1–9 arms by number. Esc cancels a pending take.\nF8   take and arm the next non-built-in input\nF9   cut            F10   fade\n← →   arm previous / next      Space   preview playback\nPull the fader fully right to take; releasing early rolls back.\nCtrl + O   media or project    Ctrl + S   save    Ctrl + Shift + S   save as\nF12   panic black and mute; the play clock keeps running.\nDouble-click the output window for fullscreen; Esc leaves it."
 );
 pair!(
     dlg_rebind_hint,
@@ -672,7 +667,11 @@ pair!(pg_next, "下一页 ›", "Next ›");
 pair!(pl_media, "素材", "Media");
 pair!(pl_sheet, "节目单", "Sheet");
 pair!(pl_add, "添加输入", "Add input");
-pair!(pl_import, "导入媒体   Ctrl + O", "Import media   Ctrl + O");
+pair!(
+    pl_import,
+    "添加素材或单独打开一个工程   Ctrl + O",
+    "Add media or open one project   Ctrl + O"
+);
 pair!(pl_title, "字幕", "Title");
 pair!(pl_add_title, "添加全屏字幕", "Add a full-screen title");
 pair!(pl_all, "全部", "All");
@@ -891,7 +890,11 @@ pair!(
 );
 
 // ---- misc project ------------------------------------------------------
-pair!(pj_media_filter, "媒体", "Media");
+pair!(
+    pj_media_filter,
+    "媒体或单个 V-Rust 工程",
+    "Media or one V-Rust project"
+);
 pair!(pj_recover_name, "自动恢复", "Auto recovery");
 pair!(
     pj_pick_dir,

@@ -52,8 +52,29 @@ impl Console {
         if choose(ui, Folder, text::menu_open(lang), WHITE) {
             self.request_open(ui.ctx());
         }
-        if choose(ui, Save, text::menu_save_as(lang), WHITE) {
-            self.save(ui.ctx());
+        ui.add_enabled_ui(!self.project.saving() && self.jobs.busy == 0, |ui| {
+            if choose(ui, Save, text::menu_save(lang), WHITE) {
+                self.save(ui.ctx());
+            }
+            if choose(ui, Save, text::menu_save_as(lang), WHITE) {
+                self.save_as(ui.ctx());
+            }
+        });
+        if choose(
+            ui,
+            Loop,
+            tr("恢复最近工程…", "Recover last project…"),
+            WHITE,
+        ) {
+            self.recover(ui.ctx());
+        }
+        if choose(
+            ui,
+            Folder,
+            tr("归档工程素材…", "Archive project media…"),
+            WHITE,
+        ) {
+            self.archive(ui.ctx());
         }
         ui.separator();
         if choose(ui, Sliders, text::menu_settings(lang), WHITE) {
@@ -98,7 +119,7 @@ impl Console {
         menu_layout(ui, 242.);
         section(ui, tr("本地素材", "Local media"));
         if choose(ui, Import, text::menu_add_media(lang), WHITE) {
-            self.jobs.pick(ui.ctx());
+            self.jobs.pick(ui.ctx(), self.prefs.lang);
         }
         if choose(ui, Title, text::menu_add_title(lang), WHITE) {
             self.dialog = Dialog::Title;
@@ -182,6 +203,38 @@ impl Console {
         }
         if choose(ui, Grid, text::menu_restore_view(lang), WHITE) {
             self.zoomed = None;
+        }
+        ui.separator();
+        section(ui, tr("面板", "Panels"));
+        let screen = ui.ctx().screen_rect();
+        let mix_visible = crate::layout::Layout::new(
+            screen.width().max(780.),
+            screen.height().max(490.),
+            self.workspace,
+        )
+        .mix_visible;
+        let mixer = if mix_visible {
+            tr("隐藏调音台", "Hide mixer")
+        } else {
+            tr("显示调音台", "Show mixer")
+        };
+        if choose(ui, Mixer, mixer, WHITE) {
+            self.zoomed = None;
+            if self.workspace.inspect && !mix_visible {
+                self.workspace.inspect = false;
+                self.workspace.hide_mix = false;
+            } else {
+                self.workspace.hide_mix = !self.workspace.hide_mix;
+            }
+        }
+        let inspector = if self.workspace.inspect {
+            tr("隐藏检查器", "Hide inspector")
+        } else {
+            tr("显示检查器", "Show inspector")
+        };
+        if choose(ui, Grid, inspector, WHITE) {
+            self.zoomed = None;
+            self.workspace.inspect = !self.workspace.inspect;
         }
         ui.separator();
         section(ui, tr("工作区", "Workspace"));

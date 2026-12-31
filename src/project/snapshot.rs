@@ -126,9 +126,7 @@ impl Console {
 
 impl Show {
     pub(super) fn decode(bytes: &[u8]) -> Option<Self> {
-        serde_json::from_slice::<Self>(bytes)
-            .ok()
-            .filter(Self::valid)
+        super::document::parse(bytes, None).ok()
     }
 
     pub(super) fn valid(&self) -> bool {

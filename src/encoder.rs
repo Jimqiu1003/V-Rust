@@ -671,6 +671,14 @@ impl Console {
         }
     }
     pub fn request_exit(&mut self, ctx: &Context) {
+        if self.project.saving() {
+            self.note = crate::text::tr(
+                "请先完成或取消工程保存，再退出",
+                "Finish or cancel the project save before quitting",
+            )
+            .into();
+            return;
+        }
         if let Some(s) = &mut self.studio.session {
             s.finish();
             self.dialog = Dialog::Settings;

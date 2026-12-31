@@ -105,7 +105,7 @@ impl Console {
             };
             if clicked {
                 if matches!(icon, Import) {
-                    self.jobs.pick(ui.ctx());
+                    self.jobs.pick(ui.ctx(), self.prefs.lang);
                 } else {
                     self.dialog = Dialog::Title;
                 }
@@ -397,7 +397,13 @@ impl Console {
                                 Sense::click_and_drag(),
                             )
                             .on_hover_cursor(CursorIcon::PointingHand);
-                        res.clone().on_hover_text(&s.name);
+                        res.clone().on_hover_ui(|ui| {
+                            ui.label(&s.name);
+                            ui.weak(crate::text::tr(
+                                "双击打开输入设置 · 右键查看更多操作",
+                                "Double-click for input settings · Right-click for more",
+                            ));
+                        });
                         res.dnd_set_drag_payload(s.id);
                         if let Some(from) = res.dnd_release_payload::<usize>() {
                             reorder = Some((*from, s.id));
@@ -621,13 +627,19 @@ impl Console {
                                 self.studio.relative(s.size),
                             );
                         } else {
-                            fill(ui, frame, 0, rgb(0x1b2826));
+                            fill(ui, frame, 0, if s.offline { WELL } else { rgb(0x1b2826) });
                             draw(
                                 ui,
-                                if s.camera { Video } else { Note },
+                                if s.offline {
+                                    Alert
+                                } else if s.camera {
+                                    Video
+                                } else {
+                                    kind
+                                },
                                 frame.center(),
                                 frame.height() * 0.42,
-                                GREEN,
+                                if s.offline { WARN } else { GREEN },
                             );
                         }
                         if !self.library.rows {
@@ -712,7 +724,7 @@ impl Console {
                                 fill(ui, footer, 0, Color32::from_black_alpha(148));
                                 draw(
                                     ui,
-                                    kind,
+                                    if offline { Alert } else { kind },
                                     pos2(footer.left() + 11., footer.center().y),
                                     13.,
                                     WHITE,
@@ -725,7 +737,11 @@ impl Console {
                                         footer.width() - 85.,
                                         18.,
                                     ),
-                                    s.label(self.prefs.lang),
+                                    if offline {
+                                        crate::text::tr("待重连", "Relink")
+                                    } else {
+                                        s.label(self.prefs.lang)
+                                    },
                                     CAPTION,
                                     WHITE,
                                 );
@@ -800,8 +816,8 @@ impl Console {
                         ui.add_space(22.);
                         ui.label(if self.catalog.loaded().is_empty() {
                             crate::text::tr(
-                                "拖入素材或点击「添加输入」",
-                                "Drop files here or click Add input",
+                                "拖入素材，或单独拖入一个 .vrust 工程",
+                                "Drop media here or open one .vrust project",
                             )
                         } else {
                             crate::text::pl_no_match(self.prefs.lang)

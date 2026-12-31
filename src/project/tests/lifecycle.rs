@@ -379,7 +379,11 @@ fn recovered_legacy_show_can_be_saved_as_a_new_file_without_overwriting_backup()
     write_atomic(&copy, &saved).unwrap();
     app.jobs
         .send
-        .send(Event::Saved(1, stem(&copy), Box::new(saved.clone())))
+        .send(Event::Saved(
+            1,
+            Identity::from(stem(&copy).as_str()),
+            Box::new(saved.clone()),
+        ))
         .unwrap();
     drain(&ctx, &mut app);
     assert!(!app.project.dirty && app.project.name == "Copy");

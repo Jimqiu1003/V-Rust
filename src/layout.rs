@@ -146,9 +146,14 @@ pub struct Layout {
     pub mixer: Rect,
     pub horizontal: bool,
 }
+/// Keep the same top inset for rendering, hit testing and the panel splitters.
+pub(crate) fn header_height(width: f32) -> f32 {
+    if width < 1100. { 60. } else { 35. }
+}
+
 impl Layout {
     pub fn new(w: f32, h: f32, ws: Workspace) -> Self {
-        let y = if h < 590. { 65. } else { 77. };
+        let y = header_height(w);
         let end = h - 29.;
         let side = w / h > 2.06 && w >= 1380. && !ws.hide_mix;
         let horizontal = w < 980. || h < 626. || h > w * 0.94;

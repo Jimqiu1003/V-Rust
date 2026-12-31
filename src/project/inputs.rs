@@ -48,6 +48,27 @@ impl Console {
         self.catalog.place(title);
     }
 
+    /// All operator-supplied paths enter here, regardless of the native source.
+    /// A mixed batch must not both replace a show and append to it.
+    pub(crate) fn receive_files(&mut self, ctx: &Context, mut paths: Vec<PathBuf>) {
+        if paths.is_empty() {
+            return;
+        }
+        if paths.iter().any(|p| super::document::is_project(p)) {
+            if paths.len() == 1 {
+                self.open_path(ctx, paths.pop().unwrap());
+            } else {
+                self.note = crate::text::tr(
+                    "请一次单独打开一个 .vrust 工程，素材请另行添加",
+                    "Open one .vrust project at a time. Add media separately",
+                )
+                .into();
+            }
+            return;
+        }
+        self.enqueue(paths);
+    }
+
     pub fn enqueue(&mut self, files: Vec<PathBuf>) {
         if !files.is_empty() {
             self.catalog.html_import =

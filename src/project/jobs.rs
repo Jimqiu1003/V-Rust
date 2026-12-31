@@ -1,7 +1,8 @@
 //! The UI owns all mutation. A cloned outbox always belongs to the project
 //! that dispatched the work, even if a different project is active at delivery.
+use super::Identity;
 use super::storage::rotate;
-use super::{Console, Context, L, OpenTicket, Path, PathBuf, Probe, Show, data_dir, media};
+use super::{Console, Context, OpenTicket, Path, PathBuf, Probe, Show, data_dir, media};
 use crate::catalog::pictures::{Backing, Budget};
 use crossbeam_channel::{Receiver, Sender, unbounded};
 use std::thread;
@@ -44,9 +45,10 @@ pub enum Event {
     Record(PathBuf),
     Ready(usize, Result<Probe, String>, Option<Backing>),
     ImportFinished(bool),
-    Open(Box<OpenTicket>, Result<(Show, String), String>),
+    Open(Box<OpenTicket>, Result<(Show, Identity), String>),
     Note(String),
-    Saved(u64, String, Box<Show>),
+    Saved(u64, Identity, Box<Show>),
+    SaveAborted(u64, Option<String>),
     /// Media files were copied next to the project; the payload is the folder.
     Archived(Vec<(usize, PathBuf, PathBuf)>, Vec<String>),
     Relink(usize, PathBuf),
@@ -345,21 +347,22 @@ impl Jobs {
             }
         }
     }
-    pub fn pick(&self, ctx: &Context) {
+    pub fn pick(&self, ctx: &Context, lang: crate::text::Lang) {
         self.standby.picker();
-        self.run(ctx, || {
+        self.run(ctx, move || {
             rfd::FileDialog::new()
                 .add_filter(
-                    crate::text::pj_media_filter(L),
+                    crate::text::pj_media_filter(lang),
                     &[
                         "ppt", "pptx", "pps", "ppsx", "pptm", "ppsm", "key", "dps", "dpt", "potx",
                         "potm", "html", "htm", "pdf", "mp4", "mov", "mkv", "avi", "webm", "m4v",
                         "wmv", "ts", "jpg", "jpeg", "bmp", "png", "webp", "mp3", "wav", "aac",
                         "flac", "m4a", "ogg", "opus", "odp", "tif", "tiff", "avif", "jfif", "mts",
                         "m2ts", "mpg", "mpeg", "flv", "3gp", "ogv", "aiff", "aif", "wma", "mka",
-                        "ac3",
+                        "ac3", "vrust",
                     ],
                 )
+                .add_filter("V-Rust", &["vrust"])
                 .pick_files()
                 .map(Event::Import)
         });

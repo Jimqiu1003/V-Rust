@@ -287,6 +287,9 @@ fn missing_endpoint_records_actual_audio_and_respects_user_mute() {
     assert!(!app.audio.available() && !app.audience.active());
     app.studio.fps = Some(Fps::default());
     app.studio.out_height = 0;
+    // Reuse a single slot as an operator would when relinking audio.
+    // Repeated append calls would create four entries with the same live ID.
+    app.catalog.reserve(5);
     for (name, muted, silent_file) in [
         ("tone", false, false),
         ("mute", true, false),
@@ -335,7 +338,8 @@ fn missing_endpoint_records_actual_audio_and_respects_user_mute() {
             caption: String::new(),
         };
         app.playout.decks[1] = Deck::cue(&src, 0., true, false);
-        app.catalog.append(src);
+        app.catalog.place(src);
+        assert_eq!(app.catalog.order(), &[5]);
         app.playout.bus.program = 5;
         if app.playout.bus.silent() != muted {
             app.playout.bus.mute();
@@ -357,7 +361,12 @@ fn missing_endpoint_records_actual_audio_and_respects_user_mute() {
             app.encode_tick(&ctx);
             thread::sleep(Duration::from_millis(5));
         }
-        let outcome = app.studio.last_delivery.as_ref().unwrap();
+        let outcome = app.studio.last_delivery.as_ref().unwrap_or_else(|| {
+            panic!(
+                "{name}: no recording report, status = {}",
+                app.studio.result
+            )
+        });
         assert_eq!(outcome.complete(), !missing, "{name}: {outcome:?}");
         assert!(outcome.audio.software && !app.audio.available());
         assert_eq!(outcome.audio.required, !muted);

@@ -441,7 +441,7 @@ impl Console {
                 .filter_map(|f| f.path.clone())
                 .collect()
         });
-        self.enqueue(dropped);
+        self.receive_files(ctx, dropped);
         let refresh = !self.jobs.recv.is_empty()
             || ctx.input(|i| {
                 i.pointer.any_down()
@@ -533,7 +533,7 @@ fn main() -> eframe::Result {
                 paths.push(PathBuf::from(arg));
             }
         }
-        app.enqueue(paths);
+        app.receive_files(ctx, paths);
         if let Some(cfg) = bench_cfg {
             app.init_benchmark(ctx, cfg);
         }

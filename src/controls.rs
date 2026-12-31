@@ -628,9 +628,8 @@ impl Console {
             (tr("循环", "Loop"), 1.35),
             (tr("播放", "Play"), 1.35),
             (tr("暂停", "Pause"), 1.35),
-            (tr("音频", "Audio"), 1.4),
-            (tr("监看", "View"), 1.4),
-            (tr("设置", "Setup"), 1.4),
+            (tr("音频", "Audio"), 1.9),
+            (tr("监看", "Monitor"), 2.3),
         ]
         .into_iter()
         .map(|(name, units)| ((text_width(ui, name, CAPTION) + 6.) * 7. / units).ceil() + 12.)
@@ -706,87 +705,112 @@ impl Console {
             self.removable(s.id),
             false,
         );
-        key(
-            ui,
-            b(1.35, 1.65),
-            crate::text::ctl_quick(lang),
-            crate::text::ctl_fade_in(lang),
-            Action::Take(Fx::Fade),
-            take,
-            false,
-        );
-        key(
-            ui,
-            b(3., 1.3),
-            tr("切换", "Cut"),
-            crate::text::ctl_cut_in(lang),
-            Action::Take(Fx::Cut),
-            take,
-            false,
-        );
-        key(
-            ui,
-            b(4.3, 1.35),
-            tr("循环", "Loop"),
-            crate::text::ctl_loop(lang),
-            Action::Looping,
-            online && timed,
-            timed && looped,
-        );
-        key(
-            ui,
-            b(5.65, 1.35),
-            if playing {
-                tr("暂停", "Pause")
-            } else {
-                tr("播放", "Play")
-            },
-            crate::text::ctl_play_pause(lang),
-            Action::Play,
-            online && timed,
-            timed && playing,
-        );
-        let cell = |i: f32, len: f32| rect(x + i * u, y + 24., len * u, 23.);
-        for i in 0..4 {
+        // A live cut always occupies the same slot. Never stretch it over the
+        // area used for transport controls on the next card.
+        if !online {
+            center(
+                ui,
+                b(1.35, 5.65),
+                tr("右键重新定位", "Right-click to relink"),
+                CAPTION,
+                WARN,
+            );
+            fill(ui, rect(x, y + 24., w, 23.), 0, WELL);
+            return result;
+        }
+        if !music {
             key(
                 ui,
-                cell(i as f32 * 0.7, 0.7),
-                ["1", "2", "3", "4"][i],
-                crate::text::ctl_pip(lang),
-                Action::Overlay(i),
-                online && !music,
-                self.controls.layers[i]
-                    .as_ref()
-                    .is_some_and(|d| d.id == s.id),
+                b(1.35, 1.65),
+                crate::text::ctl_quick(lang),
+                crate::text::ctl_fade_in(lang),
+                Action::Take(Fx::Fade),
+                take,
+                false,
+            );
+            key(
+                ui,
+                b(3., 1.3),
+                tr("切换", "Cut"),
+                crate::text::ctl_cut_in(lang),
+                Action::Take(Fx::Cut),
+                take,
+                false,
+            );
+        } else {
+            center(ui, b(1.35, 2.95), tr("背景音乐", "Music"), CAPTION, DIM);
+        }
+        if timed {
+            key(
+                ui,
+                b(4.3, 1.35),
+                tr("循环", "Loop"),
+                crate::text::ctl_loop(lang),
+                Action::Looping,
+                true,
+                looped,
+            );
+            key(
+                ui,
+                b(5.65, 1.35),
+                if playing {
+                    tr("暂停", "Pause")
+                } else {
+                    tr("播放", "Play")
+                },
+                crate::text::ctl_play_pause(lang),
+                Action::Play,
+                true,
+                playing,
+            );
+        } else {
+            let [width, height] = s.size;
+            fitted(
+                ui,
+                b(4.3, 2.7).shrink(2.),
+                &format!("{width}×{height}"),
+                CAPTION,
+                MID,
+                Align2::CENTER_CENTER,
             );
         }
-        key(
-            ui,
-            cell(2.8, 1.4),
-            tr("音频", "Audio"),
-            crate::text::ctl_input_audio(lang),
-            Action::Audio,
-            online && s.audio,
-            s.audio && sound,
-        );
-        key(
-            ui,
-            cell(4.2, 1.4),
-            tr("监看", "View"),
-            crate::text::ctl_solo_mute(lang),
-            Action::Monitor,
-            online && !music,
-            self.controls.solo == Some(s.id),
-        );
-        key(
-            ui,
-            cell(5.6, 1.4),
-            tr("设置", "Setup"),
-            crate::text::ctl_input_settings(lang),
-            Action::Settings,
-            online,
-            false,
-        );
+        let cell = |i: f32, len: f32| rect(x + i * u, y + 24., len * u, 23.);
+        if !music {
+            let slot = if s.audio { 0.7 } else { 4.7 / 4. };
+            for i in 0..4 {
+                key(
+                    ui,
+                    cell(i as f32 * slot, slot),
+                    ["1", "2", "3", "4"][i],
+                    crate::text::ctl_pip(lang),
+                    Action::Overlay(i),
+                    true,
+                    self.controls.layers[i]
+                        .as_ref()
+                        .is_some_and(|d| d.id == s.id),
+                );
+            }
+            key(
+                ui,
+                cell(4.7, 2.3),
+                tr("监看", "Monitor"),
+                crate::text::ctl_solo_mute(lang),
+                Action::Monitor,
+                true,
+                self.controls.solo == Some(s.id),
+            );
+        }
+        if s.audio {
+            key(
+                ui,
+                if music { cell(0., 7.) } else { cell(2.8, 1.9) },
+                tr("音频", "Audio"),
+                crate::text::ctl_input_audio(lang),
+                Action::Audio,
+                true,
+                sound,
+            );
+        }
         result
     }
 }

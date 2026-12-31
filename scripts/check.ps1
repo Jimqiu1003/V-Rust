@@ -35,7 +35,7 @@ if (!$env:VRUST_FORMAT_DIR) { $fixtureArgs += @('--skip','extended_formats') }
 if (!$env:VRUST_RENDER_DIR) { $fixtureArgs += @('--skip','benchmark_rendered_deck','--skip','repeated_animation_prepare') }
 # Keep the clocked playback and import benchmarks out of the parallel suite.
 # The gallery switches the UI language, which other tests can also observe.
-cargo test --locked --release --all-targets -- --include-ignored --skip desktop::offscreen:: --skip resident_vs_paged_d3d11 --skip software_nv12_matches --skip office_smoke --skip batch_import_timing --skip render_studio_gallery --skip embedded_video_to_end @fixtureArgs --nocapture
+cargo test --locked --release --all-targets -- --include-ignored --skip desktop::offscreen:: --skip resident_vs_paged_d3d11 --skip software_nv12_matches --skip office_smoke --skip batch_import_timing --skip render_studio_gallery --skip embedded_video_to_end --skip project::tests::documents::real_project_ @fixtureArgs --nocapture
 if ($LASTEXITCODE) { throw 'tests failed' }
 cargo test --locked --workspace --release --doc
 if ($LASTEXITCODE) { throw 'doc test failed' }
@@ -50,6 +50,10 @@ if ($Hardware) {
     Invoke-IsolatedTest 'engine::verify::software_nv12_matches_mf_seek_loop_and_rgb_retry'
 }
 if ($env:VRUST_UI_GALLERY) { Invoke-IsolatedTest 'studio_gallery::render_studio_gallery' }
+if ($env:VRUST_TEST_PROJECT) {
+    Invoke-IsolatedTest 'project::tests::documents::real_project_file_roundtrip_without_output'
+    Invoke-IsolatedTest 'project::tests::documents::real_project_media_without_output'
+}
 if ($env:VRUST_BATCH_DIR) { Invoke-IsolatedTest 'project::tests::batch_import_timing' }
 if ($env:VRUST_EMBEDDED_VIDEO) { Invoke-IsolatedTest 'deck::tests::embedded_video_to_end' }
 cargo build --release --locked

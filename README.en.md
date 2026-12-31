@@ -1,32 +1,32 @@
 # V-Rust
 
-[简体中文](README.md) · [Pre-release 0.19.1](https://github.com/Jimqiu1003/V-Rust/releases/tag/v0.19.1) · [Control reference](docs/assets/controls-en.png) · [Change history](CHANGELOG.md) · [Report a problem](https://github.com/Jimqiu1003/V-Rust/issues/new/choose)
+[简体中文](README.md) · [Pre-release 0.19.2](https://github.com/Jimqiu1003/V-Rust/releases/tag/v0.19.2) · [Control reference](docs/assets/controls-en.png) · [Change history](CHANGELOG.md) · [Report a problem](https://github.com/Jimqiu1003/V-Rust/issues/new/choose)
 
 **Run a school assembly, lecture or small stage show from a Windows PC.** Check the next input in Preview, take it to Program, mix audio and record locally. You can work offline without an account. The console uses Rust, egui and Direct3D 11, with an OpenGL fallback.
 
 ![English console with dual monitors, transition controls, media pool and audio mixer](docs/assets/console-en.png)
 
-## 0.19.1 pre-release
+## 0.19.2 pre-release
 
 For offline rehearsals and manual testing. Back up settings and work with a copy of each show. Keep [stable version 0.18.9](https://github.com/Jimqiu1003/V-Rust/releases/tag/v0.18.9) and an independent recorder available.
 
-- F12 works from the console and its separate monitor. H.264 scene detection reduces residual pixels after a cut to black. Recording, streaming and finalization guard the active show. A temporary dialog can delay a clip-end action. A manual switch or emergency cancels the pending action.
-- Recording uses a software mix if the selected monitor is offline. Check the venue speakers separately and review the delivery report before trusting a recording.
-- Local recording buffers brief stalls in memory before spilling to disk. If recording stops under sustained pressure, check the partial file.
-- D3D11 queues track frame size. Large image libraries keep thumbnails in the media pool and load full frames on demand.
+- Drop a single `.vrust` file, select it in Add input or use File → Open project. Mixing a project with media in a single batch leaves the active show intact.
+- Use `Ctrl + S` to save and `Ctrl + Shift + S` to save a copy. Existing v1 projects open directly. For a portable show, keep media in the project folder. See the [v1 schema and examples](docs/project-v1.schema.json).
+- File holds project commands and settings. View holds panels and preflight. Use the lower media area for the pool, sheet, inputs and titles. Double-click a card to edit its settings.
+- Output, black, mute and F12 remain on the main bar. Check speakers separately from the recorder and review recordings before relying on them.
 
-[Release notes](docs/releases/0.19.1.md) · [Venue checklist](docs/HALL.md)
+[Release notes](docs/releases/0.19.2.md) · [Venue checklist](docs/HALL.md)
 
-## Windows x64 downloads for 0.19.1 pre-release
+## Windows x64 downloads for 0.19.2 pre-release
 
 | Download | When to use it |
 | --- | --- |
-| [Full portable ZIP](https://github.com/Jimqiu1003/V-Rust/releases/download/v0.19.1/V-Rust-0.19.1-win64.zip) | First use and offline PCs. Keep FFmpeg, FFprobe and all seven shared DLLs together. |
-| [Installer](https://github.com/Jimqiu1003/V-Rust/releases/download/v0.19.1/V-Rust-0.19.1-Setup-x64.exe) | Per-user installation in a new or empty directory. |
-| [Lite ZIP](https://github.com/Jimqiu1003/V-Rust/releases/download/v0.19.1/V-Rust-0.19.1-win64-lite.zip) | Bring compatible FFmpeg and FFprobe binaries alongside the app or on PATH. |
-| [SHA-256 manifest](https://github.com/Jimqiu1003/V-Rust/releases/download/v0.19.1/V-Rust-0.19.1-SHA256SUMS.txt) | Compare the checksum of your download before opening it. |
+| [Full portable ZIP](https://github.com/Jimqiu1003/V-Rust/releases/download/v0.19.2/V-Rust-0.19.2-win64.zip) | First use and offline PCs. Keep FFmpeg, FFprobe and all seven shared DLLs together. |
+| [Installer](https://github.com/Jimqiu1003/V-Rust/releases/download/v0.19.2/V-Rust-0.19.2-Setup-x64.exe) | Per-user installation in a new or empty directory. |
+| [Lite ZIP](https://github.com/Jimqiu1003/V-Rust/releases/download/v0.19.2/V-Rust-0.19.2-win64-lite.zip) | Bring compatible FFmpeg and FFprobe binaries alongside the app or on PATH. |
+| [SHA-256 manifest](https://github.com/Jimqiu1003/V-Rust/releases/download/v0.19.2/V-Rust-0.19.2-SHA256SUMS.txt) | Compare the checksum of your download before opening it. |
 
-Target Windows 10 1809+ or Windows 11 x64. The application statically links the MSVC runtime. Releases are unsigned. Use `Get-FileHash .\V-Rust-0.19.1-win64.zip` in PowerShell and compare it with the manifest. Extract the entire ZIP to a writable folder and start `V-Rust-0.19.1.exe`. In the Chinese interface, open **帮助 → 快捷键 → English** to switch languages.
+Target Windows 10 1809+ or Windows 11 x64. The application statically links the MSVC runtime. Releases are unsigned. Use `Get-FileHash .\V-Rust-0.19.2-win64.zip` in PowerShell and compare it with the manifest. Extract the entire ZIP to a writable folder and start `V-Rust-0.19.2.exe`. In the Chinese interface, open **帮助 → 快捷键 → English** to switch languages.
 
 ## First rehearsal
 
@@ -40,11 +40,11 @@ Use the arrow next to **Show output** for routing and screen identification. **P
 
 ## Slides and playback
 
-Built-in PPTX playback requires no Office installation. Auto-entrances run on take. By default PowerPoint inputs remember the current slide, while video and audio restart. Use **Settings → Input playback** for the default or override it in **Input settings**. A cue's explicit start page wins. Positions last for the current session.
+Built-in PPTX playback requires no Office installation. Auto-entrances run on take. By default PowerPoint inputs remember the current slide, while video and audio restart. Use **File → Settings → Input playback** for the default or override it in **Input settings**. A cue's explicit start page wins. Positions last for the current session.
 
 The renderer approximates PowerPoint effects. Fonts, anti-aliasing, random transitions, complex triggers and motion paths can differ. Import embedded audio or video as separate inputs for reliable controls. Legacy conversion uses an optional installed Office host. Live HTML uses the system WebView2 runtime and requires an explicit trust decision.
 
-The 0.18.9 release includes the intervening development revisions after 0.18.0, with improved typography, picture effects, animation compositing, offline packaging and menu navigation. This is a rehearsal build. Keep a backup signal and validate the actual display, speakers, GPU, recording and full show duration on site.
+This is a rehearsal build. Keep a backup signal and validate the actual display, speakers, GPU, recording and full show duration on site.
 
 Recording now pairs each video frame with its PCM samples in a single FFmpeg input. The render thread hands off a GPU snapshot to the writer. Full and Lite share this path. Lite still requires FFmpeg and FFprobe. For compatibility, start with `VRUST_GPU=system` to keep the system's adapter choice.
 

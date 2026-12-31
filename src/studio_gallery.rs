@@ -103,6 +103,18 @@ impl Desk {
         }
         output.shapes
     }
+    fn visible_labels(&mut self) -> Vec<String> {
+        self.frame(vec![]);
+        self.frame(vec![])
+            .into_iter()
+            .filter_map(|s| match s.shape {
+                Shape::Text(t) if s.clip_rect.contains(t.pos + t.galley.size() * 0.5) => {
+                    Some(t.galley.text().trim().to_owned())
+                }
+                _ => None,
+            })
+            .collect()
+    }
     fn click(&mut self, label: &str, button: PointerButton) {
         self.frame(vec![]);
         let shapes = self.frame(vec![]);
@@ -375,11 +387,71 @@ fn render_studio_gallery() {
         .enumerate()
         {
             desk.click(menu, PointerButton::Primary);
+            let labels = desk.visible_labels();
+            if i == 0 {
+                for action in [menu_open(lang), menu_save(lang), menu_save_as(lang)] {
+                    let title = action.split("    ").next().unwrap();
+                    assert!(
+                        labels.iter().any(|label| label == title),
+                        "file menu missing {title}"
+                    );
+                }
+            } else if i == 4 {
+                for action in [
+                    tr("隐藏调音台", "Hide mixer"),
+                    tr("显示检查器", "Show inspector"),
+                    menu_hide_builtin(lang),
+                ] {
+                    assert!(
+                        labels.iter().any(|label| label == action),
+                        "view menu missing {action}"
+                    );
+                }
+            }
             desk.snapshot(&dir, &format!("menu-{i}"));
             desk.click(menu, PointerButton::Primary);
         }
         desk.frame(vec![Event::PointerGone]);
+        let labels = desk.visible_labels();
+        for action in [pl_media(lang), pl_sheet(lang), menu_view(lang)] {
+            assert_eq!(
+                labels.iter().filter(|label| *label == action).count(),
+                1,
+                "duplicate or missing {action}"
+            );
+        }
+        for action in [
+            tr("设置", "Setup"),
+            menu_open(lang),
+            menu_settings(lang),
+            tr("循环", "Loop"),
+            tr("播放", "Play"),
+        ] {
+            assert!(
+                !labels.iter().any(|label| label == action),
+                "unexpected shortcut {action}"
+            );
+        }
         desk.snapshot(&dir, "console");
+        for (action, hidden, inspector) in [
+            (tr("隐藏调音台", "Hide mixer"), true, false),
+            (tr("显示调音台", "Show mixer"), false, false),
+            (tr("显示检查器", "Show inspector"), false, true),
+            (tr("隐藏检查器", "Hide inspector"), false, false),
+        ] {
+            desk.click(menu_view(lang), PointerButton::Primary);
+            desk.click(action, PointerButton::Primary);
+            assert_eq!(
+                (desk.app.workspace.hide_mix, desk.app.workspace.inspect),
+                (hidden, inspector)
+            );
+            let bounds = crate::layout::Layout::new(desk.size.x, desk.size.y, desk.app.workspace);
+            assert_eq!(bounds.inspector.is_some(), inspector);
+            if !inspector {
+                assert_ne!(bounds.mix_visible, hidden);
+            }
+        }
+        desk.frame(vec![Event::PointerGone]);
         let bar = crate::toolbar::SafetyBar::new(desk.size.x);
         desk.click_at(bar.picker.center(), PointerButton::Primary);
         desk.snapshot(&dir, "output-menu");
